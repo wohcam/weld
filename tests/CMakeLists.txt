@@ -14,6 +14,9 @@ if(WELD_COVERAGE)
 endif()
 
 add_subdirectory(unit)
+if(WELD_FUZZ)
+	add_subdirectory(fuzz)
+endif()
 
 if(WELD_COVERAGE)
 	add_test(NAME coverage_clean COMMAND "${CMAKE_COMMAND}" -E rm -rf "${profiles}")
