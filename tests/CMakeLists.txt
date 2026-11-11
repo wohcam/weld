@@ -1,7 +1,11 @@
 find_package(GTest CONFIG REQUIRED)
+find_package(zstd CONFIG REQUIRED)
 include(GoogleTest)
 
 set(weld_test_properties "")
+if(WELD_SANITIZERS MATCHES "address" OR WELD_FUZZ)
+	set(weld_test_properties ENVIRONMENT "ASAN_OPTIONS=allocator_may_return_null=1")
+endif()
 if(WELD_COVERAGE)
 	find_program(WELD_LLVM_PROFDATA NAMES llvm-profdata REQUIRED)
 	find_program(WELD_LLVM_COV NAMES llvm-cov REQUIRED)
@@ -16,7 +20,8 @@ if(WELD_COVERAGE)
 	set_tests_properties(coverage_clean PROPERTIES FIXTURES_SETUP weld_coverage)
 	add_test(NAME coverage_report COMMAND "${CMAKE_COMMAND}"
 		"-DPROFDATA=${WELD_LLVM_PROFDATA}" "-DLLVM_COV=${WELD_LLVM_COV}" "-DPROFILES=${profiles}"
-		"-DSOURCES=${PROJECT_SOURCE_DIR}/src" "-DBINARIES=$<TARGET_FILE:weld_unit_tests>"
+		"-DSOURCES=${PROJECT_SOURCE_DIR}/src"
+		"-DBINARIES=$<TARGET_FILE:weld_unit_tests>|$<TARGET_FILE:weld_memory_tests>"
 		-P "${PROJECT_SOURCE_DIR}/cmake/WeldCoverage.cmake")
 	set_tests_properties(coverage_report PROPERTIES FIXTURES_CLEANUP weld_coverage)
 endif()

@@ -1,0 +1,416 @@
+#include "format.hpp"
+#include "hash.hpp"
+#include "memory_io.hpp"
+#include "test_data.hpp"
+
+#include <weld/weld.hpp>
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+#include <zstd.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <stop_token>
+#include <vector>
+
+namespace {
+
+using weld::ErrorCode;
+using weld_test::Bytes;
+using weld_test::random_bytes;
+
+struct Pair {
+	Bytes old_data;
+	Bytes new_data;
+	Bytes patch;
+};
+
+Pair make_pair(std::size_t size, std::uint32_t seed, int edits = 6)
+{
+	Pair pair{random_bytes(size, seed, 64), {}, {}};
+	pair.new_data = weld_test::mutate(pair.old_data, seed + 1, edits);
+	pair.patch = *weld::diff(pair.old_data, pair.new_data, {.level = 3});
+	return pair;
+}
+
+std::size_t header_size(const Bytes &patch)
+{
+	std::array<std::byte, weld::detail::kHeaderBufferSize> buffer{};
+	weld::detail::SpanSource source{patch};
+	weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
+	EXPECT_TRUE(weld::detail::decode_header(input).has_value());
+	return static_cast<std::size_t>(input.offset());
+}
+
+weld::detail::Header header_of(const Bytes &patch)
+{
+	std::array<std::byte, weld::detail::kHeaderBufferSize> buffer{};
+	weld::detail::SpanSource source{patch};
+	weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
+	return *weld::detail::decode_header(input);
+}
+
+Bytes with_header(const Bytes &patch, const weld::detail::Header &header)
+{
+	Bytes result = weld::detail::encode_header(header);
+	result.insert(result.end(), patch.begin() + static_cast<std::ptrdiff_t>(header_size(patch)), patch.end());
+	return result;
+}
+
+std::optional<ErrorCode> apply_error(const Bytes &old_data, const Bytes &patch, const weld::ApplyOptions &options = {})
+{
+	const auto result = weld::apply(old_data, patch, options);
+	if (result) {
+		return std::nullopt;
+	}
+	return result.error().code;
+}
+
+TEST(ApplyErrors, InvalidPatch)
+{
+	const Pair pair = make_pair(5000, 1);
+	Bytes bad_magic = pair.patch;
+	bad_magic[0] = std::byte{'X'};
+	EXPECT_EQ(apply_error(pair.old_data, bad_magic), ErrorCode::kInvalidPatch);
+	EXPECT_EQ(weld::inspect(bad_magic).error().code, ErrorCode::kInvalidPatch);
+
+	Bytes trailing = pair.patch;
+	trailing.push_back(std::byte{0});
+	EXPECT_EQ(apply_error(pair.old_data, trailing), ErrorCode::kInvalidPatch);
+
+	EXPECT_EQ(apply_error(pair.old_data, Bytes(pair.patch.begin(), pair.patch.end() - 1)),
+		  ErrorCode::kInvalidPatch);
+	EXPECT_EQ(weld::inspect(Bytes(pair.patch.begin(), pair.patch.begin() + 10)).error().code,
+		  ErrorCode::kInvalidPatch);
+
+	weld::detail::Header header = header_of(pair.patch);
+	header.window_log = 40;
+	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kInvalidPatch);
+	header = header_of(pair.patch);
+	header.chunk_size = header.new_size + 1;
+	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kInvalidPatch);
+	header = header_of(pair.patch);
+	header.chunk_size = 1;
+	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kInvalidPatch);
+	header = header_of(pair.patch);
+	header.control_size = 0;
+	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kInvalidPatch);
+	header = header_of(pair.patch);
+	header.window_log = weld::detail::kMinWindowLog;
+	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kInvalidPatch);
+}
+
+TEST(ApplyErrors, Unsupported)
+{
+	const Pair pair = make_pair(3000, 2);
+	weld::detail::Header header = header_of(pair.patch);
+	header.version = 1;
+	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kUnsupported);
+	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
+	header = header_of(pair.patch);
+	header.flags = 4;
+	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kUnsupported);
+}
+
+TEST(ApplyErrors, Limits)
+{
+	const Pair pair = make_pair(3000, 3);
+	const std::uint64_t memory = weld::inspect(pair.patch)->memory;
+	EXPECT_EQ(apply_error(pair.old_data, pair.patch, {.memory_limit = memory - 1}), ErrorCode::kLimits);
+	EXPECT_TRUE(weld::apply(pair.old_data, pair.patch, {.memory_limit = memory}).has_value());
+
+	weld::detail::Header header = header_of(pair.patch);
+	header.new_size = std::uint64_t{1} << 62;
+	header.chunk_size = header.new_size;
+	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kLimits);
+}
+
+TEST(ApplyErrors, OldMismatch)
+{
+	const Pair pair = make_pair(3000, 4);
+	Bytes shorter = pair.old_data;
+	shorter.pop_back();
+	EXPECT_EQ(apply_error(shorter, pair.patch), ErrorCode::kOldMismatch);
+	Bytes changed = pair.old_data;
+	changed[1234] ^= std::byte{1};
+	EXPECT_EQ(apply_error(changed, pair.patch), ErrorCode::kOldMismatch);
+}
+
+TEST(ApplyErrors, NewMismatch)
+{
+	const Pair pair = make_pair(3000, 5);
+	weld::detail::Header header = header_of(pair.patch);
+	header.new_hash[0] ^= std::byte{1};
+	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kNewMismatch);
+
+	Bytes changed = pair.old_data;
+	changed[0] ^= std::byte{1};
+	const auto result = weld::apply(changed, pair.patch, {.verify_old = false});
+	if (!result) {
+		EXPECT_EQ(result.error().code, ErrorCode::kNewMismatch);
+	} else {
+		EXPECT_EQ(*result, pair.new_data);
+	}
+}
+
+// AddressSanitizer on Windows aborts on a 4 EiB request even with allocator_may_return_null.
+constexpr bool kAddressSanitizer =
+#ifdef __SANITIZE_ADDRESS__
+	true;
+#else
+	false;
+#endif
+
+TEST(ApplyErrors, OutOfMemory)
+{
+	if (kAddressSanitizer) {
+		GTEST_SKIP() << "AddressSanitizer does not return null for impossible allocations on every system";
+	}
+	const Pair pair = make_pair(3000, 6);
+	weld::detail::Header header = header_of(pair.patch);
+	header.new_size = std::uint64_t{1} << 62;
+	header.chunk_size = header.new_size;
+	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header), {.memory_limit = ~std::uint64_t{0}}),
+		  ErrorCode::kOutOfMemory);
+}
+
+TEST(ApplyErrors, Cancelled)
+{
+	const Pair pair = make_pair(3'000'000, 7, 20);
+	std::stop_source stop;
+	stop.request_stop();
+	EXPECT_EQ(apply_error(pair.old_data, pair.patch, {.stop = stop.get_token()}), ErrorCode::kCancelled);
+	EXPECT_EQ(apply_error(pair.old_data, pair.patch, {.verify_old = false, .stop = stop.get_token()}),
+		  ErrorCode::kCancelled);
+	EXPECT_EQ(weld::diff(pair.old_data, pair.new_data, {.stop = stop.get_token()}).error().code,
+		  ErrorCode::kCancelled);
+
+	std::stop_source later;
+	std::uint64_t written = 0;
+	weld::detail::SpanOld old_file{pair.old_data};
+	weld::detail::SpanSource source{pair.patch};
+	const auto result = weld::apply(old_file, source,
+					[&](std::span<const std::byte> data) {
+						written += data.size();
+						later.request_stop();
+						return true;
+					},
+					{.stop = later.get_token()});
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, ErrorCode::kCancelled);
+	EXPECT_LT(written, pair.new_data.size());
+}
+
+class MockOld {
+public:
+	MOCK_METHOD(std::uint64_t, size, (), (const));
+	MOCK_METHOD(bool, read, (std::uint64_t offset, std::span<std::byte> buffer));
+};
+
+TEST(ApplyErrors, OldReadFailure)
+{
+	const Pair pair = make_pair(3000, 8);
+	weld::detail::SpanOld real{pair.old_data};
+	for (const bool verify : {true, false}) {
+		testing::NiceMock<MockOld> old_file;
+		ON_CALL(old_file, size).WillByDefault(testing::Return(pair.old_data.size()));
+		EXPECT_CALL(old_file, read)
+			.WillOnce([&](std::uint64_t offset, std::span<std::byte> buffer) {
+				return real.read(offset, buffer);
+			})
+			.WillRepeatedly(testing::Return(false));
+		weld::detail::SpanSource source{pair.patch};
+		const auto result = weld::apply(old_file, source, [](std::span<const std::byte>) { return true; },
+						{.verify_old = verify});
+		ASSERT_FALSE(result.has_value());
+		EXPECT_EQ(result.error().code, ErrorCode::kIo);
+	}
+}
+
+TEST(ApplyErrors, PatchReadFailure)
+{
+	const Pair pair = make_pair(3000, 9);
+	for (const int good_reads : {0, 1, 2}) {
+		testing::MockFunction<std::optional<std::size_t>(std::span<std::byte>)> read;
+		weld::detail::SpanSource real{pair.patch};
+		int calls = 0;
+		EXPECT_CALL(read, Call)
+			.Times(testing::AtLeast(1))
+			.WillRepeatedly([&](std::span<std::byte> buffer) -> std::optional<std::size_t> {
+				if (calls++ < good_reads) {
+					return real(buffer.first(std::min<std::size_t>(buffer.size(), 40)));
+				}
+				return std::nullopt;
+			});
+		weld::detail::SpanOld old_file{pair.old_data};
+		const auto result =
+			weld::apply(old_file, read.AsStdFunction(), [](std::span<const std::byte>) { return true; });
+		ASSERT_FALSE(result.has_value());
+		EXPECT_EQ(result.error().code, ErrorCode::kIo) << good_reads;
+	}
+}
+
+TEST(ApplyErrors, WriteFailure)
+{
+	const Pair pair = make_pair(3000, 10);
+	testing::MockFunction<bool(std::span<const std::byte>)> write;
+	EXPECT_CALL(write, Call).WillOnce(testing::Return(true)).WillOnce(testing::Return(false));
+	weld::detail::SpanOld old_file{pair.old_data};
+	weld::detail::SpanSource source{pair.patch};
+	const auto result = weld::apply(old_file, source, write.AsStdFunction());
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, ErrorCode::kIo);
+
+	const auto diffed = weld::diff(pair.old_data, pair.new_data, [](std::span<const std::byte>) { return false; });
+	EXPECT_EQ(diffed.error().code, ErrorCode::kIo);
+}
+
+TEST(ApplyErrors, ThrowingCallbacksAreReadFailures)
+{
+	const Pair pair = make_pair(3000, 11);
+	weld::detail::SpanOld old_file{pair.old_data};
+	weld::detail::SpanSource source{pair.patch};
+	const auto result = weld::apply(old_file, source, [](std::span<const std::byte>) -> bool { throw 1; });
+	ASSERT_FALSE(result.has_value());
+	EXPECT_EQ(result.error().code, ErrorCode::kIo);
+}
+
+struct Outcome {
+	bool ok = false;
+	Bytes output;
+};
+
+Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
+{
+	Outcome outcome;
+	weld::detail::SpanOld old_file{old_data};
+	weld::detail::SpanSource source{patch};
+	const std::uint64_t new_size = weld::inspect(patch) ? weld::inspect(patch)->new_size : 0;
+	outcome.ok = weld::apply(old_file, source,
+				 [&](std::span<const std::byte> data) {
+					 EXPECT_LE(outcome.output.size() + data.size(), new_size);
+					 outcome.output.insert(outcome.output.end(), data.begin(), data.end());
+					 return true;
+				 },
+				 {.verify_old = verify_old})
+			     .has_value();
+	return outcome;
+}
+
+TEST(ApplyHardening, EveryTruncationFails)
+{
+	const Pair pair = make_pair(600, 12, 3);
+	for (std::size_t length = 0; length < pair.patch.size(); ++length) {
+		const Bytes truncated(pair.patch.begin(), pair.patch.begin() + static_cast<std::ptrdiff_t>(length));
+		EXPECT_FALSE(try_apply(pair.old_data, truncated, true).ok) << length;
+	}
+}
+
+TEST(ApplyHardening, EveryBitFlipFailsOrRebuilds)
+{
+	const Pair pair = make_pair(400, 13, 3);
+	for (const bool verify : {true, false}) {
+		for (std::size_t bit = 0; bit < pair.patch.size() * 8; ++bit) {
+			Bytes flipped = pair.patch;
+			flipped[bit / 8] ^= static_cast<std::byte>(1U << (bit % 8));
+			const Outcome outcome = try_apply(pair.old_data, flipped, verify);
+			if (outcome.ok) {
+				EXPECT_EQ(outcome.output, pair.new_data) << bit;
+			}
+		}
+	}
+}
+
+TEST(ApplyHardening, OverLongPatchStopsAtTheNewSize)
+{
+	const Pair pair = make_pair(3000, 14);
+	weld::detail::Header header = header_of(pair.patch);
+	header.new_size -= 10;
+	header.chunk_size = std::min(header.chunk_size, header.new_size);
+	const Outcome outcome = try_apply(pair.old_data, with_header(pair.patch, header), true);
+	EXPECT_FALSE(outcome.ok);
+	EXPECT_LE(outcome.output.size(), header.new_size);
+}
+
+// A procedural old file larger than 4 GiB, so copies use offsets that do not fit in 32 bits.
+struct HugeOld {
+	static constexpr std::uint64_t kSize = (std::uint64_t{5} << 30) + 12345;
+
+	static std::byte at(std::uint64_t offset) { return static_cast<std::byte>((offset * 2654435761U) >> 13); }
+	static std::uint64_t size() { return kSize; }
+	static bool read(std::uint64_t offset, std::span<std::byte> buffer)
+	{
+		for (std::size_t i = 0; i < buffer.size(); ++i) {
+			buffer[i] = at(offset + i);
+		}
+		return offset + buffer.size() <= kSize;
+	}
+};
+
+TEST(ApplyHardening, OffsetsAboveFourGiB)
+{
+	using weld::detail::put_uleb;
+	using weld::detail::zigzag;
+	const std::uint64_t far = (std::uint64_t{4} << 30) + 777;
+	const std::uint64_t near = 100;
+	const Bytes literal = random_bytes(50, 15);
+	Bytes new_data;
+	for (std::uint64_t i = 0; i < 300; ++i) {
+		new_data.push_back(HugeOld::at(far + i));
+	}
+	new_data.insert(new_data.end(), literal.begin(), literal.end());
+	for (std::uint64_t i = 0; i < 200; ++i) {
+		new_data.push_back(static_cast<std::byte>(static_cast<unsigned>(HugeOld::at(near + i)) + 1));
+	}
+
+	Bytes control;
+	put_uleb(control, zigzag(static_cast<std::int64_t>(far)));
+	put_uleb(control, 300);
+	put_uleb(control, literal.size());
+	put_uleb(control, zigzag(static_cast<std::int64_t>(near) - static_cast<std::int64_t>(far + 300)));
+	put_uleb(control, 200);
+	put_uleb(control, 0);
+	Bytes body;
+	put_uleb(body, new_data.size());
+	put_uleb(body, control.size());
+	body.insert(body.end(), control.begin(), control.end());
+	body.insert(body.end(), 300, std::byte{0});
+	body.insert(body.end(), 200, std::byte{1});
+	body.insert(body.end(), literal.begin(), literal.end());
+
+	Bytes frame(ZSTD_compressBound(body.size()));
+	ZSTD_CCtx *context = ZSTD_createCCtx();
+	ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, 1);
+	frame.resize(ZSTD_compress2(context, frame.data(), frame.size(), body.data(), body.size()));
+	ZSTD_freeCCtx(context);
+
+	weld::detail::Header header;
+	header.old_size = HugeOld::kSize;
+	header.new_size = new_data.size();
+	header.new_hash = weld::detail::hash_of(new_data);
+	header.window_log = 20;
+	header.chunk_size = new_data.size();
+	header.control_size = control.size();
+	Bytes patch = weld::detail::encode_header(header);
+	patch.insert(patch.end(), frame.begin(), frame.end());
+
+	HugeOld old_file;
+	weld::detail::SpanSource source{patch};
+	Bytes output;
+	const auto result = weld::apply(old_file, source,
+					[&](std::span<const std::byte> data) {
+						output.insert(output.end(), data.begin(), data.end());
+						return true;
+					},
+					{.verify_old = false});
+	ASSERT_TRUE(result.has_value()) << result.error().detail;
+	EXPECT_EQ(output, new_data);
+}
+
+} // namespace

@@ -1,0 +1,116 @@
+#include "memory_io.hpp"
+#include "test_data.hpp"
+
+#include <weld/weld.hpp>
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <new>
+#include <span>
+
+namespace {
+
+std::atomic<bool> counting{false};
+std::atomic<std::uint64_t> allocated{0};
+
+void *allocate(std::size_t size) noexcept
+{
+	if (counting) {
+		allocated += size;
+	}
+	return std::malloc(size == 0 ? 1 : size);
+}
+
+} // namespace
+
+void *operator new(std::size_t size)
+{
+	void *memory = allocate(size);
+	if (memory == nullptr) {
+		throw std::bad_alloc();
+	}
+	return memory;
+}
+
+void *operator new[](std::size_t size)
+{
+	return operator new(size);
+}
+
+void *operator new(std::size_t size, const std::nothrow_t &) noexcept
+{
+	return allocate(size);
+}
+
+void *operator new[](std::size_t size, const std::nothrow_t &) noexcept
+{
+	return allocate(size);
+}
+
+void operator delete(void *memory) noexcept
+{
+	std::free(memory);
+}
+
+void operator delete[](void *memory) noexcept
+{
+	std::free(memory);
+}
+
+void operator delete(void *memory, std::size_t) noexcept
+{
+	std::free(memory);
+}
+
+void operator delete[](void *memory, std::size_t) noexcept
+{
+	std::free(memory);
+}
+
+void operator delete(void *memory, const std::nothrow_t &) noexcept
+{
+	std::free(memory);
+}
+
+void operator delete[](void *memory, const std::nothrow_t &) noexcept
+{
+	std::free(memory);
+}
+
+namespace {
+
+using weld_test::Bytes;
+
+// Every allocation apply makes is counted, freed or not, so the total bounds the peak.
+TEST(ApplyMemory, AllocationsStayWithinTheHeader)
+{
+	for (const std::size_t size : {0U, 1U, 5000U, 300'000U, 3'000'000U}) {
+		const Bytes old_data = weld_test::random_bytes(size, static_cast<std::uint32_t>(size), 32);
+		const Bytes new_data = weld_test::mutate(old_data, 7, 10);
+		const auto patch = weld::diff(old_data, new_data, {.level = 3});
+		ASSERT_TRUE(patch.has_value());
+		const auto info = weld::inspect(*patch);
+		ASSERT_TRUE(info.has_value());
+
+		weld::detail::SpanOld old_file{old_data};
+		weld::detail::SpanSource source{*patch};
+		std::uint64_t written = 0;
+		allocated = 0;
+		counting = true;
+		const auto result = weld::apply(old_file, source, [&](std::span<const std::byte> data) {
+			written += data.size();
+			return true;
+		});
+		counting = false;
+		ASSERT_TRUE(result.has_value()) << result.error().detail;
+		EXPECT_EQ(written, new_data.size());
+		EXPECT_LE(allocated.load(), info->memory) << size;
+		EXPECT_LE(info->memory, std::uint64_t{64} << 20) << size;
+	}
+}
+
+} // namespace

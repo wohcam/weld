@@ -1,11 +1,23 @@
-add_executable(weld_unit_tests data_test.cpp matcher_test.cpp roundtrip_test.cpp smoke_test.cpp suffix_array_test.cpp)
+add_executable(weld_unit_tests apply_test.cpp data_test.cpp matcher_test.cpp roundtrip_test.cpp smoke_test.cpp
+	suffix_array_test.cpp)
 target_include_directories(weld_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(weld_unit_tests PRIVATE weld::weld GTest::gtest_main)
+target_link_libraries(weld_unit_tests PRIVATE weld::weld zstd::libzstd GTest::gmock GTest::gtest_main)
 target_compile_definitions(weld_unit_tests PRIVATE WELD_TEST_VERSION="${PROJECT_VERSION}"
 	WELD_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data")
 set_target_properties(weld_unit_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 weld_target_defaults(weld_unit_tests)
 gtest_discover_tests(weld_unit_tests DISCOVERY_MODE PRE_TEST PROPERTIES ${weld_test_properties})
+
+# Replaces the global allocation functions to count what apply allocates, which sanitizer runtimes also replace.
+if(NOT (WELD_SANITIZERS OR WELD_FUZZ))
+	add_executable(weld_memory_tests memory_test.cpp)
+	target_include_directories(weld_memory_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
+	target_link_libraries(weld_memory_tests PRIVATE weld::weld GTest::gtest_main)
+	set_target_properties(weld_memory_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+	set_source_files_properties(memory_test.cpp PROPERTIES SKIP_LINTING ON)
+	weld_target_defaults(weld_memory_tests)
+	gtest_discover_tests(weld_memory_tests DISCOVERY_MODE PRE_TEST PROPERTIES ${weld_test_properties})
+endif()
 
 if(WELD_BUILD_MODULE)
 	add_executable(weld_module_smoke module_smoke.cpp)
