@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 4.4)
+project(weld_consumer LANGUAGES CXX)
+
+option(WELD_CONSUMER_MODULE "Consume weld through import weld" OFF)
+find_package(weld CONFIG REQUIRED)
+
+enable_testing()
+if(WELD_CONSUMER_MODULE)
+	add_executable(weld_consumer module_main.cpp)
+	target_link_libraries(weld_consumer PRIVATE weld::module)
+else()
+	add_executable(weld_consumer header_main.cpp)
+	target_link_libraries(weld_consumer PRIVATE weld::weld)
+	set_target_properties(weld_consumer PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+endif()
+add_test(NAME weld_consumer COMMAND weld_consumer)

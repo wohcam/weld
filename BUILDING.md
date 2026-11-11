@@ -42,6 +42,11 @@ Warnings are errors. Debug and fuzz builds turn on the standard library's precon
 (`_MSVC_STL_HARDENING` or `_GLIBCXX_ASSERTIONS`). Windows builds link the static CRT, as the
 `x64-windows-static` triplet does.
 
+Outside the sanitiser, fuzz and coverage presets, the `consumer_*` tests install the build into
+`build/<preset>/consumer/prefix` and build `tests/consumer` against it: with the headers and with
+`import weld` through Ninja, and in the MSVC presets also with the headers through the
+Visual Studio 2026 generator.
+
 `clang-coverage` writes the line coverage of `src/` to `build/clang-coverage/coverage/report.txt`
 and prints it in the `coverage_report` test.
 
