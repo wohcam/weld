@@ -20,7 +20,7 @@ namespace weld::detail {
 struct EncodeOptions {
 	int level = 19;
 	int window_log = 23;
-	std::uint64_t chunk_size = std::uint64_t{1} << 20;
+	std::uint64_t chunk_size = std::uint64_t{8} << 20;
 };
 
 // Writes a whole patch from the copies the matcher found. The options must be in range.

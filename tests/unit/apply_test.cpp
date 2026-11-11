@@ -1,6 +1,9 @@
+#include "encoder.hpp"
 #include "format.hpp"
 #include "hash.hpp"
+#include "matcher.hpp"
 #include "memory_io.hpp"
+#include "suffix_array.hpp"
 #include "test_data.hpp"
 
 #include <weld/weld.hpp>
@@ -37,6 +40,18 @@ Pair make_pair(std::size_t size, std::uint32_t seed, int edits = 6)
 	pair.new_data = weld_test::mutate(pair.old_data, seed + 1, edits);
 	pair.patch = *weld::diff(pair.old_data, pair.new_data, {.level = 3});
 	return pair;
+}
+
+// A patch of many chunks, which weld::diff only writes for files larger than its chunk size.
+Bytes small_chunk_patch(const Bytes &old_data, const Bytes &new_data)
+{
+	std::vector<std::uint32_t> sa(old_data.size());
+	weld::detail::build_suffix_array<std::uint32_t>(old_data, sa);
+	weld::detail::Workers one(1);
+	const std::vector<std::uint32_t> ranges = weld::detail::prefix_ranges<std::uint32_t>(old_data, sa, one);
+	const std::vector<weld::detail::Copy> copies =
+		weld::detail::match<std::uint32_t>(old_data, sa, ranges, new_data);
+	return *weld::detail::encode(old_data, new_data, copies, {.level = 3, .chunk_size = std::uint64_t{1} << 16});
 }
 
 std::size_t header_size(const Bytes &patch)
@@ -101,9 +116,12 @@ TEST(ApplyErrors, InvalidPatch)
 	header = header_of(pair.patch);
 	header.control_size = 0;
 	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kInvalidPatch);
-	header = header_of(pair.patch);
+
+	const Bytes unrelated = random_bytes(5000, 2);
+	const Bytes literal_patch = *weld::diff(pair.old_data, unrelated);
+	header = header_of(literal_patch);
 	header.window_log = weld::detail::kMinWindowLog;
-	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kInvalidPatch);
+	EXPECT_EQ(apply_error(pair.old_data, with_header(literal_patch, header)), ErrorCode::kInvalidPatch);
 }
 
 TEST(ApplyErrors, Unsupported)
@@ -182,7 +200,8 @@ TEST(ApplyErrors, OutOfMemory)
 
 TEST(ApplyErrors, Cancelled)
 {
-	const Pair pair = make_pair(3'000'000, 7, 20);
+	Pair pair = make_pair(1'000'000, 7, 20);
+	pair.patch = small_chunk_patch(pair.old_data, pair.new_data);
 	std::stop_source stop;
 	stop.request_stop();
 	EXPECT_EQ(apply_error(pair.old_data, pair.patch, {.stop = stop.get_token()}), ErrorCode::kCancelled);
@@ -376,11 +395,16 @@ TEST(ApplyHardening, OffsetsAboveFourGiB)
 	put_uleb(control, zigzag(static_cast<std::int64_t>(near) - static_cast<std::int64_t>(far + 300)));
 	put_uleb(control, 200);
 	put_uleb(control, 0);
+	Bytes runs;
+	put_uleb(runs, 300);
+	put_uleb(runs, 200);
 	Bytes body;
 	put_uleb(body, new_data.size());
 	put_uleb(body, control.size());
+	put_uleb(body, runs.size());
+	put_uleb(body, 200);
 	body.insert(body.end(), control.begin(), control.end());
-	body.insert(body.end(), 300, std::byte{0});
+	body.insert(body.end(), runs.begin(), runs.end());
 	body.insert(body.end(), 200, std::byte{1});
 	body.insert(body.end(), literal.begin(), literal.end());
 
@@ -397,6 +421,7 @@ TEST(ApplyHardening, OffsetsAboveFourGiB)
 	header.window_log = 20;
 	header.chunk_size = new_data.size();
 	header.control_size = control.size();
+	header.runs_size = runs.size();
 	Bytes patch = weld::detail::encode_header(header);
 	patch.insert(patch.end(), frame.begin(), frame.end());
 

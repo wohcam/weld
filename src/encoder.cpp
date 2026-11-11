@@ -21,6 +21,40 @@
 namespace weld::detail {
 namespace {
 
+// Codes differences as (zero run, other run) length pairs and the other bytes. Zero runs shorter than kMinZeroRun
+// stay among the other bytes, where they compress better than as a run.
+void split_zero_runs(std::span<const std::byte> differences, std::vector<std::byte> &runs,
+		     std::vector<std::byte> &others)
+{
+	constexpr std::size_t kMinZeroRun = 2;
+	const auto zeros_at = [&](std::size_t at) {
+		std::size_t count = 0;
+		while (at + count < differences.size() && differences[at + count] == std::byte{0}) {
+			++count;
+		}
+		return count;
+	};
+	for (std::size_t at = 0; at < differences.size();) {
+		const std::size_t zeros = zeros_at(at);
+		std::size_t other = 0;
+		while (at + zeros + other < differences.size()) {
+			const std::size_t run = zeros_at(at + zeros + other);
+			if (run == 0) {
+				++other;
+			} else if (run < kMinZeroRun && at + zeros + other + run < differences.size()) {
+				other += run;
+			} else {
+				break;
+			}
+		}
+		put_uleb(runs, zeros);
+		put_uleb(runs, other);
+		others.insert(others.end(), differences.begin() + static_cast<std::ptrdiff_t>(at + zeros),
+			      differences.begin() + static_cast<std::ptrdiff_t>(at + zeros + other));
+		at += zeros + other;
+	}
+}
+
 class BodyBuilder {
 public:
 	BodyBuilder(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::uint64_t chunk_size)
@@ -66,6 +100,7 @@ public:
 	std::vector<std::byte> &body() { return body_; }
 	std::uint64_t max_chunk() const { return max_chunk_; }
 	std::uint64_t max_control() const { return max_control_; }
+	std::uint64_t max_runs() const { return max_runs_; }
 
 private:
 	void start_entry(std::int64_t delta)
@@ -101,13 +136,19 @@ private:
 		if (produced_ == 0) {
 			return;
 		}
+		runs_.clear();
+		others_.clear();
+		split_zero_runs(differences_, runs_, others_);
 		put_uleb(body_, produced_);
 		put_uleb(body_, control_.size());
-		body_.insert(body_.end(), control_.begin(), control_.end());
-		body_.insert(body_.end(), differences_.begin(), differences_.end());
-		body_.insert(body_.end(), literals_.begin(), literals_.end());
+		put_uleb(body_, runs_.size());
+		put_uleb(body_, others_.size());
+		for (const std::vector<std::byte> *section : {&control_, &runs_, &others_, &literals_}) {
+			body_.insert(body_.end(), section->begin(), section->end());
+		}
 		max_chunk_ = std::max(max_chunk_, produced_);
 		max_control_ = std::max<std::uint64_t>(max_control_, control_.size());
+		max_runs_ = std::max<std::uint64_t>(max_runs_, runs_.size());
 		control_.clear();
 		differences_.clear();
 		literals_.clear();
@@ -120,6 +161,8 @@ private:
 	std::vector<std::byte> body_;
 	std::vector<std::byte> control_;
 	std::vector<std::byte> differences_;
+	std::vector<std::byte> runs_;
+	std::vector<std::byte> others_;
 	std::vector<std::byte> literals_;
 	std::uint64_t produced_ = 0;
 	std::uint64_t old_pos_ = 0;
@@ -129,6 +172,7 @@ private:
 	bool open_ = false;
 	std::uint64_t max_chunk_ = 0;
 	std::uint64_t max_control_ = 0;
+	std::uint64_t max_runs_ = 0;
 };
 
 struct FreeCctx {
@@ -193,6 +237,7 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 	header.new_hash = hash_of(new_data);
 	header.chunk_size = builder.max_chunk();
 	header.control_size = builder.max_control();
+	header.runs_size = builder.max_runs();
 	std::expected<std::vector<std::byte>, Error> frame = compress(builder.body(), options, header.window_log);
 	if (!frame) {
 		return frame;

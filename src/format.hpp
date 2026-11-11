@@ -38,6 +38,7 @@ struct Header {
 	std::uint64_t window_log = kMinWindowLog;
 	std::uint64_t chunk_size = 0;
 	std::uint64_t control_size = 0;
+	std::uint64_t runs_size = 0;
 };
 
 Error make_error(ErrorCode code, std::uint64_t offset, std::string_view detail) noexcept;

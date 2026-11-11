@@ -134,6 +134,7 @@ std::vector<std::byte> encode_header(const Header &header)
 	put_uleb(out, header.window_log);
 	put_uleb(out, header.chunk_size);
 	put_uleb(out, header.control_size);
+	put_uleb(out, header.runs_size);
 	return out;
 }
 
@@ -182,7 +183,8 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 		return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(), "unknown patch flags"));
 	}
 	if (!field(header.old_size) || !field(header.new_size) || !hash(header.old_hash) || !hash(header.new_hash) ||
-	    !field(header.window_log) || !field(header.chunk_size) || !field(header.control_size)) {
+	    !field(header.window_log) || !field(header.chunk_size) || !field(header.control_size) ||
+	    !field(header.runs_size)) {
 		return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
 	}
 	if (header.window_log < kMinWindowLog || header.window_log > kMaxWindowLog) {
@@ -201,6 +203,7 @@ std::uint64_t memory_needed(const Header &header) noexcept
 	std::uint64_t total = ZSTD_estimateDStreamSize(std::size_t{1} << header.window_log);
 	total = saturating_add(total, header.chunk_size);
 	total = saturating_add(total, header.control_size);
+	total = saturating_add(total, header.runs_size);
 	total = saturating_add(total, kPatchBufferSize);
 	return saturating_add(total, kOldBufferSize);
 }

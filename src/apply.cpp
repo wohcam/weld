@@ -206,19 +206,91 @@ std::expected<void, Error> check_old(OldReader old_file, std::uint64_t old_size,
 	return {};
 }
 
+// Steps through a chunk's (zero run, other run) length pairs.
+class Runs {
+public:
+	explicit Runs(std::span<const std::byte> bytes) noexcept : bytes_(bytes) {}
+
+	// Checks that the pairs cover exactly copied bytes, others of them other bytes, and use up every byte.
+	bool check(std::uint64_t copied, std::uint64_t others) noexcept
+	{
+		std::uint64_t covered = 0;
+		std::uint64_t other = 0;
+		while (at_ < bytes_.size()) {
+			if (!next() || zeros_ > copied - covered || others_ > copied - covered - zeros_) {
+				return false;
+			}
+			covered += zeros_ + others_;
+			other += others_;
+		}
+		at_ = 0;
+		zeros_ = 0;
+		others_ = 0;
+		return covered == copied && other == others;
+	}
+
+	// Adds the next differences to target. Only after check() succeeded.
+	void apply(std::span<std::byte> target, std::span<const std::byte> others, std::size_t &other_at) noexcept
+	{
+		for (std::size_t i = 0; i < target.size();) {
+			while (zeros_ == 0 && others_ == 0) {
+				next();
+			}
+			const std::size_t left = target.size() - i;
+			if (zeros_ > 0) {
+				const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(zeros_, left));
+				zeros_ -= count;
+				i += count;
+				continue;
+			}
+			const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(others_, left));
+			for (std::size_t k = 0; k < count; ++k) {
+				target[i + k] = static_cast<std::byte>(static_cast<unsigned>(target[i + k]) +
+								       static_cast<unsigned>(others[other_at + k]));
+			}
+			others_ -= count;
+			other_at += count;
+			i += count;
+		}
+	}
+
+private:
+	bool next() noexcept
+	{
+		const auto byte = [&]() -> std::optional<std::byte> {
+			if (at_ == bytes_.size()) {
+				return std::nullopt;
+			}
+			return bytes_[at_++];
+		};
+		const std::optional<std::uint64_t> zeros = get_uleb(byte);
+		const std::optional<std::uint64_t> others = zeros ? get_uleb(byte) : std::nullopt;
+		if (!others || (*zeros == 0 && *others == 0)) {
+			return false;
+		}
+		zeros_ = *zeros;
+		others_ = *others;
+		return true;
+	}
+
+	std::span<const std::byte> bytes_;
+	std::size_t at_ = 0;
+	std::uint64_t zeros_ = 0;
+	std::uint64_t others_ = 0;
+};
+
 class Decoder {
 public:
+	struct Buffers {
+		std::span<std::byte> chunk;
+		std::span<std::byte> control;
+		std::span<std::byte> runs;
+		std::span<std::byte> old;
+	};
+
 	Decoder(OldReader old_file, Writer out, PatchInput &input, Body &body, const Header &header,
-		std::span<std::byte> chunk_buffer, std::span<std::byte> control_buffer,
-		std::span<std::byte> old_buffer) noexcept
-		: old_(old_file),
-		  out_(out),
-		  input_(input),
-		  body_(body),
-		  header_(header),
-		  chunk_(chunk_buffer),
-		  control_(control_buffer),
-		  old_buffer_(old_buffer)
+		const Buffers &buffers) noexcept
+		: old_(old_file), out_(out), input_(input), body_(body), header_(header), buffers_(buffers)
 	{
 	}
 
@@ -253,31 +325,30 @@ private:
 		const auto next = [&] {
 			return body_.next();
 		};
-		const std::optional<std::uint64_t> length = get_uleb(next);
-		const std::optional<std::uint64_t> control_length = length ? get_uleb(next) : std::nullopt;
-		if (!control_length) {
-			if (std::optional<Error> error = body_.take_error()) {
-				return std::unexpected(std::move(*error));
+		std::array<std::uint64_t, 4> sizes{};
+		for (std::uint64_t &size : sizes) {
+			const std::optional<std::uint64_t> value = get_uleb(next);
+			if (!value) {
+				if (std::optional<Error> error = body_.take_error()) {
+					return std::unexpected(std::move(*error));
+				}
+				return invalid("a chunk header is malformed");
 			}
-			return invalid("a chunk header is malformed");
+			size = *value;
 		}
-		if (*length == 0 || *length > header_.chunk_size || *length > header_.new_size - produced_) {
+		const auto [length, control_length, runs_length, others_length] = sizes;
+		if (length == 0 || length > header_.chunk_size || length > header_.new_size - produced_) {
 			return invalid("a chunk has a bad size");
 		}
-		if (*control_length > header_.control_size) {
-			return invalid("a chunk has too many control bytes");
+		if (control_length > header_.control_size || runs_length > header_.runs_size) {
+			return invalid("a chunk has more control or run bytes than the header allows");
 		}
-		const std::span<std::byte> control = control_.first(static_cast<std::size_t>(*control_length));
-		const std::span<std::byte> data = chunk_.first(static_cast<std::size_t>(*length));
+		const std::span<std::byte> control = buffers_.control.first(static_cast<std::size_t>(control_length));
 		if (std::expected<void, Error> result = body_.read(control); !result) {
 			return result;
 		}
-		if (std::expected<void, Error> result = body_.read(data); !result) {
-			return result;
-		}
-
 		std::uint64_t copied = 0;
-		Control check(control, old_pos_, header_.old_size, *length);
+		Control check(control, old_pos_, header_.old_size, length);
 		while (!check.at_end()) {
 			const std::optional<Entry> entry = check.next();
 			if (!entry) {
@@ -288,49 +359,61 @@ private:
 		if (check.room() != 0) {
 			return invalid("a chunk's control entries do not add up to its size");
 		}
+		if (others_length > copied) {
+			return invalid("a chunk has more difference bytes than copied bytes");
+		}
 
-		std::size_t difference = 0;
-		auto literal = static_cast<std::size_t>(copied);
-		Control entries(control, old_pos_, header_.old_size, *length);
+		const std::span<std::byte> runs_bytes = buffers_.runs.first(static_cast<std::size_t>(runs_length));
+		const std::span<std::byte> data =
+			buffers_.chunk.first(static_cast<std::size_t>(others_length + (length - copied)));
+		if (std::expected<void, Error> result = body_.read(runs_bytes); !result) {
+			return result;
+		}
+		if (std::expected<void, Error> result = body_.read(data); !result) {
+			return result;
+		}
+		Runs runs(runs_bytes);
+		if (!runs.check(copied, others_length)) {
+			return invalid("a chunk's zero runs do not match its copies");
+		}
+
+		const std::span<const std::byte> others = data.first(static_cast<std::size_t>(others_length));
+		std::size_t other_at = 0;
+		auto literal_at = static_cast<std::size_t>(others_length);
+		Control entries(control, old_pos_, header_.old_size, length);
 		while (!entries.at_end()) {
-			const std::optional<Entry> next_entry = entries.next();
-			if (!next_entry) {
+			const std::optional<Entry> entry = entries.next();
+			if (!entry) {
 				return invalid("a control entry is out of range");
 			}
-			const Entry &entry = *next_entry;
-			const std::span<std::byte> target =
-				data.subspan(difference, static_cast<std::size_t>(entry.copy));
-			if (std::expected<void, Error> result = add_old(entry.old_pos, target); !result) {
+			if (std::expected<void, Error> result = copy(*entry, runs, others, other_at); !result) {
 				return result;
 			}
-			difference += target.size();
-			const std::span<std::byte> literals =
-				data.subspan(literal, static_cast<std::size_t>(entry.literal));
-			literal += literals.size();
-			if (std::expected<void, Error> result = write(target); !result) {
-				return result;
-			}
+			const std::span<const std::byte> literals =
+				data.subspan(literal_at, static_cast<std::size_t>(entry->literal));
+			literal_at += literals.size();
 			if (std::expected<void, Error> result = write(literals); !result) {
 				return result;
 			}
 		}
 		old_pos_ = entries.old_pos();
-		produced_ += *length;
+		produced_ += length;
 		return {};
 	}
 
-	std::expected<void, Error> add_old(std::uint64_t old_pos, std::span<std::byte> target) noexcept
+	std::expected<void, Error> copy(const Entry &entry, Runs &runs, std::span<const std::byte> others,
+					std::size_t &other_at) noexcept
 	{
-		for (std::size_t done = 0; done < target.size();) {
-			const std::span<std::byte> piece =
-				old_buffer_.first(std::min(old_buffer_.size(), target.size() - done));
-			if (!old_.read(old_.context, old_pos + done, piece)) {
+		for (std::uint64_t done = 0; done < entry.copy;) {
+			const std::span<std::byte> piece = buffers_.old.first(static_cast<std::size_t>(
+				std::min<std::uint64_t>(buffers_.old.size(), entry.copy - done)));
+			if (!old_.read(old_.context, entry.old_pos + done, piece)) {
 				return std::unexpected(
 					make_error(ErrorCode::kIo, input_.offset(), "reading the old file failed"));
 			}
-			for (std::size_t i = 0; i < piece.size(); ++i) {
-				target[done + i] = static_cast<std::byte>(static_cast<unsigned>(target[done + i]) +
-									  static_cast<unsigned>(piece[i]));
+			runs.apply(piece, others, other_at);
+			if (std::expected<void, Error> result = write(piece); !result) {
+				return result;
 			}
 			done += piece.size();
 		}
@@ -355,9 +438,7 @@ private:
 	PatchInput &input_;
 	Body &body_;
 	const Header &header_;
-	std::span<std::byte> chunk_;
-	std::span<std::byte> control_;
-	std::span<std::byte> old_buffer_;
+	Buffers buffers_;
 	Hasher hasher_;
 	std::uint64_t produced_ = 0;
 	std::uint64_t old_pos_ = 0;
@@ -422,9 +503,10 @@ std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer o
 	Buffer old_buffer;
 	Buffer chunk;
 	Buffer control;
+	Buffer runs;
 	if (!workspace.allocate(workspace_size) || !patch_buffer.allocate(kPatchBufferSize) ||
 	    !old_buffer.allocate(kOldBufferSize) || !chunk.allocate(header->chunk_size) ||
-	    !control.allocate(header->control_size)) {
+	    !control.allocate(header->control_size) || !runs.allocate(header->runs_size)) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
 	}
 	input.rebind(patch_buffer.span());
@@ -446,7 +528,9 @@ std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer o
 		return result;
 	}
 	Body body(input, stream);
-	Decoder decoder(old_file, out, input, body, *header, chunk.span(), control.span(), old_buffer.span());
+	Decoder decoder(
+		old_file, out, input, body, *header,
+		{.chunk = chunk.span(), .control = control.span(), .runs = runs.span(), .old = old_buffer.span()});
 	return decoder.run(options);
 }
 
