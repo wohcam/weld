@@ -4,17 +4,22 @@ find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-add_library(weld STATIC apply.cpp diff.cpp encoder.cpp format.cpp hash.cpp matcher.cpp suffix_array.cpp version.cpp)
+add_library(weld STATIC apply.cpp diff.cpp encoder.cpp file.cpp format.cpp hash.cpp matcher.cpp suffix_array.cpp
+	version.cpp $<IF:$<PLATFORM_ID:Windows>,file_win.cpp,file_posix.cpp>)
 add_library(weld::weld ALIAS weld)
 target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" FILES
 	"${PROJECT_SOURCE_DIR}/include/weld/config.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/error.hpp"
+	"${PROJECT_SOURCE_DIR}/include/weld/file.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/io.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/patch.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/version.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/weld.hpp")
 target_compile_features(weld PUBLIC $<IF:$<CXX_COMPILER_ID:MSVC>,cxx_std_23,cxx_std_26>)
 target_compile_definitions(weld PRIVATE WELD_VERSION="${PROJECT_VERSION}" XXH_STATIC_LINKING_ONLY ZSTD_STATIC_LINKING_ONLY)
+if(WIN32)
+	target_compile_definitions(weld PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 target_link_libraries(weld PRIVATE zstd::libzstd xxHash::xxhash Threads::Threads)
 weld_target_defaults(weld)
 

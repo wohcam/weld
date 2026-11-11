@@ -1,5 +1,5 @@
-add_executable(weld_unit_tests apply_test.cpp data_test.cpp matcher_test.cpp roundtrip_test.cpp smoke_test.cpp
-	suffix_array_test.cpp)
+add_executable(weld_unit_tests apply_test.cpp data_test.cpp file_test.cpp matcher_test.cpp roundtrip_test.cpp
+	smoke_test.cpp suffix_array_test.cpp)
 target_include_directories(weld_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(weld_unit_tests PRIVATE weld::weld zstd::libzstd GTest::gmock GTest::gtest_main)
 target_compile_definitions(weld_unit_tests PRIVATE WELD_TEST_VERSION="${PROJECT_VERSION}"

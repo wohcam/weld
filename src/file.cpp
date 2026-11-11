@@ -1,0 +1,173 @@
+#include "file_system.hpp"
+#include "format.hpp"
+
+#include <weld/error.hpp>
+#include <weld/file.hpp>
+#include <weld/patch.hpp>
+
+#if !WELD_IMPORT_STD
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <system_error>
+#include <utility>
+#endif
+
+namespace weld::detail {
+namespace {
+
+struct PatchFile {
+	InputFile *file = nullptr;
+	std::uint64_t offset = 0;
+	bool failed = false;
+
+	std::optional<std::size_t> operator()(std::span<std::byte> buffer) noexcept
+	{
+		const std::optional<std::size_t> read = file->read_some(offset, buffer);
+		if (read) {
+			offset += *read;
+		}
+		failed = !read;
+		return read;
+	}
+};
+
+struct OldFile {
+	InputFile *file = nullptr;
+	bool failed = false;
+
+	std::uint64_t size() const noexcept { return file->size(); }
+	bool read(std::uint64_t offset, std::span<std::byte> buffer) noexcept
+	{
+		failed = !file->read(offset, buffer);
+		return !failed;
+	}
+};
+
+struct NewFile {
+	OutputFile *file = nullptr;
+	bool failed = false;
+
+	bool operator()(std::span<const std::byte> data) noexcept
+	{
+		failed = !file->write(data);
+		return !failed;
+	}
+};
+
+bool same_file(const std::filesystem::path &a, const std::filesystem::path &b) noexcept
+{
+	std::error_code error;
+	return std::filesystem::equivalent(a, b, error) && !error;
+}
+
+std::expected<void, Error> check_output(const std::filesystem::path &output, const std::filesystem::path &first,
+					const std::filesystem::path &second) noexcept
+{
+	if (same_file(output, first) || same_file(output, second)) {
+		return std::unexpected(
+			make_error(ErrorCode::kInvalidArgument, 0, "the output is one of the input files"));
+	}
+	return {};
+}
+
+// Replaces a generic read or write failure with the system message of the file that failed.
+Error explain(Error error, const OldFile &old_file, const PatchFile &patch, const NewFile &out) noexcept
+{
+	if (error.code != ErrorCode::kIo) {
+		return error;
+	}
+	const std::uint64_t offset = error.offset;
+	if (old_file.failed) {
+		error = old_file.file->error();
+	} else if (patch.failed) {
+		error = patch.file->error();
+	} else if (out.failed) {
+		error = out.file->error();
+	}
+	error.offset = offset;
+	return error;
+}
+
+} // namespace
+} // namespace weld::detail
+
+namespace weld {
+
+std::expected<PatchInfo, Error> inspect_file(const std::filesystem::path &patch) noexcept
+{
+	std::expected<detail::InputFile, Error> file = detail::InputFile::open(patch);
+	if (!file) {
+		return std::unexpected(std::move(file.error()));
+	}
+	detail::PatchFile source{&*file};
+	std::expected<PatchInfo, Error> info = inspect(source);
+	if (!info && source.failed) {
+		return std::unexpected(file->error());
+	}
+	return info;
+}
+
+std::expected<void, Error> apply_file(const std::filesystem::path &old_file, const std::filesystem::path &patch,
+				      const std::filesystem::path &new_file, const ApplyOptions &options,
+				      const FileOptions &file_options) noexcept
+{
+	if (std::expected<void, Error> checked = detail::check_output(new_file, old_file, patch); !checked) {
+		return checked;
+	}
+	std::expected<detail::InputFile, Error> old_input = detail::InputFile::open(old_file);
+	if (!old_input) {
+		return std::unexpected(std::move(old_input.error()));
+	}
+	std::expected<detail::InputFile, Error> patch_input = detail::InputFile::open(patch);
+	if (!patch_input) {
+		return std::unexpected(std::move(patch_input.error()));
+	}
+	std::expected<detail::OutputFile, Error> output = detail::OutputFile::create(new_file, file_options.overwrite);
+	if (!output) {
+		return std::unexpected(std::move(output.error()));
+	}
+	detail::OldFile old_source{&*old_input};
+	detail::PatchFile patch_source{&*patch_input};
+	detail::NewFile sink{&*output};
+	std::expected<void, Error> applied = apply(old_source, patch_source, sink, options);
+	if (!applied) {
+		return std::unexpected(detail::explain(std::move(applied.error()), old_source, patch_source, sink));
+	}
+	return output->commit();
+}
+
+std::expected<void, Error> diff_file(const std::filesystem::path &old_file, const std::filesystem::path &new_file,
+				     const std::filesystem::path &patch, const DiffOptions &options,
+				     const FileOptions &file_options) noexcept
+{
+	if (std::expected<void, Error> checked = detail::check_output(patch, old_file, new_file); !checked) {
+		return checked;
+	}
+	std::expected<detail::MappedFile, Error> old_data = detail::MappedFile::open(old_file);
+	if (!old_data) {
+		return std::unexpected(std::move(old_data.error()));
+	}
+	std::expected<detail::MappedFile, Error> new_data = detail::MappedFile::open(new_file);
+	if (!new_data) {
+		return std::unexpected(std::move(new_data.error()));
+	}
+	std::expected<detail::OutputFile, Error> output = detail::OutputFile::create(patch, file_options.overwrite);
+	if (!output) {
+		return std::unexpected(std::move(output.error()));
+	}
+	detail::NewFile sink{&*output};
+	std::expected<void, Error> made = diff(old_data->bytes(), new_data->bytes(), sink, options);
+	if (!made) {
+		if (sink.failed) {
+			return std::unexpected(output->error());
+		}
+		return made;
+	}
+	return output->commit();
+}
+
+} // namespace weld

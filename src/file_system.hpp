@@ -1,0 +1,100 @@
+#pragma once
+
+#include <weld/config.hpp> // IWYU pragma: export
+#include <weld/error.hpp>
+
+#if WELD_IMPORT_STD
+import std;
+#else
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#endif
+
+namespace weld::detail {
+
+// A file opened for reading at offsets. Failed reads keep the system error for the message.
+class InputFile {
+public:
+	static std::expected<InputFile, Error> open(const std::filesystem::path &path) noexcept;
+
+	InputFile(const InputFile &) = delete;
+	InputFile(InputFile &&other) noexcept;
+	InputFile &operator=(const InputFile &) = delete;
+	InputFile &operator=(InputFile &&) = delete;
+	~InputFile();
+
+	std::uint64_t size() const noexcept { return size_; }
+	// Reads up to buffer.size() bytes; 0 at the end of the file.
+	std::optional<std::size_t> read_some(std::uint64_t offset, std::span<std::byte> buffer) noexcept;
+	bool read(std::uint64_t offset, std::span<std::byte> buffer) noexcept;
+	// "cannot read <path>: <system message>" after a failed read.
+	Error error() const noexcept;
+	std::intptr_t handle() const noexcept { return handle_; }
+
+private:
+	InputFile(std::intptr_t handle, std::uint64_t size, std::filesystem::path path) noexcept;
+
+	std::intptr_t handle_;
+	std::uint64_t size_;
+	std::filesystem::path path_;
+	std::error_code error_;
+};
+
+// A whole file mapped read-only into memory.
+class MappedFile {
+public:
+	static std::expected<MappedFile, Error> open(const std::filesystem::path &path) noexcept;
+
+	MappedFile(const MappedFile &) = delete;
+	MappedFile(MappedFile &&other) noexcept;
+	MappedFile &operator=(const MappedFile &) = delete;
+	MappedFile &operator=(MappedFile &&) = delete;
+	~MappedFile();
+
+	std::span<const std::byte> bytes() const noexcept { return view_; }
+
+private:
+	explicit MappedFile(std::span<std::byte> view) noexcept : view_(view) {}
+
+	std::span<std::byte> view_;
+};
+
+// A new file written under a temporary name beside its destination; commit() renames it into place, and the
+// destructor deletes it if commit() did not succeed.
+class OutputFile {
+public:
+	static std::expected<OutputFile, Error> create(const std::filesystem::path &destination,
+						       bool overwrite) noexcept;
+
+	OutputFile(const OutputFile &) = delete;
+	OutputFile(OutputFile &&other) noexcept;
+	OutputFile &operator=(const OutputFile &) = delete;
+	OutputFile &operator=(OutputFile &&) = delete;
+	~OutputFile();
+
+	bool write(std::span<const std::byte> data) noexcept;
+	std::expected<void, Error> commit() noexcept;
+	// "cannot write <path>: <system message>" after a failed write.
+	Error error() const noexcept;
+
+private:
+	OutputFile(std::intptr_t handle, std::filesystem::path temporary, std::filesystem::path destination,
+		   bool overwrite) noexcept;
+
+	std::intptr_t handle_;
+	std::filesystem::path temporary_;
+	std::filesystem::path destination_;
+	bool overwrite_;
+	std::error_code error_;
+};
+
+Error system_error(std::string_view what, const std::filesystem::path &path, std::error_code error) noexcept;
+
+} // namespace weld::detail

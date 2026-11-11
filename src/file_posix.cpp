@@ -1,0 +1,282 @@
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+
+#include "file_system.hpp"
+#include "format.hpp"
+
+#include <weld/error.hpp>
+
+#if !WELD_IMPORT_STD
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <expected>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <system_error>
+#include <utility>
+#endif
+
+namespace weld::detail {
+namespace {
+
+constexpr std::intptr_t kInvalid = -1;
+constexpr std::size_t kMaxIo = std::size_t{1} << 30;
+
+int native(std::intptr_t handle) noexcept
+{
+	return static_cast<int>(handle);
+}
+
+std::error_code last_error() noexcept
+{
+	return {errno, std::system_category()};
+}
+
+Error out_of_memory() noexcept
+{
+	return make_error(ErrorCode::kOutOfMemory, 0, "out of memory");
+}
+
+} // namespace
+
+Error system_error(std::string_view what, const std::filesystem::path &path, std::error_code error) noexcept
+{
+	try {
+		std::string detail(what);
+		detail += ' ';
+		detail += path.string();
+		detail += ": ";
+		detail += error.message();
+		return Error{ErrorCode::kIo, 0, std::move(detail)};
+	} catch (const std::exception &) {
+		return make_error(ErrorCode::kIo, 0, what);
+	}
+}
+
+InputFile::InputFile(std::intptr_t handle, std::uint64_t size, std::filesystem::path path) noexcept
+	: handle_(handle), size_(size), path_(std::move(path))
+{
+}
+
+InputFile::InputFile(InputFile &&other) noexcept
+	: handle_(std::exchange(other.handle_, kInvalid)),
+	  size_(other.size_),
+	  path_(std::move(other.path_)),
+	  error_(other.error_)
+{
+}
+
+InputFile::~InputFile()
+{
+	if (handle_ != kInvalid) {
+		close(native(handle_));
+	}
+}
+
+std::expected<InputFile, Error> InputFile::open(const std::filesystem::path &path) noexcept
+{
+	try {
+		const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+		if (file < 0) {
+			return std::unexpected(system_error("cannot open", path, last_error()));
+		}
+		struct stat status{};
+		if (fstat(file, &status) != 0 || !S_ISREG(status.st_mode)) {
+			const std::error_code error = S_ISREG(status.st_mode)
+							      ? last_error()
+							      : std::make_error_code(std::errc::invalid_argument);
+			close(file);
+			return std::unexpected(system_error("cannot read", path, error));
+		}
+		return InputFile(file, static_cast<std::uint64_t>(status.st_size), path);
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::optional<std::size_t> InputFile::read_some(std::uint64_t offset, std::span<std::byte> buffer) noexcept
+{
+	if (offset >= size_ || buffer.empty()) {
+		return 0;
+	}
+	for (;;) {
+		const ssize_t read = pread(native(handle_), buffer.data(), std::min(buffer.size(), kMaxIo),
+					   static_cast<off_t>(offset));
+		if (read >= 0) {
+			return static_cast<std::size_t>(read);
+		}
+		if (errno != EINTR) {
+			error_ = last_error();
+			return std::nullopt;
+		}
+	}
+}
+
+bool InputFile::read(std::uint64_t offset, std::span<std::byte> buffer) noexcept
+{
+	while (!buffer.empty()) {
+		const std::optional<std::size_t> read = read_some(offset, buffer);
+		if (!read) {
+			return false;
+		}
+		if (*read == 0) {
+			error_ = std::make_error_code(std::errc::io_error);
+			return false;
+		}
+		offset += *read;
+		buffer = buffer.subspan(*read);
+	}
+	return true;
+}
+
+Error InputFile::error() const noexcept
+{
+	return system_error("cannot read", path_, error_);
+}
+
+MappedFile::MappedFile(MappedFile &&other) noexcept : view_(std::exchange(other.view_, {})) {}
+
+MappedFile::~MappedFile()
+{
+	if (!view_.empty()) {
+		munmap(view_.data(), view_.size());
+	}
+}
+
+std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &path) noexcept
+{
+	std::expected<InputFile, Error> file = InputFile::open(path);
+	if (!file) {
+		return std::unexpected(std::move(file.error()));
+	}
+	if (file->size() == 0) {
+		return MappedFile({});
+	}
+	void *view = mmap(nullptr, file->size(), PROT_READ, MAP_PRIVATE, native(file->handle()), 0);
+	if (view == MAP_FAILED) {
+		return std::unexpected(system_error("cannot map", path, last_error()));
+	}
+	return MappedFile({static_cast<std::byte *>(view), static_cast<std::size_t>(file->size())});
+}
+
+OutputFile::OutputFile(std::intptr_t handle, std::filesystem::path temporary, std::filesystem::path destination,
+		       bool overwrite) noexcept
+	: handle_(handle), temporary_(std::move(temporary)), destination_(std::move(destination)), overwrite_(overwrite)
+{
+}
+
+OutputFile::OutputFile(OutputFile &&other) noexcept
+	: handle_(std::exchange(other.handle_, kInvalid)),
+	  temporary_(std::move(other.temporary_)),
+	  destination_(std::move(other.destination_)),
+	  overwrite_(other.overwrite_),
+	  error_(other.error_)
+{
+	other.temporary_.clear();
+}
+
+OutputFile::~OutputFile()
+{
+	if (handle_ != kInvalid) {
+		close(native(handle_));
+	}
+	if (!temporary_.empty()) {
+		unlink(temporary_.c_str());
+	}
+}
+
+std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path &destination, bool overwrite) noexcept
+{
+	try {
+		std::error_code error;
+		if (!overwrite && std::filesystem::exists(destination, error)) {
+			return std::unexpected(
+				make_error(ErrorCode::kExists, 0, destination.string() + " already exists"));
+		}
+		const std::string stem = destination.filename().string() + ".weld-" + std::to_string(getpid());
+		for (int attempt = 0; attempt < 100; ++attempt) {
+			std::filesystem::path temporary =
+				destination.parent_path() / (stem + "-" + std::to_string(attempt) + ".tmp");
+			const int file = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+			if (file >= 0) {
+				return OutputFile(file, std::move(temporary), destination, overwrite);
+			}
+			if (errno != EEXIST) {
+				return std::unexpected(system_error("cannot create", temporary, last_error()));
+			}
+		}
+		return std::unexpected(make_error(ErrorCode::kIo, 0,
+						  "cannot find a free temporary name beside " + destination.string()));
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+bool OutputFile::write(std::span<const std::byte> data) noexcept
+{
+	while (!data.empty()) {
+		const ssize_t written = ::write(native(handle_), data.data(), std::min(data.size(), kMaxIo));
+		if (written < 0 && errno == EINTR) {
+			continue;
+		}
+		if (written <= 0) {
+			error_ = written < 0 ? last_error() : std::make_error_code(std::errc::io_error);
+			return false;
+		}
+		data = data.subspan(static_cast<std::size_t>(written));
+	}
+	return true;
+}
+
+std::expected<void, Error> OutputFile::commit() noexcept
+{
+	try {
+		if (fsync(native(handle_)) != 0) {
+			return std::unexpected(system_error("cannot write", temporary_, last_error()));
+		}
+		close(native(std::exchange(handle_, kInvalid)));
+		int result = 0;
+		if (overwrite_) {
+			result = rename(temporary_.c_str(), destination_.c_str());
+		} else {
+			result = renameat2(AT_FDCWD, temporary_.c_str(), AT_FDCWD, destination_.c_str(),
+					   RENAME_NOREPLACE);
+			// Some file systems cannot rename without replacing; check first there.
+			if (result != 0 && (errno == EINVAL || errno == ENOSYS)) {
+				std::error_code error;
+				if (std::filesystem::exists(destination_, error)) {
+					errno = EEXIST;
+				} else {
+					result = rename(temporary_.c_str(), destination_.c_str());
+				}
+			}
+		}
+		if (result != 0) {
+			if (errno == EEXIST) {
+				return std::unexpected(
+					make_error(ErrorCode::kExists, 0, destination_.string() + " already exists"));
+			}
+			return std::unexpected(system_error("cannot rename to", destination_, last_error()));
+		}
+		temporary_.clear();
+		return {};
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+Error OutputFile::error() const noexcept
+{
+	return system_error("cannot write", temporary_, error_);
+}
+
+} // namespace weld::detail

@@ -1,0 +1,148 @@
+#include <weld/file.hpp>
+#include <weld/weld.hpp>
+
+#include <charconv>
+#include <cstddef>
+#include <cstdio>
+#include <exception>
+#include <expected>
+#include <format>
+#include <print>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace {
+
+constexpr int kFailure = 1;
+constexpr int kUsage = 2;
+
+constexpr std::string_view kHelp = R"(Usage:
+  weld diff <old> <new> <patch>    write a patch that turns old into new
+  weld apply <old> <patch> <new>   rebuild new from old and the patch
+  weld info <patch>                show what a patch holds
+
+Options:
+  --force           replace an existing output file
+  --level N         zstd level for diff, 1 to 22 (default 19)
+  --window-log N    zstd window log for diff, 10 to 31 (default 23)
+  --version         print the version
+  --help            print this help
+)";
+
+struct Arguments {
+	std::string command;
+	std::vector<std::string> paths;
+	weld::DiffOptions diff;
+	weld::FileOptions file;
+};
+
+int usage(std::string_view problem)
+{
+	std::println(stderr, "weld: {}", problem);
+	std::println(stderr, "Run 'weld --help' for usage.");
+	return kUsage;
+}
+
+int failure(const weld::Error &error)
+{
+	std::println(stderr, "weld: {}", error.detail.empty() ? "failed" : error.detail);
+	return kFailure;
+}
+
+bool parse_int(std::string_view text, int &value)
+{
+	const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+	return error == std::errc{} && end == text.data() + text.size();
+}
+
+std::string hex(const weld::Hash &hash)
+{
+	std::string text;
+	for (const std::byte b : hash) {
+		text += std::format("{:02x}", static_cast<unsigned>(b));
+	}
+	return text;
+}
+
+int info(const std::string &path)
+{
+	const std::expected<weld::PatchInfo, weld::Error> info = weld::inspect_file(path);
+	if (!info) {
+		return failure(info.error());
+	}
+	std::println("version           {}", info->version);
+	std::println("old size          {}", info->old_size);
+	std::println("old XXH3-128      {}", hex(info->old_hash));
+	std::println("new size          {}", info->new_size);
+	std::println("new XXH3-128      {}", hex(info->new_hash));
+	std::println("apply memory      {}", info->memory);
+	std::println("executable-aware  {}", info->executable_aware ? "yes" : "no");
+	return 0;
+}
+
+int run(std::span<char *> argv)
+{
+	Arguments arguments;
+	for (std::size_t i = 1; i < argv.size(); ++i) {
+		const std::string_view argument = argv[i];
+		if (argument == "--help" || argument == "-h") {
+			std::print("{}", kHelp);
+			return 0;
+		}
+		if (argument == "--version") {
+			std::println("weld {}", weld::version());
+			return 0;
+		}
+		if (argument == "--force") {
+			arguments.file.overwrite = true;
+		} else if (argument == "--level" || argument == "--window-log") {
+			int &value = argument == "--level" ? arguments.diff.level : arguments.diff.window_log;
+			if (i + 1 == argv.size() || !parse_int(argv[i + 1], value)) {
+				return usage(std::format("{} needs a number", argument));
+			}
+			++i;
+		} else if (argument.starts_with("--")) {
+			return usage(std::format("unknown option {}", argument));
+		} else if (arguments.command.empty()) {
+			arguments.command = argument;
+		} else {
+			arguments.paths.emplace_back(argument);
+		}
+	}
+
+	const std::size_t needed = arguments.command == "info" ? 1 : 3;
+	if (arguments.command != "diff" && arguments.command != "apply" && arguments.command != "info") {
+		return usage(arguments.command.empty() ? "no command"
+						       : std::format("unknown command {}", arguments.command));
+	}
+	if (arguments.paths.size() != needed) {
+		return usage(
+			std::format("{} takes {} file {}", arguments.command, needed, needed == 1 ? "name" : "names"));
+	}
+	if (arguments.command == "info") {
+		return info(arguments.paths[0]);
+	}
+	const std::expected<void, weld::Error> result =
+		arguments.command == "diff" ? weld::diff_file(arguments.paths[0], arguments.paths[1],
+							      arguments.paths[2], arguments.diff, arguments.file)
+					    : weld::apply_file(arguments.paths[0], arguments.paths[1],
+							       arguments.paths[2], {}, arguments.file);
+	return result ? 0 : failure(result.error());
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+	try {
+		return run({argv, static_cast<std::size_t>(argc)});
+	} catch (const std::exception &error) {
+		std::fputs("weld: ", stderr);
+		std::fputs(error.what(), stderr);
+		std::fputs("\n", stderr);
+		return kFailure;
+	}
+}

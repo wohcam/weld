@@ -14,6 +14,11 @@ if(WELD_COVERAGE)
 endif()
 
 add_subdirectory(unit)
+add_test(NAME tool COMMAND "${CMAKE_COMMAND}" "-DWELD=$<TARGET_FILE:weld_tool>" "-DDATA=${CMAKE_CURRENT_SOURCE_DIR}/data"
+	"-DWORK=${CMAKE_CURRENT_BINARY_DIR}/tool" -P "${CMAKE_CURRENT_SOURCE_DIR}/tool/run.cmake")
+if(weld_test_properties)
+	set_tests_properties(tool PROPERTIES ${weld_test_properties})
+endif()
 if(WELD_FUZZ)
 	add_subdirectory(fuzz)
 endif()
@@ -24,7 +29,7 @@ if(WELD_COVERAGE)
 	add_test(NAME coverage_report COMMAND "${CMAKE_COMMAND}"
 		"-DPROFDATA=${WELD_LLVM_PROFDATA}" "-DLLVM_COV=${WELD_LLVM_COV}" "-DPROFILES=${profiles}"
 		"-DSOURCES=${PROJECT_SOURCE_DIR}/src"
-		"-DBINARIES=$<TARGET_FILE:weld_unit_tests>|$<TARGET_FILE:weld_memory_tests>"
+		"-DBINARIES=$<TARGET_FILE:weld_unit_tests>|$<TARGET_FILE:weld_memory_tests>|$<TARGET_FILE:weld_tool>"
 		-P "${PROJECT_SOURCE_DIR}/cmake/WeldCoverage.cmake")
 	set_tests_properties(coverage_report PROPERTIES FIXTURES_CLEANUP weld_coverage)
 endif()

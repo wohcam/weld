@@ -15,4 +15,5 @@
 !/include/
 !/src/
 !/tests/
+!/tools/
 !/vcpkg.json
