@@ -3,7 +3,19 @@ module;
 #include <weld/config.hpp>
 
 #if !WELD_IMPORT_STD
+#include <array>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stop_token>
+#include <string>
 #include <string_view>
+#include <type_traits>
+#include <vector>
 #endif
 
 export module weld;

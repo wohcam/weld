@@ -8,6 +8,9 @@ add_library(weld STATIC matcher.cpp suffix_array.cpp version.cpp)
 add_library(weld::weld ALIAS weld)
 target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" FILES
 	"${PROJECT_SOURCE_DIR}/include/weld/config.hpp"
+	"${PROJECT_SOURCE_DIR}/include/weld/error.hpp"
+	"${PROJECT_SOURCE_DIR}/include/weld/io.hpp"
+	"${PROJECT_SOURCE_DIR}/include/weld/patch.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/version.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/weld.hpp")
 target_compile_features(weld PUBLIC $<IF:$<CXX_COMPILER_ID:MSVC>,cxx_std_23,cxx_std_26>)

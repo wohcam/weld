@@ -1,0 +1,91 @@
+#pragma once
+
+#include "config.hpp" // IWYU pragma: export
+#include "error.hpp"
+#include "io.hpp"
+
+#ifndef WELD_MODULE
+#if WELD_IMPORT_STD
+import std;
+#else
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <stop_token>
+#include <vector>
+#endif
+#endif
+
+namespace weld {
+
+// XXH3-128 in its canonical (big-endian) byte order.
+WELD_EXPORT using Hash = std::array<std::byte, 16>;
+
+WELD_EXPORT struct PatchInfo {
+	std::uint32_t version = 0;
+	std::uint64_t old_size = 0;
+	std::uint64_t new_size = 0;
+	Hash old_hash{};
+	Hash new_hash{};
+	// Heap bytes apply allocates for this patch.
+	std::uint64_t memory = 0;
+	bool executable_aware = false;
+};
+
+WELD_EXPORT struct ApplyOptions {
+	std::uint64_t memory_limit = std::uint64_t{64} << 20;
+	bool verify_old = true;
+	std::stop_token stop{};
+};
+
+WELD_EXPORT struct DiffOptions {
+	int level = 19;
+	int window_log = 23;
+	std::stop_token stop{};
+};
+
+namespace detail {
+
+[[nodiscard]] std::expected<PatchInfo, Error> inspect(PatchReader patch) noexcept;
+[[nodiscard]] std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer out,
+					       const ApplyOptions &options) noexcept;
+[[nodiscard]] std::expected<void, Error> diff(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+					      Writer out, const DiffOptions &options) noexcept;
+
+} // namespace detail
+
+// Reads and checks the patch header only.
+WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> inspect(std::span<const std::byte> patch) noexcept;
+
+WELD_EXPORT template<PatchSource Patch> [[nodiscard]] std::expected<PatchInfo, Error> inspect(Patch &&patch) noexcept
+{
+	return detail::inspect(detail::patch_reader(patch));
+}
+
+// Writes the new file to out in order. On success out received exactly the new size; on error, what it received is
+// to be discarded. The callables are borrowed for the call and invoked on the calling thread, one at a time.
+WELD_EXPORT template<OldSource Old, PatchSource Patch, Sink Out>
+[[nodiscard]] std::expected<void, Error> apply(Old &&old_file, Patch &&patch, Out &&out,
+					       const ApplyOptions &options = {}) noexcept
+{
+	return detail::apply(detail::old_reader(old_file), detail::patch_reader(patch), detail::writer(out), options);
+}
+
+WELD_EXPORT [[nodiscard]] std::expected<std::vector<std::byte>, Error>
+apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, const ApplyOptions &options = {}) noexcept;
+
+// Writes a patch from old_data to new_data to out, after checking that it applies.
+WELD_EXPORT template<Sink Out>
+[[nodiscard]] std::expected<void, Error> diff(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+					      Out &&out, const DiffOptions &options = {}) noexcept
+{
+	return detail::diff(old_data, new_data, detail::writer(out), options);
+}
+
+WELD_EXPORT [[nodiscard]] std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old_data,
+									    std::span<const std::byte> new_data,
+									    const DiffOptions &options = {}) noexcept;
+
+} // namespace weld

@@ -62,6 +62,11 @@ function(weld_target_defaults target)
 	endif()
 
 	if(WELD_CLANG_TIDY)
-		set_target_properties(${target} PROPERTIES CXX_CLANG_TIDY "${WELD_CLANG_TIDY_EXE}")
+		set(tidy "${WELD_CLANG_TIDY_EXE}")
+		if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+			# clang-tidy in cl mode turns exceptions off again after the compile command's /EHsc.
+			list(APPEND tidy --extra-arg=/EHsc)
+		endif()
+		set_target_properties(${target} PROPERTIES CXX_CLANG_TIDY "${tidy}")
 	endif()
 endfunction()
