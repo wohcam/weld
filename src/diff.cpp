@@ -1,9 +1,11 @@
 #include <zstd.h>
 
+#include "blocks.hpp"
 #include "encoder.hpp"
 #include "format.hpp"
 #include "memory_io.hpp"
 #include "matcher.hpp"
+#include "parallel.hpp"
 #include "suffix_array.hpp"
 
 #include <weld/error.hpp>
@@ -18,6 +20,7 @@
 #include <expected>
 #include <limits>
 #include <span>
+#include <stop_token>
 #include <utility>
 #include <vector>
 #endif
@@ -25,19 +28,56 @@
 namespace weld::detail {
 namespace {
 
+// The search runs on blocks of this many new bytes, so its copies do not depend on the thread count.
+constexpr std::size_t kSearchBlock = std::size_t{256} << 10;
+
 Error cancelled() noexcept
 {
 	return make_error(ErrorCode::kCancelled, 0, "cancelled");
 }
 
 template<class Index>
-std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<const std::byte> new_data)
+std::vector<Copy> search_copies(const Packed &packed, Workers &workers, const std::stop_token &stop)
 {
-	std::vector<Index> sa(old_data.size());
-	build_suffix_array<Index>(old_data, sa);
-	Workers one(1);
-	const auto ranges = prefix_ranges<Index>(old_data, sa, one);
-	return match<Index>(old_data, sa, ranges, new_data, nullptr, LiteralPricing::kPlain);
+	std::vector<Index> sa(packed.old_view.size());
+	build_suffix_array<Index>(packed.old_view, sa);
+	const std::vector<Index> ranges = prefix_ranges<Index>(packed.old_view, sa, workers);
+	const std::size_t blocks = (packed.new_view.size() + kSearchBlock - 1) / kSearchBlock;
+	std::vector<std::vector<Copy>> found(blocks);
+	workers.run(blocks, [&](std::size_t block) {
+		if (stop.stop_requested()) {
+			return;
+		}
+		const std::size_t begin = block * kSearchBlock;
+		const auto part =
+			packed.new_view.subspan(begin, std::min(kSearchBlock, packed.new_view.size() - begin));
+		found[block] = match<Index>(packed.old_view, sa, ranges, part, nullptr, LiteralPricing::kPlain);
+		for (Copy &copy : found[block]) {
+			copy.new_pos += begin;
+		}
+	});
+	std::vector<Copy> copies;
+	for (const std::vector<Copy> &part : found) {
+		copies.insert(copies.end(), part.begin(), part.end());
+	}
+	return copies;
+}
+
+std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+			      Workers &workers, const std::stop_token &stop)
+{
+	const std::vector<Copy> blocks = match_blocks(old_data, new_data, workers);
+	if (stop.stop_requested()) {
+		return {};
+	}
+	const Packed packed = pack(old_data, new_data, blocks);
+	std::vector<Copy> copies;
+	if (!packed.old_view.empty() && !packed.new_view.empty()) {
+		copies = std::cmp_less_equal(packed.old_view.size(), std::numeric_limits<std::int32_t>::max())
+				 ? search_copies<std::uint32_t>(packed, workers, stop)
+				 : search_copies<std::uint64_t>(packed, workers, stop);
+	}
+	return unpack(std::move(copies), packed, blocks, old_data, new_data);
 }
 
 struct Compare {
@@ -63,17 +103,20 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	if (std::cmp_less(options.window_log, kMinWindowLog) || std::cmp_greater(options.window_log, kMaxWindowLog)) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the window log is out of range"));
 	}
+	if (options.threads < 0) {
+		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
+	}
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	const std::vector<Copy> copies = old_data.size() < std::numeric_limits<std::uint32_t>::max()
-						 ? find_copies<std::uint32_t>(old_data, new_data)
-						 : find_copies<std::uint64_t>(old_data, new_data);
+	Workers workers(thread_count(options.threads));
+	const std::vector<Copy> copies = find_copies(old_data, new_data, workers, options.stop);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
 	std::expected<std::vector<std::byte>, Error> patch =
-		encode(old_data, new_data, copies, {.level = options.level, .window_log = options.window_log});
+		encode(old_data, new_data, copies,
+		       {.level = options.level, .window_log = options.window_log, .threads = workers.count()});
 	if (!patch) {
 		return patch;
 	}

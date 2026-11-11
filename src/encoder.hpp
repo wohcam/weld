@@ -20,6 +20,7 @@ namespace weld::detail {
 struct EncodeOptions {
 	int level = 19;
 	int window_log = 23;
+	unsigned threads = 1;
 	std::uint64_t chunk_size = std::uint64_t{8} << 20;
 };
 

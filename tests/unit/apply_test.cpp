@@ -3,6 +3,7 @@
 #include "hash.hpp"
 #include "matcher.hpp"
 #include "memory_io.hpp"
+#include "parallel.hpp"
 #include "suffix_array.hpp"
 #include "test_data.hpp"
 

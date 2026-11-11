@@ -180,6 +180,8 @@ std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &p
 	if (view == nullptr) {
 		return std::unexpected(system_error("cannot map", path, error));
 	}
+	WIN32_MEMORY_RANGE_ENTRY range{view, static_cast<SIZE_T>(file->size())};
+	PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
 	return MappedFile({static_cast<std::byte *>(view), static_cast<std::size_t>(file->size())});
 }
 

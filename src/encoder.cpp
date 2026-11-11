@@ -12,6 +12,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <memory>
 #include <span>
@@ -29,6 +30,16 @@ void split_zero_runs(std::span<const std::byte> differences, std::vector<std::by
 	constexpr std::size_t kMinZeroRun = 2;
 	const auto zeros_at = [&](std::size_t at) {
 		std::size_t count = 0;
+		while (at + count + sizeof(std::uint64_t) <= differences.size()) {
+			std::uint64_t word = 0;
+			std::memcpy(&word, &differences[at + count], sizeof word);
+			if (word != 0) {
+				const int bits = std::endian::native == std::endian::little ? std::countr_zero(word)
+											    : std::countl_zero(word);
+				return count + (static_cast<std::size_t>(bits) / 8);
+			}
+			count += sizeof(std::uint64_t);
+		}
 		while (at + count < differences.size() && differences[at + count] == std::byte{0}) {
 			++count;
 		}
@@ -69,10 +80,13 @@ public:
 			start_entry(static_cast<std::int64_t>(copy.old_pos + done) -
 				    static_cast<std::int64_t>(old_pos_));
 			copy_ = length;
-			for (std::uint64_t i = 0; i < length; ++i) {
-				differences_.push_back(
-					static_cast<std::byte>(static_cast<unsigned>(new_[copy.new_pos + done + i]) -
-							       static_cast<unsigned>(old_[copy.old_pos + done + i])));
+			const std::size_t at = differences_.size();
+			differences_.resize(at + static_cast<std::size_t>(length));
+			const auto *from_new = reinterpret_cast<const std::uint8_t *>(&new_[copy.new_pos + done]);
+			const auto *from_old = reinterpret_cast<const std::uint8_t *>(&old_[copy.old_pos + done]);
+			auto *to = reinterpret_cast<std::uint8_t *>(&differences_[at]);
+			for (std::size_t i = 0; i < length; ++i) {
+				to[i] = static_cast<std::uint8_t>(from_new[i] - from_old[i]);
 			}
 			old_pos_ = copy.old_pos + done + length;
 			done += length;
@@ -179,6 +193,11 @@ struct FreeCctx {
 	void operator()(ZSTD_CCtx *context) const noexcept { ZSTD_freeCCtx(context); }
 };
 
+// The body is compressed as zstd jobs of a fixed size with a fixed overlap, so the frame does not depend on how
+// many workers ran them; one worker per job keeps the memory, about one context per job, bounded.
+constexpr std::size_t kJobSize = std::size_t{4} << 20;
+constexpr int kOverlapLog = 7;
+
 std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte> body, const EncodeOptions &options,
 						      std::uint64_t &window_log)
 {
@@ -187,12 +206,23 @@ std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte>
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}
 	std::vector<std::byte> frame(ZSTD_compressBound(body.size()));
+	const auto jobs = static_cast<unsigned>(std::max<std::size_t>(1, (body.size() + kJobSize - 1) / kJobSize));
 	std::size_t result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_compressionLevel, options.level);
 	if (ZSTD_isError(result) == 0) {
 		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_windowLog, options.window_log);
 	}
 	if (ZSTD_isError(result) == 0) {
 		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_checksumFlag, 1);
+	}
+	if (ZSTD_isError(result) == 0) {
+		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_nbWorkers,
+						static_cast<int>(std::min(std::max(1U, options.threads), jobs)));
+	}
+	if (ZSTD_isError(result) == 0) {
+		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_jobSize, static_cast<int>(kJobSize));
+	}
+	if (ZSTD_isError(result) == 0) {
+		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_overlapLog, kOverlapLog);
 	}
 	if (ZSTD_isError(result) == 0) {
 		result = ZSTD_compress2(context.get(), frame.data(), frame.size(), body.data(), body.size());

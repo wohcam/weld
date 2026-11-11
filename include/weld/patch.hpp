@@ -43,6 +43,8 @@ WELD_EXPORT struct ApplyOptions {
 WELD_EXPORT struct DiffOptions {
 	int level = 19;
 	int window_log = 23;
+	// 0 uses every core. The patch does not depend on the thread count.
+	int threads = 0;
 	std::stop_token stop{};
 };
 

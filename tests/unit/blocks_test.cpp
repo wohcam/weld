@@ -1,0 +1,152 @@
+#include "blocks.hpp"
+#include "matcher.hpp"
+#include "parallel.hpp"
+#include "test_data.hpp"
+
+#include <gtest/gtest.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace {
+
+using weld::detail::Copy;
+using weld_test::Bytes;
+using weld_test::random_bytes;
+
+std::uint64_t check_copies(const Bytes &old_data, const Bytes &new_data, const std::vector<Copy> &copies)
+{
+	std::uint64_t covered = 0;
+	std::uint64_t at = 0;
+	for (const Copy &copy : copies) {
+		EXPECT_GT(copy.length, 0U);
+		EXPECT_GE(copy.new_pos, at);
+		EXPECT_LE(copy.new_pos + copy.length, new_data.size());
+		EXPECT_LE(copy.old_pos + copy.length, old_data.size());
+		for (std::uint64_t i = 0; i < copy.length; ++i) {
+			EXPECT_EQ(old_data[copy.old_pos + i], new_data[copy.new_pos + i]);
+		}
+		at = copy.new_pos + copy.length;
+		covered += copy.length;
+	}
+	return covered;
+}
+
+TEST(MatchBlocks, FindsTheIdenticalRuns)
+{
+	const Bytes old_data = random_bytes(200000, 1);
+	Bytes new_data = old_data;
+	new_data[30000] ^= std::byte{1};
+	const Bytes block = random_bytes(777, 2);
+	new_data.insert(new_data.begin() + 60000, block.begin(), block.end());
+	new_data.erase(new_data.begin() + 150000, new_data.begin() + 150100);
+	weld::detail::Workers one(1);
+	const std::vector<Copy> copies = weld::detail::match_blocks(old_data, new_data, one);
+	EXPECT_EQ(copies.size(), 4U);
+	EXPECT_GE(check_copies(old_data, new_data, copies), new_data.size() - 777 - (3 * weld::detail::kBlockSize));
+}
+
+TEST(MatchBlocks, SameForAnyThreadCount)
+{
+	const Bytes old_data = random_bytes(3'000'000, 3, 4);
+	const Bytes new_data = weld_test::mutate(old_data, 4, 25);
+	weld::detail::Workers single(1);
+	weld::detail::Workers two(2);
+	weld::detail::Workers seven(7);
+	const std::vector<Copy> one = weld::detail::match_blocks(old_data, new_data, single);
+	EXPECT_FALSE(one.empty());
+	check_copies(old_data, new_data, one);
+	EXPECT_EQ(weld::detail::match_blocks(old_data, new_data, two), one);
+	EXPECT_EQ(weld::detail::match_blocks(old_data, new_data, seven), one);
+}
+
+TEST(MatchBlocks, NothingBelowABlock)
+{
+	weld::detail::Workers one(1);
+	const Bytes data = random_bytes(weld::detail::kBlockSize - 1, 5);
+	EXPECT_TRUE(weld::detail::match_blocks(data, data, one).empty());
+	EXPECT_TRUE(weld::detail::match_blocks({}, data, one).empty());
+	const Bytes block = random_bytes(weld::detail::kBlockSize, 6);
+	EXPECT_EQ(weld::detail::match_blocks(block, block, one), (std::vector<Copy>{{0, 0, block.size()}}));
+}
+
+TEST(Pack, LeavesOutTheBlocksAndMapsCopiesBack)
+{
+	const Bytes old_data = random_bytes(5000, 7);
+	const Bytes new_data = random_bytes(5000, 8);
+	const std::vector<Copy> blocks{{1000, 1500, 1000}, {3000, 4000, 1000}};
+	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, blocks);
+	ASSERT_EQ(packed.new_view.size(), 3000U);
+	ASSERT_EQ(packed.old_view.size(), 3000U);
+	for (const weld::detail::Segment &segment : packed.new_segments) {
+		for (std::uint64_t i = 0; i < segment.length; ++i) {
+			EXPECT_EQ(packed.new_view[segment.packed + i], new_data[segment.real + i]);
+		}
+	}
+	for (const weld::detail::Segment &segment : packed.old_segments) {
+		for (std::uint64_t i = 0; i < segment.length; ++i) {
+			EXPECT_EQ(packed.old_view[segment.packed + i], old_data[segment.real + i]);
+		}
+	}
+
+	// A packed copy over new 500..2500 and old 700..2700 crosses two removed blocks in new and one in old.
+	const std::vector<Copy> copies = weld::detail::unpack({{500, 700, 2000}}, packed, blocks, old_data, new_data);
+	ASSERT_EQ(copies.size(), 6U);
+	std::uint64_t total = 0;
+	for (const Copy &copy : copies) {
+		total += copy.length;
+		if (copy.length == 1000) {
+			continue;
+		}
+		std::uint64_t packed_new = copy.new_pos;
+		if (copy.new_pos >= 3000) {
+			packed_new -= 2000;
+		} else if (copy.new_pos >= 1000) {
+			packed_new -= 1000;
+		}
+		const std::uint64_t packed_old = copy.old_pos < 1500 ? copy.old_pos : copy.old_pos - 1000;
+		for (std::uint64_t i = 0; i < copy.length; ++i) {
+			EXPECT_EQ(new_data[copy.new_pos + i], packed.new_view[packed_new + i]);
+			EXPECT_EQ(old_data[copy.old_pos + i], packed.old_view[packed_old + i]);
+		}
+	}
+	EXPECT_EQ(total, 4000U);
+	EXPECT_EQ(copies[0], (Copy{500, 700, 500}));
+	EXPECT_EQ(copies[1], blocks[0]);
+	EXPECT_EQ(copies[2], (Copy{2000, 1200, 300}));
+	EXPECT_EQ(copies[3], (Copy{2300, 2500, 700}));
+	EXPECT_EQ(copies[4], blocks[1]);
+	EXPECT_EQ(copies[5], (Copy{4000, 3200, 500}));
+}
+
+TEST(Pack, NothingToPackKeepsTheInputs)
+{
+	const Bytes old_data = random_bytes(100, 9);
+	const Bytes new_data = random_bytes(100, 10);
+	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, {});
+	EXPECT_EQ(packed.old_view.data(), old_data.data());
+	EXPECT_EQ(packed.new_view.data(), new_data.data());
+	const std::vector<Copy> copies = weld::detail::unpack({{5, 7, 20}}, packed, {}, old_data, new_data);
+	EXPECT_EQ(copies, (std::vector<Copy>{{5, 7, 20}}));
+}
+
+TEST(Pack, LinksCollinearCopiesAcrossACheapGap)
+{
+	Bytes old_data = random_bytes(4000, 11);
+	Bytes new_data = old_data;
+	new_data[2000] ^= std::byte{1};
+	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, {});
+	std::vector<Copy> copies =
+		weld::detail::unpack({{0, 0, 2000}, {2001, 2001, 1999}}, packed, {}, old_data, new_data);
+	EXPECT_EQ(copies, (std::vector<Copy>{{0, 0, 4000}}));
+	// Two hundred changed bytes cost more than a control entry, so the copies stay apart.
+	for (std::size_t i = 2000; i < 2200; ++i) {
+		new_data[i] ^= std::byte{0x55};
+	}
+	copies = weld::detail::unpack({{0, 0, 2000}, {2200, 2200, 1800}}, packed, {}, old_data, new_data);
+	EXPECT_EQ(copies.size(), 2U);
+}
+
+} // namespace

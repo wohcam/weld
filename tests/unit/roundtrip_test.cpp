@@ -114,6 +114,22 @@ TEST(RoundTrip, SamePatchEveryTime)
 	EXPECT_EQ(*first, *second);
 }
 
+TEST(RoundTrip, SamePatchForAnyThreadCount)
+{
+	const Bytes old_data = random_bytes(10'000'000, 51, 8);
+	const Bytes new_data = weld_test::mutate(old_data, 52, 40);
+	const auto one = weld::diff(old_data, new_data, {.level = 1, .threads = 1});
+	const auto two = weld::diff(old_data, new_data, {.level = 1, .threads = 2});
+	const auto all = weld::diff(old_data, new_data, {.level = 1, .threads = 0});
+	ASSERT_TRUE(one.has_value() && two.has_value() && all.has_value());
+	EXPECT_EQ(*one, *two);
+	EXPECT_EQ(*one, *all);
+	EXPECT_EQ(weld::diff(old_data, new_data, {.threads = -1}).error().code, weld::ErrorCode::kInvalidArgument);
+	const auto rebuilt = weld::apply(old_data, *all);
+	ASSERT_TRUE(rebuilt.has_value());
+	EXPECT_EQ(*rebuilt, new_data);
+}
+
 TEST(RoundTrip, LevelAndWindowOptions)
 {
 	const Bytes old_data = random_bytes(30000, 41);

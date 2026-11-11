@@ -161,7 +161,7 @@ std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &p
 	if (file->size() == 0) {
 		return MappedFile({});
 	}
-	void *view = mmap(nullptr, file->size(), PROT_READ, MAP_PRIVATE, native(file->handle()), 0);
+	void *view = mmap(nullptr, file->size(), PROT_READ, MAP_PRIVATE | MAP_POPULATE, native(file->handle()), 0);
 	if (view == MAP_FAILED) {
 		return std::unexpected(system_error("cannot map", path, last_error()));
 	}

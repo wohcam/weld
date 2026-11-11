@@ -28,6 +28,7 @@ Options:
   --force           replace an existing output file
   --level N         zstd level for diff, 1 to 22 (default 19)
   --window-log N    zstd window log for diff, 10 to 31 (default 23)
+  --threads N       threads for diff, 0 for every core (default 0)
   --version         print the version
   --help            print this help
 )";
@@ -98,9 +99,14 @@ int run(std::span<char *> argv)
 		}
 		if (argument == "--force") {
 			arguments.file.overwrite = true;
-		} else if (argument == "--level" || argument == "--window-log") {
-			int &value = argument == "--level" ? arguments.diff.level : arguments.diff.window_log;
-			if (i + 1 == argv.size() || !parse_int(argv[i + 1], value)) {
+		} else if (argument == "--level" || argument == "--window-log" || argument == "--threads") {
+			int *value = &arguments.diff.threads;
+			if (argument == "--level") {
+				value = &arguments.diff.level;
+			} else if (argument == "--window-log") {
+				value = &arguments.diff.window_log;
+			}
+			if (i + 1 == argv.size() || !parse_int(argv[i + 1], *value)) {
 				return usage(std::format("{} needs a number", argument));
 			}
 			++i;

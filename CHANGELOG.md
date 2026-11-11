@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `diff` runs on every core by default (`DiffOptions::threads`, `--threads`); the patch does not
+  depend on the thread count. It sets aside the runs both files share before building a suffix
+  array by induced sorting, and searches with two-byte prefix ranges
+  and word-wise comparisons.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with
   `std::expected` errors, a memory limit, old-file verification and cancellation.
 - `weld::diff_file`, `weld::apply_file` and `weld::inspect_file`, which write through a temporary
