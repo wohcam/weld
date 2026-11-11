@@ -1,0 +1,134 @@
+#include "test_data.hpp"
+
+#include <weld/weld.hpp>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+using weld_test::Bytes;
+using weld_test::random_bytes;
+
+void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::string &what, int level = 19)
+{
+	const auto patch = weld::diff(old_data, new_data, {.level = level});
+	ASSERT_TRUE(patch.has_value()) << what << ": " << patch.error().detail;
+	const auto info = weld::inspect(*patch);
+	ASSERT_TRUE(info.has_value()) << what << ": " << info.error().detail;
+	EXPECT_EQ(info->version, 0U);
+	EXPECT_EQ(info->old_size, old_data.size());
+	EXPECT_EQ(info->new_size, new_data.size());
+	EXPECT_FALSE(info->executable_aware);
+	EXPECT_LE(info->memory, std::uint64_t{64} << 20);
+	const auto rebuilt = weld::apply(old_data, *patch);
+	ASSERT_TRUE(rebuilt.has_value()) << what << ": " << rebuilt.error().detail;
+	EXPECT_EQ(*rebuilt, new_data) << what;
+}
+
+TEST(RoundTrip, EdgeCases)
+{
+	const Bytes some = random_bytes(3000, 1);
+	expect_round_trip({}, {}, "both empty");
+	expect_round_trip({}, some, "empty old");
+	expect_round_trip(some, {}, "empty new");
+	expect_round_trip(some, some, "identical");
+	expect_round_trip({std::byte{1}}, {std::byte{1}}, "one byte, same");
+	expect_round_trip({std::byte{1}}, {std::byte{2}}, "one byte, changed");
+	expect_round_trip({}, {std::byte{7}}, "one new byte");
+	expect_round_trip({std::byte{7}}, {}, "one old byte");
+}
+
+TEST(RoundTrip, GeneratedPairs)
+{
+	for (std::uint32_t seed = 0; seed < 40; ++seed) {
+		const Bytes old_data = random_bytes(1 + ((seed * 7919) % 50000), seed, seed % 4 == 0 ? 3 : 256);
+		const Bytes new_data = weld_test::mutate(old_data, seed + 500, 1 + static_cast<int>(seed % 12));
+		expect_round_trip(old_data, new_data, "seed " + std::to_string(seed));
+	}
+}
+
+TEST(RoundTrip, ManyChunks)
+{
+	const Bytes old_data = random_bytes(3'000'000, 11, 16);
+	const Bytes new_data = weld_test::mutate(old_data, 12, 30);
+	expect_round_trip(old_data, new_data, "three megabytes", 3);
+}
+
+TEST(RoundTrip, StreamingMatchesMemory)
+{
+	const Bytes old_data = random_bytes(20000, 21);
+	const Bytes new_data = weld_test::mutate(old_data, 22);
+	const auto patch = weld::diff(old_data, new_data);
+	ASSERT_TRUE(patch.has_value());
+
+	Bytes streamed;
+	const auto written = weld::diff(old_data, new_data, [&](std::span<const std::byte> data) {
+		streamed.insert(streamed.end(), data.begin(), data.end());
+		return true;
+	});
+	ASSERT_TRUE(written.has_value());
+	EXPECT_EQ(streamed, *patch);
+
+	struct Old {
+		const Bytes *data;
+		std::uint64_t size() const { return data->size(); }
+		bool read(std::uint64_t offset, std::span<std::byte> buffer) const
+		{
+			std::copy_n(data->begin() + static_cast<std::ptrdiff_t>(offset), buffer.size(), buffer.begin());
+			return true;
+		}
+	};
+	std::size_t at = 0;
+	Bytes rebuilt;
+	const auto applied = weld::apply(
+		Old{&old_data},
+		[&](std::span<std::byte> buffer) -> std::optional<std::size_t> {
+			const auto count = std::min<std::size_t>({buffer.size(), patch->size() - at, 7});
+			std::copy_n(patch->begin() + static_cast<std::ptrdiff_t>(at), count, buffer.begin());
+			at += count;
+			return count;
+		},
+		[&](std::span<const std::byte> data) {
+			rebuilt.insert(rebuilt.end(), data.begin(), data.end());
+			return true;
+		});
+	ASSERT_TRUE(applied.has_value()) << applied.error().detail;
+	EXPECT_EQ(rebuilt, new_data);
+}
+
+TEST(RoundTrip, SamePatchEveryTime)
+{
+	const Bytes old_data = random_bytes(40000, 31);
+	const Bytes new_data = weld_test::mutate(old_data, 32);
+	const auto first = weld::diff(old_data, new_data);
+	const auto second = weld::diff(old_data, new_data);
+	ASSERT_TRUE(first.has_value() && second.has_value());
+	EXPECT_EQ(*first, *second);
+}
+
+TEST(RoundTrip, LevelAndWindowOptions)
+{
+	const Bytes old_data = random_bytes(30000, 41);
+	const Bytes new_data = weld_test::mutate(old_data, 42);
+	for (int level : {1, 3, 19, 22}) {
+		const auto patch = weld::diff(old_data, new_data, {.level = level, .window_log = 10});
+		ASSERT_TRUE(patch.has_value()) << level;
+		const auto rebuilt = weld::apply(old_data, *patch);
+		ASSERT_TRUE(rebuilt.has_value()) << level;
+		EXPECT_EQ(*rebuilt, new_data);
+	}
+	EXPECT_EQ(weld::diff(old_data, new_data, {.level = 0}).error().code, weld::ErrorCode::kInvalidArgument);
+	EXPECT_EQ(weld::diff(old_data, new_data, {.level = 23}).error().code, weld::ErrorCode::kInvalidArgument);
+	EXPECT_EQ(weld::diff(old_data, new_data, {.window_log = 9}).error().code, weld::ErrorCode::kInvalidArgument);
+	EXPECT_EQ(weld::diff(old_data, new_data, {.window_log = 32}).error().code, weld::ErrorCode::kInvalidArgument);
+}
+
+} // namespace

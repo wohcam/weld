@@ -1,7 +1,8 @@
-add_executable(weld_unit_tests matcher_test.cpp smoke_test.cpp suffix_array_test.cpp)
+add_executable(weld_unit_tests data_test.cpp matcher_test.cpp roundtrip_test.cpp smoke_test.cpp suffix_array_test.cpp)
 target_include_directories(weld_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(weld_unit_tests PRIVATE weld::weld GTest::gtest_main)
-target_compile_definitions(weld_unit_tests PRIVATE WELD_TEST_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(weld_unit_tests PRIVATE WELD_TEST_VERSION="${PROJECT_VERSION}"
+	WELD_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data")
 set_target_properties(weld_unit_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 weld_target_defaults(weld_unit_tests)
 gtest_discover_tests(weld_unit_tests DISCOVERY_MODE PRE_TEST PROPERTIES ${weld_test_properties})

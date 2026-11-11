@@ -18,10 +18,10 @@ if(CMAKE_GENERATOR MATCHES "^Ninja"
 			OR (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)))
 	set(weld_module_supported ON)
 endif()
-# clang-tidy rejects the std BMI built for clang-cl, and the std module ignores _DISABLE_STL_ANNOTATION.
+# clang-tidy rejects the std BMI built for clang-cl, and the MSVC STL's std module ignores _DISABLE_STL_ANNOTATION.
 set(weld_import_std_supported OFF)
 if(weld_module_supported AND CMAKE_VERSION VERSION_GREATER_EQUAL 4.5
-		AND NOT (weld_clang_cl AND (WELD_CLANG_TIDY OR WELD_SANITIZERS OR WELD_FUZZ)))
+		AND NOT (MSVC AND (WELD_SANITIZERS OR WELD_FUZZ)) AND NOT (weld_clang_cl AND WELD_CLANG_TIDY))
 	set(weld_import_std_supported ON)
 endif()
 
@@ -32,7 +32,7 @@ if(WELD_BUILD_MODULE AND NOT weld_module_supported)
 endif()
 if(WELD_IMPORT_STD AND NOT weld_import_std_supported)
 	message(FATAL_ERROR "WELD_IMPORT_STD needs CMake 4.5 and the conditions of WELD_BUILD_MODULE, and does not work"
-		" with clang-cl together with clang-tidy, sanitizers or fuzzing")
+		" with the MSVC STL together with sanitizers or fuzzing, or with clang-cl together with clang-tidy")
 endif()
 
 if(WELD_CLANG_TIDY)

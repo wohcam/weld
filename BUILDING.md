@@ -56,7 +56,7 @@ and prints it in the `coverage_report` test.
 |---|---|---|
 | `WELD_BUILD_TESTS` | on when weld is the top-level project | Build the tests |
 | `WELD_BUILD_MODULE` | on with a Ninja generator and MSVC 19.51, Clang 22 or GCC 16 | Build `weld::module` |
-| `WELD_IMPORT_STD` | on where `WELD_BUILD_MODULE` is, with CMake 4.5, except clang-cl with clang-tidy, sanitisers or fuzzing | weld's own sources use `import std;` |
+| `WELD_IMPORT_STD` | on where `WELD_BUILD_MODULE` is, with CMake 4.5, except Windows sanitiser and fuzz builds and clang-cl with clang-tidy | weld's own sources use `import std;` |
 | `WELD_CLANG_TIDY` | off | Run clang-tidy on weld's sources |
 | `WELD_HARDENED_STDLIB` | off | Standard library precondition checks |
 | `WELD_SANITIZERS` | empty | `address`, `undefined` |
