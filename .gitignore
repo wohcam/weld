@@ -4,6 +4,7 @@
 !/.clang-tidy
 !/.editorconfig
 !/.gitattributes
+!/.github/
 !/BUILDING.md
 !/CHANGELOG.md
 !/CMakeLists.txt

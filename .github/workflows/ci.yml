@@ -1,0 +1,121 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: windows ${{ matrix.preset }} (CMake ${{ matrix.cmake }})
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [msvc-debug, msvc-release, msvc-asan, clangcl-debug, clangcl-release, clangcl-fuzz]
+        cmake: ["4.4"]
+        include:
+          - preset: msvc-debug
+            cmake: "4.5"
+          - preset: clangcl-release
+            cmake: "4.5"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+      - name: CMake 4.5
+        if: matrix.cmake == '4.5'
+        shell: pwsh
+        run: |
+          $name = 'cmake-4.5.0-rc3-windows-x86_64'
+          $zip = "$env:RUNNER_TEMP\cmake.zip"
+          Invoke-WebRequest "https://github.com/Kitware/CMake/releases/download/v4.5.0-rc3/$name.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '94655F78B5195BC61FB4DEA54754B4729BD19BFFAE7AEB498C23C403C8EB25A9') {
+            throw 'CMake archive checksum mismatch'
+          }
+          Expand-Archive $zip "$env:RUNNER_TEMP\cmake"
+          "$env:RUNNER_TEMP\cmake\$name\bin" >> $env:GITHUB_PATH
+      - name: vcpkg at the manifest baseline
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          $root = "$env:RUNNER_TEMP\vcpkg"
+          git clone --quiet https://github.com/microsoft/vcpkg $root
+          git -C $root checkout --quiet $baseline
+          & "$root\bootstrap-vcpkg.bat" -disableMetrics
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\vcpkg-cache" | Out-Null
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          "VCPKG_DEFAULT_BINARY_CACHE=$env:RUNNER_TEMP\vcpkg-cache" >> $env:GITHUB_ENV
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ matrix.preset }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-${{ matrix.preset }}-
+      - run: cmake --version
+      - run: cmake --workflow --preset ${{ matrix.preset }}
+
+  linux:
+    name: linux ${{ matrix.preset }} (CMake ${{ matrix.cmake }})
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:44
+      # LeakSanitizer stops the process with ptrace.
+      options: --cap-add=SYS_PTRACE
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [gcc-debug, gcc-release, clang-debug, clang-release, clang-asan, clang-fuzz, clang-coverage]
+        cmake: [4.4.4]
+        include:
+          - preset: gcc-debug
+            cmake: 4.5.0-rc3
+          - preset: clang-debug
+            cmake: 4.5.0-rc3
+    steps:
+      - uses: wohcam/setup-fedora-toolchain@6c9c386c74cebf0c6fa0f845c1241dc012a7daeb # v1
+        with:
+          packages: >-
+            gcc-c++ clang clang-tools-extra compiler-rt llvm lld git ninja-build curl zip unzip tar pkgconf
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: CMake ${{ matrix.cmake }}
+        env:
+          CMAKE_VERSION: ${{ matrix.cmake }}
+        run: |
+          case "$CMAKE_VERSION" in
+          4.4.4) sum=e5bb807f7728cb60cd8b27ebc97a2edb469b68655f21e844a600c3575b76f5bb ;;
+          4.5.0-rc3) sum=320bf7b1c2e625270d36d8bf19aa7e72d3a0c576846a6cf68743b9e35ec14706 ;;
+          esac
+          name="cmake-$CMAKE_VERSION-linux-x86_64"
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/$name.tar.gz"
+          echo "$sum  $RUNNER_TEMP/cmake.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+      - name: vcpkg at the manifest baseline
+        run: |
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          root="$RUNNER_TEMP/vcpkg"
+          git clone --quiet https://github.com/microsoft/vcpkg "$root"
+          git -C "$root" checkout --quiet "$baseline"
+          "$root/bootstrap-vcpkg.sh" -disableMetrics
+          mkdir -p "$RUNNER_TEMP/vcpkg-cache"
+          echo "VCPKG_ROOT=$root" >> "$GITHUB_ENV"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$RUNNER_TEMP/vcpkg-cache" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ matrix.preset }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-${{ matrix.preset }}-
+      - run: cmake --version
+      - run: cmake --workflow --preset ${{ matrix.preset }}
+      - name: Coverage report
+        if: matrix.preset == 'clang-coverage'
+        run: cat build/clang-coverage/coverage/report.txt
