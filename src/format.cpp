@@ -200,12 +200,17 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 
 std::uint64_t memory_needed(const Header &header) noexcept
 {
+	constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+	const std::uint64_t jobs = (header.control_size / kMinControlEntry) + 1;
 	std::uint64_t total = ZSTD_estimateDStreamSize(std::size_t{1} << header.window_log);
 	total = saturating_add(total, header.chunk_size);
 	total = saturating_add(total, header.control_size);
 	total = saturating_add(total, header.runs_size);
+	total = saturating_add(total, header.chunk_size);
+	total = saturating_add(total, jobs > kMax / kJobBytes ? kMax : jobs * kJobBytes);
 	total = saturating_add(total, kPatchBufferSize);
-	return saturating_add(total, kOldBufferSize);
+	total = saturating_add(total, kOldBufferSize);
+	return saturating_add(total, kOutputBufferSize);
 }
 
 PatchInfo patch_info(const Header &header) noexcept

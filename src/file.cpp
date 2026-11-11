@@ -126,7 +126,8 @@ std::expected<void, Error> apply_file(const std::filesystem::path &old_file, con
 	if (!patch_input) {
 		return std::unexpected(std::move(patch_input.error()));
 	}
-	std::expected<detail::OutputFile, Error> output = detail::OutputFile::create(new_file, file_options.overwrite);
+	std::expected<detail::OutputFile, Error> output =
+		detail::OutputFile::create(new_file, file_options.overwrite, file_options.flush);
 	if (!output) {
 		return std::unexpected(std::move(output.error()));
 	}
@@ -155,7 +156,8 @@ std::expected<void, Error> diff_file(const std::filesystem::path &old_file, cons
 	if (!new_data) {
 		return std::unexpected(std::move(new_data.error()));
 	}
-	std::expected<detail::OutputFile, Error> output = detail::OutputFile::create(patch, file_options.overwrite);
+	std::expected<detail::OutputFile, Error> output =
+		detail::OutputFile::create(patch, file_options.overwrite, file_options.flush);
 	if (!output) {
 		return std::unexpected(std::move(output.error()));
 	}

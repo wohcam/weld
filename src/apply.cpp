@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <expected>
 #include <memory>
@@ -26,20 +27,22 @@
 namespace weld::detail {
 namespace {
 
-class Buffer {
+template<class T> class Array {
 public:
-	bool allocate(std::uint64_t size) noexcept
+	bool allocate(std::uint64_t count) noexcept
 	{
-		size_ = static_cast<std::size_t>(size);
-		data_.reset(size_ == 0 ? nullptr : new (std::nothrow) std::byte[size_]);
+		size_ = static_cast<std::size_t>(count);
+		data_.reset(size_ == 0 ? nullptr : new (std::nothrow) T[size_]);
 		return size_ == 0 || data_ != nullptr;
 	}
-	std::span<std::byte> span() const noexcept { return {data_.get(), size_}; }
+	std::span<T> span() const noexcept { return {data_.get(), size_}; }
 
 private:
-	std::unique_ptr<std::byte[]> data_;
+	std::unique_ptr<T[]> data_;
 	std::size_t size_ = 0;
 };
+
+using Buffer = Array<std::byte>;
 
 // The decompressed body, read through a zstd stream from the patch input.
 class Body {
@@ -279,13 +282,24 @@ private:
 	std::uint64_t others_ = 0;
 };
 
+// A copy of the chunk being decoded, and where its old bytes sit in the source buffer once gather() read them.
+struct Job {
+	std::uint64_t old_pos = 0;
+	std::uint64_t copy = 0;
+	std::uint64_t literal = 0;
+	std::size_t source = 0;
+};
+
 class Decoder {
 public:
 	struct Buffers {
 		std::span<std::byte> chunk;
 		std::span<std::byte> control;
 		std::span<std::byte> runs;
-		std::span<std::byte> old;
+		std::span<std::byte> source;
+		std::span<std::byte> out;
+		std::span<Job> jobs;
+		std::span<std::uint32_t> order;
 	};
 
 	Decoder(OldReader old_file, Writer out, PatchInput &input, Body &body, const Header &header,
@@ -348,15 +362,20 @@ private:
 			return result;
 		}
 		std::uint64_t copied = 0;
-		Control check(control, old_pos_, header_.old_size, length);
-		while (!check.at_end()) {
-			const std::optional<Entry> entry = check.next();
+		std::size_t count = 0;
+		Control entries(control, old_pos_, header_.old_size, length);
+		while (!entries.at_end()) {
+			const std::optional<Entry> entry = entries.next();
 			if (!entry) {
 				return invalid("a control entry is out of range");
 			}
+			if (count == buffers_.jobs.size()) {
+				return invalid("a chunk has more control entries than its bytes allow");
+			}
+			buffers_.jobs[count++] = {entry->old_pos, entry->copy, entry->literal, 0};
 			copied += entry->copy;
 		}
-		if (check.room() != 0) {
+		if (entries.room() != 0) {
 			return invalid("a chunk's control entries do not add up to its size");
 		}
 		if (others_length > copied) {
@@ -376,60 +395,137 @@ private:
 		if (!runs.check(copied, others_length)) {
 			return invalid("a chunk's zero runs do not match its copies");
 		}
+		if (std::expected<void, Error> result = gather(count); !result) {
+			return result;
+		}
 
 		const std::span<const std::byte> others = data.first(static_cast<std::size_t>(others_length));
 		std::size_t other_at = 0;
 		auto literal_at = static_cast<std::size_t>(others_length);
-		Control entries(control, old_pos_, header_.old_size, length);
-		while (!entries.at_end()) {
-			const std::optional<Entry> entry = entries.next();
-			if (!entry) {
-				return invalid("a control entry is out of range");
-			}
-			if (std::expected<void, Error> result = copy(*entry, runs, others, other_at); !result) {
+		for (const Job &job : buffers_.jobs.first(count)) {
+			if (std::expected<void, Error> result = copy(job, runs, others, other_at); !result) {
 				return result;
 			}
 			const std::span<const std::byte> literals =
-				data.subspan(literal_at, static_cast<std::size_t>(entry->literal));
+				data.subspan(literal_at, static_cast<std::size_t>(job.literal));
 			literal_at += literals.size();
 			if (std::expected<void, Error> result = write(literals); !result) {
 				return result;
 			}
+		}
+		if (std::expected<void, Error> result = flush(); !result) {
+			return result;
 		}
 		old_pos_ = entries.old_pos();
 		produced_ += length;
 		return {};
 	}
 
-	std::expected<void, Error> copy(const Entry &entry, Runs &runs, std::span<const std::byte> others,
+	std::expected<void, Error> read_range(std::uint64_t start, std::uint64_t end, std::size_t base) noexcept
+	{
+		if (!old_.read(old_.context, start,
+			       buffers_.source.subspan(base, static_cast<std::size_t>(end - start)))) {
+			return std::unexpected(
+				make_error(ErrorCode::kIo, input_.offset(), "reading the old file failed"));
+		}
+		return {};
+	}
+
+	// Reads the old bytes of the chunk's copies in old order, one read per run of copies that touch or sit within
+	// a short gap of each other, so the reads are few and sequential. The gaps read along the way fit the
+	// buffer's allowance beyond the chunk size.
+	std::expected<void, Error> gather(std::size_t count) noexcept
+	{
+		constexpr std::uint64_t kGap = std::uint64_t{64} << 10;
+		const std::span<std::uint32_t> order = buffers_.order.first(count);
+		for (std::size_t i = 0; i < count; ++i) {
+			order[i] = static_cast<std::uint32_t>(i);
+		}
+		std::ranges::sort(order, {}, [&](std::uint32_t i) { return buffers_.jobs[i].old_pos; });
+		std::uint64_t range_start = 0;
+		std::uint64_t range_end = 0;
+		std::size_t base = 0;
+		std::uint64_t gaps = 0;
+		bool open = false;
+		for (const std::uint32_t index : order) {
+			Job &job = buffers_.jobs[index];
+			if (job.copy == 0) {
+				continue;
+			}
+			const std::uint64_t gap = job.old_pos > range_end ? job.old_pos - range_end : 0;
+			if (!open || gap > kGap || gaps + gap > kOldBufferSize) {
+				if (open) {
+					if (std::expected<void, Error> result =
+						    read_range(range_start, range_end, base);
+					    !result) {
+						return result;
+					}
+					base += static_cast<std::size_t>(range_end - range_start);
+				}
+				range_start = job.old_pos;
+				range_end = job.old_pos;
+				open = true;
+			} else {
+				gaps += gap;
+			}
+			range_end = std::max(range_end, job.old_pos + job.copy);
+			job.source = base + static_cast<std::size_t>(job.old_pos - range_start);
+		}
+		if (open) {
+			return read_range(range_start, range_end, base);
+		}
+		return {};
+	}
+
+	std::expected<void, Error> copy(const Job &job, Runs &runs, std::span<const std::byte> others,
 					std::size_t &other_at) noexcept
 	{
-		for (std::uint64_t done = 0; done < entry.copy;) {
-			const std::span<std::byte> piece = buffers_.old.first(static_cast<std::size_t>(
-				std::min<std::uint64_t>(buffers_.old.size(), entry.copy - done)));
-			if (!old_.read(old_.context, entry.old_pos + done, piece)) {
-				return std::unexpected(
-					make_error(ErrorCode::kIo, input_.offset(), "reading the old file failed"));
+		for (std::uint64_t done = 0; done < job.copy;) {
+			if (out_fill_ == buffers_.out.size()) {
+				if (std::expected<void, Error> result = flush(); !result) {
+					return result;
+				}
 			}
-			runs.apply(piece, others, other_at);
-			if (std::expected<void, Error> result = write(piece); !result) {
-				return result;
-			}
-			done += piece.size();
+			const auto piece = static_cast<std::size_t>(
+				std::min<std::uint64_t>(job.copy - done, buffers_.out.size() - out_fill_));
+			const std::span<std::byte> target = buffers_.out.subspan(out_fill_, piece);
+			std::memcpy(target.data(), &buffers_.source[job.source + static_cast<std::size_t>(done)],
+				    piece);
+			runs.apply(target, others, other_at);
+			hasher_.update(target);
+			out_fill_ += piece;
+			done += piece;
 		}
 		return {};
 	}
 
 	std::expected<void, Error> write(std::span<const std::byte> data) noexcept
 	{
-		if (data.empty()) {
+		hasher_.update(data);
+		while (!data.empty()) {
+			if (out_fill_ == buffers_.out.size()) {
+				if (std::expected<void, Error> result = flush(); !result) {
+					return result;
+				}
+			}
+			const std::size_t piece = std::min(data.size(), buffers_.out.size() - out_fill_);
+			std::memcpy(&buffers_.out[out_fill_], data.data(), piece);
+			out_fill_ += piece;
+			data = data.subspan(piece);
+		}
+		return {};
+	}
+
+	std::expected<void, Error> flush() noexcept
+	{
+		if (out_fill_ == 0) {
 			return {};
 		}
-		hasher_.update(data);
-		if (!out_.write(out_.context, data)) {
+		if (!out_.write(out_.context, buffers_.out.first(out_fill_))) {
 			return std::unexpected(
 				make_error(ErrorCode::kIo, input_.offset(), "writing the new file failed"));
 		}
+		out_fill_ = 0;
 		return {};
 	}
 
@@ -442,6 +538,7 @@ private:
 	Hasher hasher_;
 	std::uint64_t produced_ = 0;
 	std::uint64_t old_pos_ = 0;
+	std::size_t out_fill_ = 0;
 };
 
 std::expected<void, Error> check_frame(PatchInput &input, const Header &header) noexcept
@@ -500,20 +597,25 @@ std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer o
 	const std::size_t workspace_size = ZSTD_estimateDStreamSize(std::size_t{1} << header->window_log);
 	Buffer workspace;
 	Buffer patch_buffer;
-	Buffer old_buffer;
 	Buffer chunk;
 	Buffer control;
 	Buffer runs;
+	Buffer source;
+	Buffer out_buffer;
+	Array<Job> jobs;
+	Array<std::uint32_t> order;
+	const std::uint64_t job_count = (header->control_size / kMinControlEntry) + 1;
 	if (!workspace.allocate(workspace_size) || !patch_buffer.allocate(kPatchBufferSize) ||
-	    !old_buffer.allocate(kOldBufferSize) || !chunk.allocate(header->chunk_size) ||
-	    !control.allocate(header->control_size) || !runs.allocate(header->runs_size)) {
+	    !chunk.allocate(header->chunk_size) || !control.allocate(header->control_size) ||
+	    !runs.allocate(header->runs_size) || !source.allocate(header->chunk_size + kOldBufferSize) ||
+	    !out_buffer.allocate(kOutputBufferSize) || !jobs.allocate(job_count) || !order.allocate(job_count)) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
 	}
 	input.rebind(patch_buffer.span());
 
 	if (options.verify_old) {
-		if (std::expected<void, Error> result =
-			    check_old(old_file, old_size, header->old_hash, old_buffer.span(), options);
+		if (std::expected<void, Error> result = check_old(old_file, old_size, header->old_hash,
+								  source.span().first(kOldBufferSize), options);
 		    !result) {
 			return result;
 		}
@@ -528,9 +630,14 @@ std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer o
 		return result;
 	}
 	Body body(input, stream);
-	Decoder decoder(
-		old_file, out, input, body, *header,
-		{.chunk = chunk.span(), .control = control.span(), .runs = runs.span(), .old = old_buffer.span()});
+	Decoder decoder(old_file, out, input, body, *header,
+			{.chunk = chunk.span(),
+			 .control = control.span(),
+			 .runs = runs.span(),
+			 .source = source.span(),
+			 .out = out_buffer.span(),
+			 .jobs = jobs.span(),
+			 .order = order.span()});
 	return decoder.run(options);
 }
 

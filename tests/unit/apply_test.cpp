@@ -240,11 +240,15 @@ TEST(ApplyErrors, OldReadFailure)
 	for (const bool verify : {true, false}) {
 		testing::NiceMock<MockOld> old_file;
 		ON_CALL(old_file, size).WillByDefault(testing::Return(pair.old_data.size()));
-		EXPECT_CALL(old_file, read)
-			.WillOnce([&](std::uint64_t offset, std::span<std::byte> buffer) {
-				return real.read(offset, buffer);
-			})
-			.WillRepeatedly(testing::Return(false));
+		if (verify) {
+			EXPECT_CALL(old_file, read)
+				.WillOnce([&](std::uint64_t offset, std::span<std::byte> buffer) {
+					return real.read(offset, buffer);
+				})
+				.WillRepeatedly(testing::Return(false));
+		} else {
+			EXPECT_CALL(old_file, read).WillRepeatedly(testing::Return(false));
+		}
 		weld::detail::SpanSource source{pair.patch};
 		const auto result = weld::apply(old_file, source, [](std::span<const std::byte>) { return true; },
 						{.verify_old = verify});
@@ -278,7 +282,8 @@ TEST(ApplyErrors, PatchReadFailure)
 
 TEST(ApplyErrors, WriteFailure)
 {
-	const Pair pair = make_pair(3000, 10);
+	Pair pair = make_pair(300'000, 10);
+	pair.patch = small_chunk_patch(pair.old_data, pair.new_data);
 	testing::MockFunction<bool(std::span<const std::byte>)> write;
 	EXPECT_CALL(write, Call).WillOnce(testing::Return(true)).WillOnce(testing::Return(false));
 	weld::detail::SpanOld old_file{pair.old_data};

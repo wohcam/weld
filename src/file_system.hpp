@@ -70,8 +70,8 @@ private:
 // destructor deletes it if commit() did not succeed.
 class OutputFile {
 public:
-	static std::expected<OutputFile, Error> create(const std::filesystem::path &destination,
-						       bool overwrite) noexcept;
+	static std::expected<OutputFile, Error> create(const std::filesystem::path &destination, bool overwrite,
+						       bool flush) noexcept;
 
 	OutputFile(const OutputFile &) = delete;
 	OutputFile(OutputFile &&other) noexcept;
@@ -86,12 +86,13 @@ public:
 
 private:
 	OutputFile(std::intptr_t handle, std::filesystem::path temporary, std::filesystem::path destination,
-		   bool overwrite) noexcept;
+		   bool overwrite, bool flush) noexcept;
 
 	std::intptr_t handle_;
 	std::filesystem::path temporary_;
 	std::filesystem::path destination_;
 	bool overwrite_;
+	bool flush_;
 	std::error_code error_;
 };
 

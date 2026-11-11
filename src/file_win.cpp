@@ -186,8 +186,12 @@ std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &p
 }
 
 OutputFile::OutputFile(std::intptr_t handle, std::filesystem::path temporary, std::filesystem::path destination,
-		       bool overwrite) noexcept
-	: handle_(handle), temporary_(std::move(temporary)), destination_(std::move(destination)), overwrite_(overwrite)
+		       bool overwrite, bool flush) noexcept
+	: handle_(handle),
+	  temporary_(std::move(temporary)),
+	  destination_(std::move(destination)),
+	  overwrite_(overwrite),
+	  flush_(flush)
 {
 }
 
@@ -196,6 +200,7 @@ OutputFile::OutputFile(OutputFile &&other) noexcept
 	  temporary_(std::move(other.temporary_)),
 	  destination_(std::move(other.destination_)),
 	  overwrite_(other.overwrite_),
+	  flush_(other.flush_),
 	  error_(other.error_)
 {
 	other.temporary_.clear();
@@ -215,7 +220,8 @@ OutputFile::~OutputFile()
 	}
 }
 
-std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path &destination, bool overwrite) noexcept
+std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path &destination, bool overwrite,
+						    bool flush) noexcept
 {
 	try {
 		std::error_code error;
@@ -232,7 +238,7 @@ std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path 
 						  FILE_ATTRIBUTE_NORMAL, nullptr);
 			if (file != INVALID_HANDLE_VALUE) {
 				return OutputFile(reinterpret_cast<std::intptr_t>(file), std::move(temporary),
-						  destination, overwrite);
+						  destination, overwrite, flush);
 			}
 			if (GetLastError() != ERROR_FILE_EXISTS) {
 				return std::unexpected(system_error("cannot create", temporary, last_error()));
@@ -262,7 +268,7 @@ bool OutputFile::write(std::span<const std::byte> data) noexcept
 std::expected<void, Error> OutputFile::commit() noexcept
 {
 	try {
-		if (FlushFileBuffers(native(handle_)) == FALSE) {
+		if (flush_ && FlushFileBuffers(native(handle_)) == FALSE) {
 			return std::unexpected(system_error("cannot write", temporary_, last_error()));
 		}
 		CloseHandle(native(std::exchange(handle_, kInvalid)));

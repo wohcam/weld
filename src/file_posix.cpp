@@ -169,8 +169,12 @@ std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &p
 }
 
 OutputFile::OutputFile(std::intptr_t handle, std::filesystem::path temporary, std::filesystem::path destination,
-		       bool overwrite) noexcept
-	: handle_(handle), temporary_(std::move(temporary)), destination_(std::move(destination)), overwrite_(overwrite)
+		       bool overwrite, bool flush) noexcept
+	: handle_(handle),
+	  temporary_(std::move(temporary)),
+	  destination_(std::move(destination)),
+	  overwrite_(overwrite),
+	  flush_(flush)
 {
 }
 
@@ -179,6 +183,7 @@ OutputFile::OutputFile(OutputFile &&other) noexcept
 	  temporary_(std::move(other.temporary_)),
 	  destination_(std::move(other.destination_)),
 	  overwrite_(other.overwrite_),
+	  flush_(other.flush_),
 	  error_(other.error_)
 {
 	other.temporary_.clear();
@@ -194,7 +199,8 @@ OutputFile::~OutputFile()
 	}
 }
 
-std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path &destination, bool overwrite) noexcept
+std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path &destination, bool overwrite,
+						    bool flush) noexcept
 {
 	try {
 		std::error_code error;
@@ -208,7 +214,7 @@ std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path 
 				destination.parent_path() / (stem + "-" + std::to_string(attempt) + ".tmp");
 			const int file = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
 			if (file >= 0) {
-				return OutputFile(file, std::move(temporary), destination, overwrite);
+				return OutputFile(file, std::move(temporary), destination, overwrite, flush);
 			}
 			if (errno != EEXIST) {
 				return std::unexpected(system_error("cannot create", temporary, last_error()));
@@ -240,7 +246,7 @@ bool OutputFile::write(std::span<const std::byte> data) noexcept
 std::expected<void, Error> OutputFile::commit() noexcept
 {
 	try {
-		if (fsync(native(handle_)) != 0) {
+		if (flush_ && fsync(native(handle_)) != 0) {
 			return std::unexpected(system_error("cannot write", temporary_, last_error()));
 		}
 		close(native(std::exchange(handle_, kInvalid)));

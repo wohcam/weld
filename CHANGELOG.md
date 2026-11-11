@@ -6,6 +6,8 @@
   depend on the thread count. It sets aside the runs both files share before building a suffix
   array by induced sorting, and searches with two-byte prefix ranges
   and word-wise comparisons.
+- `apply` reads the old file through a window and writes through a buffer, both counted in the
+  patch's memory figure.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with
   `std::expected` errors, a memory limit, old-file verification and cancellation.
 - `weld::diff_file`, `weld::apply_file` and `weld::inspect_file`, which write through a temporary

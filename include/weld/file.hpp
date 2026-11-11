@@ -18,6 +18,8 @@ namespace weld {
 WELD_EXPORT struct FileOptions {
 	// Replace an existing output file instead of failing with kExists.
 	bool overwrite = false;
+	// Flush the output to disk before renaming it into place, so a crash right after cannot lose it.
+	bool flush = false;
 };
 
 WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> inspect_file(const std::filesystem::path &patch) noexcept;
