@@ -50,11 +50,29 @@ Visual Studio 2026 generator.
 `clang-coverage` writes the line coverage of `src/` to `build/clang-coverage/coverage/report.txt`
 and prints it in the `coverage_report` test.
 
+The `tool` test drives the command-line tool (`build/<preset>/tools/weld/weld`). The `Committed`
+data tests compare the patches weld makes for the pairs in `tests/data` with the committed `.weld`
+files, so every compiler and system must write the same bytes; after a deliberate format change,
+delete the `.weld` files, run the tests once to write them again, and rerun
+`tests/fuzz/make_corpus.py`.
+
+## Fuzzing
+
+The fuzz presets build `fuzz_apply`, `fuzz_inspect` and `fuzz_roundtrip` (in `build/<preset>/tests/fuzz`)
+and run each for a few thousand inputs as a test. A longer run, with new inputs kept in the build
+folder and the committed seeds read from `tests/fuzz/corpus`:
+
+```sh
+cd build/clang-fuzz/tests/fuzz
+./fuzz_apply -max_total_time=600 apply ../../../../tests/fuzz/corpus/apply
+```
+
 ## Options
 
 | Option | Default | Effect |
 |---|---|---|
 | `WELD_BUILD_TESTS` | on when weld is the top-level project | Build the tests |
+| `WELD_BUILD_TOOL` | on when weld is the top-level project | Build the `weld` tool (the tests build it too) |
 | `WELD_BUILD_MODULE` | on with a Ninja generator and MSVC 19.51, Clang 22 or GCC 16 | Build `weld::module` |
 | `WELD_IMPORT_STD` | on where `WELD_BUILD_MODULE` is, with CMake 4.5, except Windows sanitiser and fuzz builds and clang-cl with clang-tidy | weld's own sources use `import std;` |
 | `WELD_CLANG_TIDY` | off | Run clang-tidy on weld's sources |
@@ -72,6 +90,6 @@ configure step. The header library builds either way.
 cmake --install build/msvc-release --prefix <prefix>
 ```
 
-installs the headers, `weld` and (with the module) `weld_module` and `weld.cppm`, and the CMake
-package `weld` with targets `weld::weld` and `weld::module`. A vcpkg port build (CMake 4.4,
+installs the headers, `weld` and (with the module) `weld_module` and `weld.cppm`, the `weld` tool,
+and the CMake package `weld` with targets `weld::weld` and `weld::module`. A vcpkg port build (CMake 4.4,
 Ninja) gets the module with `import std` off.
