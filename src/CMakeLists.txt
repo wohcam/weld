@@ -4,7 +4,7 @@ find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-add_library(weld STATIC suffix_array.cpp version.cpp)
+add_library(weld STATIC matcher.cpp suffix_array.cpp version.cpp)
 add_library(weld::weld ALIAS weld)
 target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" FILES
 	"${PROJECT_SOURCE_DIR}/include/weld/config.hpp"
