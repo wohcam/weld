@@ -1,0 +1,258 @@
+#pragma once
+
+#include <weld/config.hpp> // IWYU pragma: export
+
+#if WELD_IMPORT_STD
+import std;
+#else
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <type_traits>
+#include <vector>
+#endif
+
+// GCC rejects a system header included after import std, which <immintrin.h> would be in most translation units, so
+// only MSVC's front end, which accepts it, uses the intrinsic.
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#endif
+
+namespace weld::detail {
+
+inline void spin_pause() noexcept
+{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+	_mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#endif
+}
+
+inline unsigned thread_count(int requested) noexcept
+{
+	if (requested > 0) {
+		return static_cast<unsigned>(requested);
+	}
+	return std::max(1U, std::thread::hardware_concurrency());
+}
+
+// A fixed set of threads that run one job at a time: run() hands out the indices of a job to the workers and the
+// caller, returns when every index is done, and rethrows the first exception. Results must go to storage that no
+// two indices share.
+class Workers {
+public:
+	explicit Workers(unsigned threads) : failures_(std::max(1U, threads))
+	{
+		workers_.reserve(threads - 1);
+		for (std::size_t slot = 1; slot < threads; ++slot) {
+			workers_.emplace_back([this, slot] { serve(slot); });
+		}
+	}
+
+	Workers(const Workers &) = delete;
+	Workers &operator=(const Workers &) = delete;
+
+	~Workers()
+	{
+		{
+			const std::scoped_lock lock(mutex_);
+			stop_ = true;
+		}
+		wake_.notify_all();
+	}
+
+	unsigned count() const noexcept { return static_cast<unsigned>(workers_.size() + 1); }
+
+	template<class Work> void run(std::size_t count, Work &&work)
+	{
+		if (workers_.empty() || count <= 1) {
+			for (std::size_t i = 0; i < count; ++i) {
+				work(i);
+			}
+			return;
+		}
+		{
+			const std::scoped_lock lock(mutex_);
+			task_ = [&work](std::size_t i) { work(i); };
+			count_ = count;
+			next_.store(0);
+			std::ranges::fill(failures_, nullptr);
+			active_ = workers_.size();
+			++generation_;
+		}
+		wake_.notify_all();
+		take(0);
+		{
+			std::unique_lock lock(mutex_);
+			done_.wait(lock, [this] { return active_ == 0; });
+		}
+		for (const std::exception_ptr &failure : failures_) {
+			if (failure) {
+				std::rethrow_exception(failure);
+			}
+		}
+	}
+
+private:
+	void take(std::size_t slot) noexcept
+	{
+		try {
+			for (std::size_t i = next_.fetch_add(1); i < count_; i = next_.fetch_add(1)) {
+				task_(i);
+			}
+		} catch (...) {
+			failures_[slot] = std::current_exception();
+			next_.store(count_);
+		}
+	}
+
+	void serve(std::size_t slot)
+	{
+		unsigned seen = 0;
+		for (;;) {
+			{
+				std::unique_lock lock(mutex_);
+				wake_.wait(lock, [&] { return stop_ || generation_ != seen; });
+				if (stop_) {
+					return;
+				}
+				seen = generation_;
+			}
+			take(slot);
+			{
+				const std::scoped_lock lock(mutex_);
+				if (--active_ == 0) {
+					done_.notify_one();
+				}
+			}
+		}
+	}
+
+	std::vector<std::jthread> workers_;
+	std::vector<std::exception_ptr> failures_;
+	std::mutex mutex_;
+	std::condition_variable wake_;
+	std::condition_variable done_;
+	std::function<void(std::size_t)> task_;
+	std::size_t count_ = 0;
+	std::atomic<std::size_t> next_{0};
+	std::size_t active_ = 0;
+	unsigned generation_ = 0;
+	bool stop_ = false;
+};
+
+// A fixed group of threads that run each step together and can meet at barriers inside it. Steps of a few
+// microseconds are common, so the members spin for a while before they sleep. Steps must not throw.
+class Team {
+public:
+	unsigned size() const noexcept { return size_; }
+
+	// Runs step(member) on every member, the calling leader as member 0, and returns when all are done.
+	template<class Step> void run(const Step &step)
+	{
+		if (size_ == 1) {
+			step(0U);
+			return;
+		}
+		context_ = &step;
+		call_ = [](const void *context, unsigned member) { (*static_cast<const Step *>(context))(member); };
+		pending_.store(size_ - 1, std::memory_order_relaxed);
+		round_.fetch_add(1, std::memory_order_release);
+		round_.notify_all();
+		step(0U);
+		for (unsigned left = pending_.load(std::memory_order_acquire); left != 0;
+		     left = pending_.load(std::memory_order_acquire)) {
+			await_change(pending_, left);
+		}
+	}
+
+	void barrier() noexcept
+	{
+		const unsigned phase = phase_.load(std::memory_order_acquire);
+		if (arrived_.fetch_add(1, std::memory_order_acq_rel) + 1 == size_) {
+			arrived_.store(0, std::memory_order_relaxed);
+			phase_.store(phase + 1, std::memory_order_release);
+			phase_.notify_all();
+			return;
+		}
+		await_change(phase_, phase);
+	}
+
+	// Runs body(team) on one thread of workers while up to size - 1 others serve as the team's members.
+	template<class Body> static void with(Workers &workers, unsigned size, Body &&body)
+	{
+		Team team(std::max(1U, std::min(size, workers.count())));
+		workers.run(team.size_, [&](std::size_t member) {
+			if (member == 0) {
+				const Release release{team};
+				body(team);
+			} else {
+				team.serve(static_cast<unsigned>(member));
+			}
+		});
+	}
+
+private:
+	struct Release {
+		explicit Release(Team &owner) noexcept : team(owner) {}
+		Release(const Release &) = delete;
+		Release &operator=(const Release &) = delete;
+		~Release()
+		{
+			team.stop_.store(true, std::memory_order_relaxed);
+			team.round_.fetch_add(1, std::memory_order_release);
+			team.round_.notify_all();
+		}
+
+		Team &team;
+	};
+
+	explicit Team(unsigned size) noexcept : size_(size) {}
+
+	static void await_change(const std::atomic<unsigned> &value, unsigned old) noexcept
+	{
+		for (int spin = 0; spin < kSpins; ++spin) {
+			if (value.load(std::memory_order_acquire) != old) {
+				return;
+			}
+			spin_pause();
+		}
+		while (value.load(std::memory_order_acquire) == old) {
+			value.wait(old, std::memory_order_acquire);
+		}
+	}
+
+	void serve(unsigned member) noexcept
+	{
+		for (unsigned seen = 0;;) {
+			await_change(round_, seen);
+			seen = round_.load(std::memory_order_acquire);
+			if (stop_.load(std::memory_order_relaxed)) {
+				return;
+			}
+			call_(context_, member);
+			if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+				pending_.notify_one();
+			}
+		}
+	}
+
+	static constexpr int kSpins = 1 << 14;
+
+	unsigned size_;
+	const void *context_ = nullptr;
+	void (*call_)(const void *, unsigned) = nullptr;
+	std::atomic<unsigned> round_{0};
+	std::atomic<bool> stop_{false};
+	std::atomic<unsigned> pending_{0};
+	std::atomic<unsigned> arrived_{0};
+	std::atomic<unsigned> phase_{0};
+};
+
+} // namespace weld::detail

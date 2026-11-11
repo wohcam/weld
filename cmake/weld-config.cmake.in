@@ -1,6 +1,7 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
+find_dependency(Threads)
 find_dependency(zstd CONFIG)
 find_dependency(xxHash CONFIG)
 

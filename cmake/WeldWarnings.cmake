@@ -5,7 +5,9 @@ function(weld_target_defaults target)
 	if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
 		target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
 		if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-			target_compile_options(${target} PRIVATE /Zc:__cplusplus /Zc:preprocessor)
+			# C4324 reports the padding an alignas member asks for; whether a struct needs it depends on the sizes of
+			# the target's other members, so ARM64 builds hit it where x64 builds do not.
+			target_compile_options(${target} PRIVATE /Zc:__cplusplus /Zc:preprocessor /wd4324)
 		else()
 			target_compile_options(${target} PRIVATE -Wconversion -Wsign-conversion -Wshadow
 				-Wno-unused-command-line-argument)

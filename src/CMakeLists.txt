@@ -1,9 +1,10 @@
 find_package(zstd CONFIG REQUIRED)
 find_package(xxHash CONFIG REQUIRED)
+find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-add_library(weld STATIC version.cpp)
+add_library(weld STATIC suffix_array.cpp version.cpp)
 add_library(weld::weld ALIAS weld)
 target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" FILES
 	"${PROJECT_SOURCE_DIR}/include/weld/config.hpp"
@@ -11,7 +12,7 @@ target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/inc
 	"${PROJECT_SOURCE_DIR}/include/weld/weld.hpp")
 target_compile_features(weld PUBLIC $<IF:$<CXX_COMPILER_ID:MSVC>,cxx_std_23,cxx_std_26>)
 target_compile_definitions(weld PRIVATE WELD_VERSION="${PROJECT_VERSION}")
-target_link_libraries(weld PRIVATE zstd::libzstd xxHash::xxhash)
+target_link_libraries(weld PRIVATE zstd::libzstd xxHash::xxhash Threads::Threads)
 weld_target_defaults(weld)
 
 if(WELD_BUILD_MODULE)
