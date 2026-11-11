@@ -1,0 +1,17 @@
+/*
+!/.gitignore
+!/.clang-format
+!/.clang-tidy
+!/.editorconfig
+!/.gitattributes
+!/BUILDING.md
+!/CHANGELOG.md
+!/CMakeLists.txt
+!/CMakePresets.json
+!/LICENSE
+!/README.md
+!/cmake/
+!/include/
+!/src/
+!/tests/
+!/vcpkg.json

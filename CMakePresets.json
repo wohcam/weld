@@ -1,0 +1,598 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 4,
+    "minor": 4,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "VCPKG_MANIFEST_FEATURES": "tests"
+      }
+    },
+    {
+      "name": "windows",
+      "hidden": true,
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static",
+        "VCPKG_HOST_TRIPLET": "x64-windows-static",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+      }
+    },
+    {
+      "name": "linux",
+      "hidden": true,
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "x64-linux",
+        "VCPKG_HOST_TRIPLET": "x64-linux"
+      }
+    },
+    {
+      "name": "cl",
+      "hidden": true,
+      "inherits": "windows",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "cl"
+      }
+    },
+    {
+      "name": "clangcl",
+      "hidden": true,
+      "inherits": "windows",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang-cl"
+      }
+    },
+    {
+      "name": "gcc",
+      "hidden": true,
+      "inherits": "linux",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "g++"
+      }
+    },
+    {
+      "name": "clang",
+      "hidden": true,
+      "inherits": "linux",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
+      "name": "debug",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "WELD_HARDENED_STDLIB": "ON"
+      }
+    },
+    {
+      "name": "release",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "tidy",
+      "hidden": true,
+      "cacheVariables": {
+        "WELD_CLANG_TIDY": "ON"
+      }
+    },
+    {
+      "name": "fuzz",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "WELD_FUZZ": "ON",
+        "WELD_SANITIZERS": "address",
+        "WELD_HARDENED_STDLIB": "ON"
+      }
+    },
+    {
+      "name": "msvc-debug",
+      "displayName": "MSVC, debug",
+      "inherits": [
+        "cl",
+        "debug"
+      ]
+    },
+    {
+      "name": "msvc-release",
+      "displayName": "MSVC, release",
+      "inherits": [
+        "cl",
+        "release"
+      ]
+    },
+    {
+      "name": "msvc-asan",
+      "displayName": "MSVC, debug with AddressSanitizer",
+      "inherits": [
+        "cl",
+        "debug"
+      ],
+      "cacheVariables": {
+        "WELD_SANITIZERS": "address"
+      }
+    },
+    {
+      "name": "clangcl-debug",
+      "displayName": "clang-cl, debug with clang-tidy",
+      "inherits": [
+        "clangcl",
+        "debug",
+        "tidy"
+      ]
+    },
+    {
+      "name": "clangcl-release",
+      "displayName": "clang-cl, release",
+      "inherits": [
+        "clangcl",
+        "release"
+      ]
+    },
+    {
+      "name": "clangcl-fuzz",
+      "displayName": "clang-cl, libFuzzer and AddressSanitizer",
+      "inherits": [
+        "clangcl",
+        "fuzz"
+      ]
+    },
+    {
+      "name": "gcc-debug",
+      "displayName": "GCC, debug",
+      "inherits": [
+        "gcc",
+        "debug"
+      ]
+    },
+    {
+      "name": "gcc-release",
+      "displayName": "GCC, release",
+      "inherits": [
+        "gcc",
+        "release"
+      ]
+    },
+    {
+      "name": "clang-debug",
+      "displayName": "Clang, debug with clang-tidy",
+      "inherits": [
+        "clang",
+        "debug",
+        "tidy"
+      ]
+    },
+    {
+      "name": "clang-release",
+      "displayName": "Clang, release",
+      "inherits": [
+        "clang",
+        "release"
+      ]
+    },
+    {
+      "name": "clang-asan",
+      "displayName": "Clang, debug with AddressSanitizer and UndefinedBehaviorSanitizer",
+      "inherits": [
+        "clang",
+        "debug"
+      ],
+      "cacheVariables": {
+        "WELD_SANITIZERS": "address;undefined"
+      }
+    },
+    {
+      "name": "clang-fuzz",
+      "displayName": "Clang, libFuzzer and AddressSanitizer",
+      "inherits": [
+        "clang",
+        "fuzz"
+      ]
+    },
+    {
+      "name": "clang-coverage",
+      "displayName": "Clang, debug with source-based coverage",
+      "inherits": [
+        "clang",
+        "debug"
+      ],
+      "cacheVariables": {
+        "WELD_COVERAGE": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "msvc-debug",
+      "configurePreset": "msvc-debug"
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release"
+    },
+    {
+      "name": "msvc-asan",
+      "configurePreset": "msvc-asan"
+    },
+    {
+      "name": "clangcl-debug",
+      "configurePreset": "clangcl-debug"
+    },
+    {
+      "name": "clangcl-release",
+      "configurePreset": "clangcl-release"
+    },
+    {
+      "name": "clangcl-fuzz",
+      "configurePreset": "clangcl-fuzz"
+    },
+    {
+      "name": "gcc-debug",
+      "configurePreset": "gcc-debug"
+    },
+    {
+      "name": "gcc-release",
+      "configurePreset": "gcc-release"
+    },
+    {
+      "name": "clang-debug",
+      "configurePreset": "clang-debug"
+    },
+    {
+      "name": "clang-release",
+      "configurePreset": "clang-release"
+    },
+    {
+      "name": "clang-asan",
+      "configurePreset": "clang-asan"
+    },
+    {
+      "name": "clang-fuzz",
+      "configurePreset": "clang-fuzz"
+    },
+    {
+      "name": "clang-coverage",
+      "configurePreset": "clang-coverage"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "msvc-debug",
+      "configurePreset": "msvc-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "msvc-asan",
+      "configurePreset": "msvc-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clangcl-debug",
+      "configurePreset": "clangcl-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clangcl-release",
+      "configurePreset": "clangcl-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clangcl-fuzz",
+      "configurePreset": "clangcl-fuzz",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "gcc-debug",
+      "configurePreset": "gcc-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "gcc-release",
+      "configurePreset": "gcc-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clang-debug",
+      "configurePreset": "clang-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clang-release",
+      "configurePreset": "clang-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clang-asan",
+      "configurePreset": "clang-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clang-fuzz",
+      "configurePreset": "clang-fuzz",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clang-coverage",
+      "configurePreset": "clang-coverage",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "msvc-debug",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "msvc-debug"
+        },
+        {
+          "type": "build",
+          "name": "msvc-debug"
+        },
+        {
+          "type": "test",
+          "name": "msvc-debug"
+        }
+      ]
+    },
+    {
+      "name": "msvc-release",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "msvc-release"
+        },
+        {
+          "type": "build",
+          "name": "msvc-release"
+        },
+        {
+          "type": "test",
+          "name": "msvc-release"
+        }
+      ]
+    },
+    {
+      "name": "msvc-asan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "msvc-asan"
+        },
+        {
+          "type": "build",
+          "name": "msvc-asan"
+        },
+        {
+          "type": "test",
+          "name": "msvc-asan"
+        }
+      ]
+    },
+    {
+      "name": "clangcl-debug",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "clangcl-debug"
+        },
+        {
+          "type": "build",
+          "name": "clangcl-debug"
+        },
+        {
+          "type": "test",
+          "name": "clangcl-debug"
+        }
+      ]
+    },
+    {
+      "name": "clangcl-release",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "clangcl-release"
+        },
+        {
+          "type": "build",
+          "name": "clangcl-release"
+        },
+        {
+          "type": "test",
+          "name": "clangcl-release"
+        }
+      ]
+    },
+    {
+      "name": "clangcl-fuzz",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "clangcl-fuzz"
+        },
+        {
+          "type": "build",
+          "name": "clangcl-fuzz"
+        },
+        {
+          "type": "test",
+          "name": "clangcl-fuzz"
+        }
+      ]
+    },
+    {
+      "name": "gcc-debug",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "gcc-debug"
+        },
+        {
+          "type": "build",
+          "name": "gcc-debug"
+        },
+        {
+          "type": "test",
+          "name": "gcc-debug"
+        }
+      ]
+    },
+    {
+      "name": "gcc-release",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "gcc-release"
+        },
+        {
+          "type": "build",
+          "name": "gcc-release"
+        },
+        {
+          "type": "test",
+          "name": "gcc-release"
+        }
+      ]
+    },
+    {
+      "name": "clang-debug",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "clang-debug"
+        },
+        {
+          "type": "build",
+          "name": "clang-debug"
+        },
+        {
+          "type": "test",
+          "name": "clang-debug"
+        }
+      ]
+    },
+    {
+      "name": "clang-release",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "clang-release"
+        },
+        {
+          "type": "build",
+          "name": "clang-release"
+        },
+        {
+          "type": "test",
+          "name": "clang-release"
+        }
+      ]
+    },
+    {
+      "name": "clang-asan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "clang-asan"
+        },
+        {
+          "type": "build",
+          "name": "clang-asan"
+        },
+        {
+          "type": "test",
+          "name": "clang-asan"
+        }
+      ]
+    },
+    {
+      "name": "clang-fuzz",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "clang-fuzz"
+        },
+        {
+          "type": "build",
+          "name": "clang-fuzz"
+        },
+        {
+          "type": "test",
+          "name": "clang-fuzz"
+        }
+      ]
+    },
+    {
+      "name": "clang-coverage",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "clang-coverage"
+        },
+        {
+          "type": "build",
+          "name": "clang-coverage"
+        },
+        {
+          "type": "test",
+          "name": "clang-coverage"
+        }
+      ]
+    }
+  ]
+}

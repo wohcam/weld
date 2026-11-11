@@ -1,0 +1,54 @@
+find_package(zstd CONFIG REQUIRED)
+find_package(xxHash CONFIG REQUIRED)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+add_library(weld STATIC version.cpp)
+add_library(weld::weld ALIAS weld)
+target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" FILES
+	"${PROJECT_SOURCE_DIR}/include/weld/config.hpp"
+	"${PROJECT_SOURCE_DIR}/include/weld/version.hpp"
+	"${PROJECT_SOURCE_DIR}/include/weld/weld.hpp")
+target_compile_features(weld PUBLIC $<IF:$<CXX_COMPILER_ID:MSVC>,cxx_std_23,cxx_std_26>)
+target_compile_definitions(weld PRIVATE WELD_VERSION="${PROJECT_VERSION}")
+target_link_libraries(weld PRIVATE zstd::libzstd xxHash::xxhash)
+weld_target_defaults(weld)
+
+if(WELD_BUILD_MODULE)
+	add_library(weld_module STATIC)
+	add_library(weld::module ALIAS weld_module)
+	target_sources(weld_module PUBLIC FILE_SET CXX_MODULES FILES weld.cppm)
+	set_source_files_properties(weld.cppm PROPERTIES SKIP_LINTING ON)
+	target_link_libraries(weld_module PUBLIC weld)
+	set_target_properties(weld_module PROPERTIES EXPORT_NAME module)
+	weld_target_defaults(weld_module)
+endif()
+
+foreach(target IN ITEMS weld weld_module)
+	if(NOT TARGET ${target})
+		continue()
+	endif()
+	if(WELD_IMPORT_STD)
+		target_compile_definitions(${target} PRIVATE WELD_IMPORT_STD=1)
+	elseif(target STREQUAL "weld")
+		set_target_properties(${target} PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+	endif()
+endforeach()
+
+set(config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/weld")
+install(TARGETS weld EXPORT weld-targets
+	ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+	FILE_SET HEADERS DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+set(module_export "")
+if(WELD_BUILD_MODULE)
+	install(TARGETS weld_module EXPORT weld-targets
+		ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+		FILE_SET CXX_MODULES DESTINATION "${CMAKE_INSTALL_DATADIR}/weld/modules")
+	set(module_export CXX_MODULES_DIRECTORY cxx-modules)
+endif()
+install(EXPORT weld-targets NAMESPACE weld:: DESTINATION "${config_dir}" ${module_export})
+configure_package_config_file("${PROJECT_SOURCE_DIR}/cmake/weld-config.cmake.in"
+	"${PROJECT_BINARY_DIR}/weld-config.cmake" INSTALL_DESTINATION "${config_dir}")
+write_basic_package_version_file("${PROJECT_BINARY_DIR}/weld-config-version.cmake" COMPATIBILITY SameMinorVersion)
+install(FILES "${PROJECT_BINARY_DIR}/weld-config.cmake" "${PROJECT_BINARY_DIR}/weld-config-version.cmake"
+	DESTINATION "${config_dir}")

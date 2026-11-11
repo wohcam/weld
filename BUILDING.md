@@ -1,0 +1,72 @@
+# Building weld
+
+## Requirements
+
+- Windows: Visual Studio 2026 with the C++ and ClangCL workloads (MSVC 14.51, clang-cl 22),
+  CMake 4.4 or newer, Ninja, and vcpkg at `%VCPKG_ROOT%`.
+- Linux: GCC 16 or Clang 22 with libstdc++, clang-tidy, compiler-rt and llvm (for the
+  sanitiser, fuzz and coverage presets), CMake 4.4 or newer, Ninja, and vcpkg at
+  `$VCPKG_ROOT`.
+- CMake 4.5 for `import std`.
+
+vcpkg installs zstd, xxHash and GoogleTest into the build folder from `vcpkg.json`.
+
+## Presets
+
+Every preset uses Ninja, so on Windows run them from an x64 Visual Studio 2026 developer shell
+(Developer PowerShell for VS 2026, or `Common7\Tools\Launch-VsDevShell.ps1 -Arch amd64
+-HostArch amd64` in the Visual Studio folder):
+
+```powershell
+cmake --workflow --preset msvc-debug      # configure, build, test
+```
+
+```sh
+cmake --workflow --preset gcc-debug
+```
+
+| Preset | Compiler | Build |
+|---|---|---|
+| `msvc-debug`, `msvc-release` | MSVC | Debug, Release |
+| `msvc-asan` | MSVC | Debug with AddressSanitizer |
+| `clangcl-debug`, `clangcl-release` | clang-cl | Debug with clang-tidy, Release |
+| `clangcl-fuzz` | clang-cl | libFuzzer instrumentation with AddressSanitizer |
+| `gcc-debug`, `gcc-release` | GCC | Debug, Release |
+| `clang-debug`, `clang-release` | Clang | Debug with clang-tidy, Release |
+| `clang-asan` | Clang | Debug with AddressSanitizer and UndefinedBehaviorSanitizer |
+| `clang-fuzz` | Clang | libFuzzer instrumentation with AddressSanitizer |
+| `clang-coverage` | Clang | Debug with source-based coverage |
+
+Each name is a configure, build, test and workflow preset; build folders are `build/<preset>`.
+Warnings are errors. Debug and fuzz builds turn on the standard library's precondition checks
+(`_MSVC_STL_HARDENING` or `_GLIBCXX_ASSERTIONS`). Windows builds link the static CRT, as the
+`x64-windows-static` triplet does.
+
+`clang-coverage` writes the line coverage of `src/` to `build/clang-coverage/coverage/report.txt`
+and prints it in the `coverage_report` test.
+
+## Options
+
+| Option | Default | Effect |
+|---|---|---|
+| `WELD_BUILD_TESTS` | on when weld is the top-level project | Build the tests |
+| `WELD_BUILD_MODULE` | on with a Ninja generator and MSVC 19.51, Clang 22 or GCC 16 | Build `weld::module` |
+| `WELD_IMPORT_STD` | on where `WELD_BUILD_MODULE` is, with CMake 4.5, except clang-cl with clang-tidy, sanitisers or fuzzing | weld's own sources use `import std;` |
+| `WELD_CLANG_TIDY` | off | Run clang-tidy on weld's sources |
+| `WELD_HARDENED_STDLIB` | off | Standard library precondition checks |
+| `WELD_SANITIZERS` | empty | `address`, `undefined` |
+| `WELD_FUZZ` | off | libFuzzer instrumentation (Clang, clang-cl) |
+| `WELD_COVERAGE` | off | Clang source-based coverage and the `coverage_report` test |
+
+Turning `WELD_BUILD_MODULE` or `WELD_IMPORT_STD` on where its conditions do not hold stops the
+configure step. The header library builds either way.
+
+## Install
+
+```sh
+cmake --install build/msvc-release --prefix <prefix>
+```
+
+installs the headers, `weld` and (with the module) `weld_module` and `weld.cppm`, and the CMake
+package `weld` with targets `weld::weld` and `weld::module`. A vcpkg port build (CMake 4.4,
+Ninja) gets the module with `import std` off.
