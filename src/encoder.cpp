@@ -22,49 +22,128 @@
 namespace weld::detail {
 namespace {
 
-// Codes differences as (zero run, other run) length pairs and the other bytes. Zero runs shorter than kMinZeroRun
-// stay among the other bytes, where they compress better than as a run.
-void split_zero_runs(std::span<const std::byte> differences, std::vector<std::byte> &runs,
-		     std::vector<std::byte> &others)
+std::uint64_t load_word(const std::uint8_t *bytes) noexcept
 {
-	constexpr std::size_t kMinZeroRun = 2;
-	const auto zeros_at = [&](std::size_t at) {
+	std::uint64_t word = 0;
+	std::memcpy(&word, bytes, sizeof word);
+	return word;
+}
+
+// The top bit of each byte of word that is zero, with the first byte in memory as the lowest byte.
+std::uint64_t zero_bytes(std::uint64_t word) noexcept
+{
+	constexpr std::uint64_t kLow = 0x7F7F7F7F7F7F7F7F;
+	const std::uint64_t mask = ~(((word & kLow) + kLow) | word | kLow);
+	if constexpr (std::endian::native == std::endian::big) {
+		return std::byteswap(mask);
+	}
+	return mask;
+}
+
+// Each byte of a minus the same byte of b, modulo 256.
+std::uint64_t subtract_bytes(std::uint64_t a, std::uint64_t b) noexcept
+{
+	constexpr std::uint64_t kHigh = 0x8080808080808080;
+	return ((a | kHigh) - (b & ~kHigh)) ^ ((a ^ ~b) & kHigh);
+}
+
+// Steps through the differences of the pairs, taken in order as one sequence. No pair is empty.
+class Differences {
+public:
+	explicit Differences(std::span<const DifferencePair> pairs) noexcept : pairs_(pairs) {}
+
+	bool at_end() const noexcept { return index_ == pairs_.size(); }
+
+	// Steps over the zero run here and returns its length.
+	std::size_t skip_zeros() noexcept
+	{
 		std::size_t count = 0;
-		while (at + count + sizeof(std::uint64_t) <= differences.size()) {
-			std::uint64_t word = 0;
-			std::memcpy(&word, &differences[at + count], sizeof word);
-			if (word != 0) {
-				const int bits = std::endian::native == std::endian::little ? std::countr_zero(word)
-											    : std::countl_zero(word);
-				return count + (static_cast<std::size_t>(bits) / 8);
-			}
-			count += sizeof(std::uint64_t);
-		}
-		while (at + count < differences.size() && differences[at + count] == std::byte{0}) {
-			++count;
-		}
-		return count;
-	};
-	for (std::size_t at = 0; at < differences.size();) {
-		const std::size_t zeros = zeros_at(at);
-		std::size_t other = 0;
-		while (at + zeros + other < differences.size()) {
-			const std::size_t run = zeros_at(at + zeros + other);
-			if (run == 0) {
-				++other;
-			} else if (run < kMinZeroRun && at + zeros + other + run < differences.size()) {
-				other += run;
-			} else {
+		while (index_ < pairs_.size()) {
+			const DifferencePair &pair = pairs_[index_];
+			const std::size_t same =
+				common_prefix(pair.new_bytes.subspan(offset_), pair.old_bytes.subspan(offset_));
+			count += same;
+			offset_ += same;
+			if (offset_ < pair.new_bytes.size()) {
 				break;
 			}
+			next_pair();
 		}
-		put_uleb(runs, zeros);
-		put_uleb(runs, other);
-		others.insert(others.end(), differences.begin() + static_cast<std::ptrdiff_t>(at + zeros),
-			      differences.begin() + static_cast<std::ptrdiff_t>(at + zeros + other));
-		at += zeros + other;
+		return count;
 	}
-}
+
+	// Appends the run of other bytes here to others and returns its length. The run ends before two zeros in a
+	// row or a zero that is the last byte, so a lone zero between other bytes stays in it.
+	std::size_t take_others(std::vector<std::byte> &others)
+	{
+		std::size_t count = 0;
+		while (index_ < pairs_.size()) {
+			const DifferencePair &pair = pairs_[index_];
+			const auto *new_bytes = reinterpret_cast<const std::uint8_t *>(pair.new_bytes.data());
+			const auto *old_bytes = reinterpret_cast<const std::uint8_t *>(pair.old_bytes.data());
+			const std::size_t length = pair.new_bytes.size();
+			std::size_t at = offset_;
+			while (at + sizeof(std::uint64_t) < length) {
+				const std::uint64_t a = load_word(new_bytes + at);
+				const std::uint64_t b = load_word(old_bytes + at);
+				const std::uint64_t zeros = zero_bytes(a ^ b);
+				const std::uint64_t ninth =
+					new_bytes[at + 8] == old_bytes[at + 8] ? std::uint64_t{1} << 63 : 0;
+				const std::uint64_t stops = zeros & ((zeros >> 8) | ninth);
+				const std::size_t take =
+					stops == 0 ? 8 : static_cast<std::size_t>(std::countr_zero(stops)) / 8;
+				if (take > 0) {
+					const std::uint64_t differences = subtract_bytes(a, b);
+					const std::size_t end = others.size();
+					others.resize(end + take);
+					std::memcpy(&others[end], &differences, take);
+				}
+				at += take;
+				if (take < 8) {
+					return count + finish_at(at);
+				}
+			}
+			for (; at < length; ++at) {
+				if (new_bytes[at] == old_bytes[at] && zero_follows(at)) {
+					return count + finish_at(at);
+				}
+				others.push_back(static_cast<std::byte>(new_bytes[at] - old_bytes[at]));
+			}
+			count += length - offset_;
+			next_pair();
+		}
+		return count;
+	}
+
+private:
+	void next_pair() noexcept
+	{
+		++index_;
+		offset_ = 0;
+	}
+
+	std::size_t finish_at(std::size_t at) noexcept
+	{
+		const std::size_t taken = at - offset_;
+		offset_ = at;
+		return taken;
+	}
+
+	// Whether the byte after the one at in the current pair is a zero difference or there is none.
+	bool zero_follows(std::size_t at) const noexcept
+	{
+		const DifferencePair &pair = pairs_[index_];
+		if (at + 1 < pair.new_bytes.size()) {
+			return pair.new_bytes[at + 1] == pair.old_bytes[at + 1];
+		}
+		return index_ + 1 == pairs_.size() ||
+		       pairs_[index_ + 1].new_bytes[0] == pairs_[index_ + 1].old_bytes[0];
+	}
+
+	std::span<const DifferencePair> pairs_;
+	std::size_t index_ = 0;
+	std::size_t offset_ = 0;
+};
 
 class BodyBuilder {
 public:
@@ -80,14 +159,8 @@ public:
 			start_entry(static_cast<std::int64_t>(copy.old_pos + done) -
 				    static_cast<std::int64_t>(old_pos_));
 			copy_ = length;
-			const std::size_t at = differences_.size();
-			differences_.resize(at + static_cast<std::size_t>(length));
-			const auto *from_new = reinterpret_cast<const std::uint8_t *>(&new_[copy.new_pos + done]);
-			const auto *from_old = reinterpret_cast<const std::uint8_t *>(&old_[copy.old_pos + done]);
-			auto *to = reinterpret_cast<std::uint8_t *>(&differences_[at]);
-			for (std::size_t i = 0; i < length; ++i) {
-				to[i] = static_cast<std::uint8_t>(from_new[i] - from_old[i]);
-			}
+			pairs_.push_back(
+				{new_.subspan(copy.new_pos + done, length), old_.subspan(copy.old_pos + done, length)});
 			old_pos_ = copy.old_pos + done + length;
 			done += length;
 			advance(length);
@@ -152,7 +225,7 @@ private:
 		}
 		runs_.clear();
 		others_.clear();
-		split_zero_runs(differences_, runs_, others_);
+		split_zero_runs(pairs_, runs_, others_);
 		put_uleb(body_, produced_);
 		put_uleb(body_, control_.size());
 		put_uleb(body_, runs_.size());
@@ -164,7 +237,7 @@ private:
 		max_control_ = std::max<std::uint64_t>(max_control_, control_.size());
 		max_runs_ = std::max<std::uint64_t>(max_runs_, runs_.size());
 		control_.clear();
-		differences_.clear();
+		pairs_.clear();
 		literals_.clear();
 		produced_ = 0;
 	}
@@ -174,7 +247,7 @@ private:
 	std::uint64_t chunk_size_;
 	std::vector<std::byte> body_;
 	std::vector<std::byte> control_;
-	std::vector<std::byte> differences_;
+	std::vector<DifferencePair> pairs_;
 	std::vector<std::byte> runs_;
 	std::vector<std::byte> others_;
 	std::vector<std::byte> literals_;
@@ -248,6 +321,18 @@ std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte>
 }
 
 } // namespace
+
+void split_zero_runs(std::span<const DifferencePair> pairs, std::vector<std::byte> &runs,
+		     std::vector<std::byte> &others)
+{
+	Differences differences(pairs);
+	while (!differences.at_end()) {
+		const std::size_t zeros = differences.skip_zeros();
+		const std::size_t other = differences.take_others(others);
+		put_uleb(runs, zeros);
+		put_uleb(runs, other);
+	}
+}
 
 std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> old_data,
 						    std::span<const std::byte> new_data, std::span<const Copy> copies,
