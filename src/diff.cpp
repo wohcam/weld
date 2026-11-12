@@ -77,7 +77,7 @@ std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<con
 	if (stop.stop_requested()) {
 		return {};
 	}
-	const Packed packed = pack(old_data, new_data, blocks);
+	const Packed packed = pack(old_data, new_data, blocks, workers);
 	std::vector<Copy> copies;
 	if (!packed.old_view.empty() && !packed.new_view.empty()) {
 		copies = std::cmp_less_equal(packed.old_view.size(), std::numeric_limits<std::int32_t>::max())

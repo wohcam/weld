@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <utility>
 #include <vector>
@@ -22,6 +23,7 @@ constexpr std::size_t kScanChunk = std::size_t{1} << 20;
 constexpr std::size_t kHashGroup = 1024;
 constexpr std::uint32_t kNone = ~std::uint32_t{0};
 constexpr std::uint64_t kMinOldFragment = 16;
+constexpr std::size_t kPackPiece = std::size_t{256} << 10;
 
 std::uint64_t byte_at(std::span<const std::byte> data, std::size_t at) noexcept
 {
@@ -198,24 +200,45 @@ template<bool IsNew> std::vector<Copy> map_segments(const std::vector<Copy> &cop
 	return out;
 }
 
-// Appends the bytes of data outside the sorted, merged ranges to packed, keeping fragments of at least minimum bytes.
-void pack_gaps(std::span<const std::byte> data, const std::vector<std::pair<std::uint64_t, std::uint64_t>> &ranges,
-	       std::uint64_t minimum, std::vector<std::byte> &packed, std::vector<Segment> &segments)
+// The parts of data outside the sorted, merged ranges, keeping fragments of at least minimum bytes.
+std::vector<Segment> gaps(std::uint64_t size, const std::vector<std::pair<std::uint64_t, std::uint64_t>> &ranges,
+			  std::uint64_t minimum)
 {
+	std::vector<Segment> segments;
 	std::uint64_t at = 0;
+	std::uint64_t packed = 0;
 	const auto gap = [&](std::uint64_t end) {
 		if (end - at >= minimum) {
-			segments.push_back({packed.size(), at, end - at});
-			const auto from =
-				data.subspan(static_cast<std::size_t>(at), static_cast<std::size_t>(end - at));
-			packed.insert(packed.end(), from.begin(), from.end());
+			segments.push_back({packed, at, end - at});
+			packed += end - at;
 		}
 	};
 	for (const auto &[begin, end] : ranges) {
 		gap(begin);
 		at = end;
 	}
-	gap(data.size());
+	gap(size);
+	return segments;
+}
+
+std::uint64_t packed_size(std::span<const Segment> segments) noexcept
+{
+	return segments.empty() ? 0 : segments.back().packed + segments.back().length;
+}
+
+// Copies the bytes of the segments that fall into one piece of the packed buffer.
+void copy_piece(std::span<const std::byte> data, std::span<const Segment> segments, std::byte *packed,
+		std::size_t piece)
+{
+	const std::uint64_t begin = piece * kPackPiece;
+	const std::uint64_t end = std::min(begin + kPackPiece, packed_size(segments));
+	auto segment = std::ranges::upper_bound(segments, begin, {}, &Segment::packed) - 1;
+	for (; segment != segments.end() && segment->packed < end; ++segment) {
+		const std::uint64_t from = std::max(begin, segment->packed);
+		const std::uint64_t to = std::min(end, segment->packed + segment->length);
+		std::memcpy(packed + from, &data[static_cast<std::size_t>(segment->real + (from - segment->packed))],
+			    static_cast<std::size_t>(to - from));
+	}
 }
 
 } // namespace
@@ -248,7 +271,8 @@ std::vector<Copy> match_blocks(std::span<const std::byte> old_data, std::span<co
 	return copies;
 }
 
-Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::span<const Copy> blocks)
+Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::span<const Copy> blocks,
+	    Workers &workers)
 {
 	Packed packed;
 	if (blocks.empty()) {
@@ -272,10 +296,23 @@ Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_
 		}
 	}
 	old_ranges.resize(kept + 1);
-	pack_gaps(old_data, old_ranges, kMinOldFragment, packed.old_bytes, packed.old_segments);
-	pack_gaps(new_data, new_ranges, 1, packed.new_bytes, packed.new_segments);
-	packed.old_view = packed.old_bytes;
-	packed.new_view = packed.new_bytes;
+	packed.old_segments = gaps(old_data.size(), old_ranges, kMinOldFragment);
+	packed.new_segments = gaps(new_data.size(), new_ranges, 1);
+	const auto old_size = static_cast<std::size_t>(packed_size(packed.old_segments));
+	const auto new_size = static_cast<std::size_t>(packed_size(packed.new_segments));
+	packed.old_bytes = std::make_unique_for_overwrite<std::byte[]>(old_size);
+	packed.new_bytes = std::make_unique_for_overwrite<std::byte[]>(new_size);
+	const std::size_t old_pieces = (old_size + kPackPiece - 1) / kPackPiece;
+	const std::size_t new_pieces = (new_size + kPackPiece - 1) / kPackPiece;
+	workers.run(old_pieces + new_pieces, [&](std::size_t piece) {
+		if (piece < old_pieces) {
+			copy_piece(old_data, packed.old_segments, packed.old_bytes.get(), piece);
+		} else {
+			copy_piece(new_data, packed.new_segments, packed.new_bytes.get(), piece - old_pieces);
+		}
+	});
+	packed.old_view = {packed.old_bytes.get(), old_size};
+	packed.new_view = {packed.new_bytes.get(), new_size};
 	return packed;
 }
 

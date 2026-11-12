@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -77,7 +78,8 @@ TEST(Pack, LeavesOutTheBlocksAndMapsCopiesBack)
 	const Bytes old_data = random_bytes(5000, 7);
 	const Bytes new_data = random_bytes(5000, 8);
 	const std::vector<Copy> blocks{{1000, 1500, 1000}, {3000, 4000, 1000}};
-	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, blocks);
+	weld::detail::Workers one(1);
+	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, blocks, one);
 	ASSERT_EQ(packed.new_view.size(), 3000U);
 	ASSERT_EQ(packed.old_view.size(), 3000U);
 	for (const weld::detail::Segment &segment : packed.new_segments) {
@@ -121,11 +123,35 @@ TEST(Pack, LeavesOutTheBlocksAndMapsCopiesBack)
 	EXPECT_EQ(copies[5], (Copy{4000, 3200, 500}));
 }
 
+TEST(Pack, SameViewsForAnyThreadCount)
+{
+	const Bytes old_data = random_bytes(3'000'000, 12, 4);
+	const Bytes new_data = weld_test::mutate(old_data, 13, 25);
+	weld::detail::Workers one(1);
+	weld::detail::Workers seven(7);
+	const std::vector<Copy> blocks = weld::detail::match_blocks(old_data, new_data, one);
+	ASSERT_GT(blocks.size(), 2U);
+	const weld::detail::Packed serial = weld::detail::pack(old_data, new_data, blocks, one);
+	const weld::detail::Packed parallel = weld::detail::pack(old_data, new_data, blocks, seven);
+	ASSERT_GT(serial.old_view.size(), std::size_t{1} << 20);
+	EXPECT_TRUE(std::ranges::equal(serial.old_view, parallel.old_view));
+	EXPECT_TRUE(std::ranges::equal(serial.new_view, parallel.new_view));
+	for (const weld::detail::Segment &segment : parallel.old_segments) {
+		ASSERT_TRUE(std::ranges::equal(parallel.old_view.subspan(segment.packed, segment.length),
+					       std::span(old_data).subspan(segment.real, segment.length)));
+	}
+	for (const weld::detail::Segment &segment : parallel.new_segments) {
+		ASSERT_TRUE(std::ranges::equal(parallel.new_view.subspan(segment.packed, segment.length),
+					       std::span(new_data).subspan(segment.real, segment.length)));
+	}
+}
+
 TEST(Pack, NothingToPackKeepsTheInputs)
 {
 	const Bytes old_data = random_bytes(100, 9);
 	const Bytes new_data = random_bytes(100, 10);
-	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, {});
+	weld::detail::Workers one(1);
+	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, {}, one);
 	EXPECT_EQ(packed.old_view.data(), old_data.data());
 	EXPECT_EQ(packed.new_view.data(), new_data.data());
 	const std::vector<Copy> copies = weld::detail::unpack({{5, 7, 20}}, packed, {}, old_data, new_data);
@@ -137,7 +163,8 @@ TEST(Pack, LinksCollinearCopiesAcrossACheapGap)
 	Bytes old_data = random_bytes(4000, 11);
 	Bytes new_data = old_data;
 	new_data[2000] ^= std::byte{1};
-	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, {});
+	weld::detail::Workers one(1);
+	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, {}, one);
 	std::vector<Copy> copies =
 		weld::detail::unpack({{0, 0, 2000}, {2001, 2001, 1999}}, packed, {}, old_data, new_data);
 	EXPECT_EQ(copies, (std::vector<Copy>{{0, 0, 4000}}));

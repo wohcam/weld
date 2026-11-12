@@ -10,6 +10,7 @@ import std;
 #else
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 #endif
@@ -33,15 +34,16 @@ struct Segment {
 // Both inputs with the bytes the block copies cover taken out, so the suffix array and the search only see what
 // is left. Empty segments mean the view is the input itself.
 struct Packed {
-	std::vector<std::byte> old_bytes;
-	std::vector<std::byte> new_bytes;
+	std::unique_ptr<std::byte[]> old_bytes;
+	std::unique_ptr<std::byte[]> new_bytes;
 	std::span<const std::byte> old_view;
 	std::span<const std::byte> new_view;
 	std::vector<Segment> old_segments;
 	std::vector<Segment> new_segments;
 };
 
-Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::span<const Copy> blocks);
+Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::span<const Copy> blocks,
+	    Workers &workers);
 
 // Maps copies found in the packed views back to the inputs, splitting a copy that spans two segments, merges the
 // block copies in and links collinear neighbours. The result is in new order and does not overlap in new.
