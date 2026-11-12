@@ -126,12 +126,11 @@ allocates: the zstd decoder for a `2^window_log` window; one chunk's `others` an
 most `chunk_size` bytes; one `control` area of `control_size` bytes and one `runs` area of
 `runs_size` bytes; plus whatever it needs of its own. weld reads a chunk's copies from the old
 file in old order before it writes the chunk, so it also holds the old bytes they cover (at most
-`chunk_size`, plus a 1 MiB allowance for the gaps it reads over), and a 36-byte record per
-possible control entry (one per 3 bytes of `control_size`). It adds
-`ZSTD_estimateDStreamSize(2^window_log)`, twice `chunk_size`, `control_size`, `runs_size`,
-`36 * (control_size / 3 + 1)`, a 64 KiB patch buffer, the 1 MiB allowance and a 1 MiB output
-buffer, reports the total as the patch's memory need, and by default refuses a patch that needs
-more than 64 MiB.
+`chunk_size`) and a 1 MiB window it reads old through, and a 36-byte record per possible control
+entry (one per 3 bytes of `control_size`). It adds `ZSTD_estimateDStreamSize(2^window_log)`,
+twice `chunk_size`, `control_size`, `runs_size`, `36 * (control_size / 3 + 1)`, a 64 KiB patch
+buffer, the 1 MiB window and a 1 MiB output buffer, reports the total as the patch's memory need,
+and by default refuses a patch that needs more than 64 MiB.
 
 ## What weld writes
 

@@ -236,19 +236,10 @@ public:
 TEST(ApplyErrors, OldReadFailure)
 {
 	const Pair pair = make_pair(3000, 8);
-	weld::detail::SpanOld real{pair.old_data};
 	for (const bool verify : {true, false}) {
 		testing::NiceMock<MockOld> old_file;
 		ON_CALL(old_file, size).WillByDefault(testing::Return(pair.old_data.size()));
-		if (verify) {
-			EXPECT_CALL(old_file, read)
-				.WillOnce([&](std::uint64_t offset, std::span<std::byte> buffer) {
-					return real.read(offset, buffer);
-				})
-				.WillRepeatedly(testing::Return(false));
-		} else {
-			EXPECT_CALL(old_file, read).WillRepeatedly(testing::Return(false));
-		}
+		EXPECT_CALL(old_file, read).WillRepeatedly(testing::Return(false));
 		weld::detail::SpanSource source{pair.patch};
 		const auto result = weld::apply(old_file, source, [](std::span<const std::byte>) { return true; },
 						{.verify_old = verify});

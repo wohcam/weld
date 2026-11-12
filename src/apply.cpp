@@ -186,29 +186,6 @@ private:
 	std::uint64_t room_;
 };
 
-std::expected<void, Error> check_old(OldReader old_file, std::uint64_t old_size, const Hash &expected,
-				     std::span<std::byte> buffer, const ApplyOptions &options) noexcept
-{
-	Hasher hasher;
-	for (std::uint64_t at = 0; at < old_size;) {
-		if (options.stop.stop_requested()) {
-			return std::unexpected(make_error(ErrorCode::kCancelled, 0, "cancelled"));
-		}
-		const auto piece =
-			buffer.first(static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), old_size - at)));
-		if (!old_file.read(old_file.context, at, piece)) {
-			return std::unexpected(make_error(ErrorCode::kIo, 0, "reading the old file failed"));
-		}
-		hasher.update(piece);
-		at += piece.size();
-	}
-	if (hasher.digest() != expected) {
-		return std::unexpected(
-			make_error(ErrorCode::kOldMismatch, 0, "the old file's hash does not match the patch"));
-	}
-	return {};
-}
-
 // Steps through a chunk's (zero run, other run) length pairs.
 class Runs {
 public:
@@ -232,14 +209,18 @@ public:
 		return covered == copied && other == others;
 	}
 
-	// Adds the next differences to target. Only after check() succeeded.
+	// Adds the next differences to target. Only after check() succeeded, which also validated every run.
 	void apply(std::span<std::byte> target, std::span<const std::byte> others, std::size_t &other_at) noexcept
 	{
-		for (std::size_t i = 0; i < target.size();) {
-			while (zeros_ == 0 && others_ == 0) {
-				next();
+		auto *out = reinterpret_cast<std::uint8_t *>(target.data());
+		const auto *add = reinterpret_cast<const std::uint8_t *>(others.data()) + other_at;
+		const std::size_t size = target.size();
+		for (std::size_t i = 0; i < size;) {
+			if (zeros_ == 0 && others_ == 0) {
+				zeros_ = take();
+				others_ = take();
 			}
-			const std::size_t left = target.size() - i;
+			const std::size_t left = size - i;
 			if (zeros_ > 0) {
 				const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(zeros_, left));
 				zeros_ -= count;
@@ -248,16 +229,33 @@ public:
 			}
 			const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(others_, left));
 			for (std::size_t k = 0; k < count; ++k) {
-				target[i + k] = static_cast<std::byte>(static_cast<unsigned>(target[i + k]) +
-								       static_cast<unsigned>(others[other_at + k]));
+				out[i + k] = static_cast<std::uint8_t>(out[i + k] + add[k]);
 			}
+			add += count;
 			others_ -= count;
-			other_at += count;
 			i += count;
 		}
+		other_at = static_cast<std::size_t>(add - reinterpret_cast<const std::uint8_t *>(others.data()));
 	}
 
 private:
+	// The next value, which check() has already validated.
+	std::uint64_t take() noexcept
+	{
+		auto value = static_cast<std::uint64_t>(bytes_[at_++]);
+		if (value < 0x80U) {
+			return value;
+		}
+		value &= 0x7fU;
+		for (unsigned shift = 7;; shift += 7) {
+			const auto bits = static_cast<std::uint64_t>(bytes_[at_++]);
+			value |= (bits & 0x7fU) << shift;
+			if (bits < 0x80U) {
+				return value;
+			}
+		}
+	}
+
 	bool next() noexcept
 	{
 		const auto byte = [&]() -> std::optional<std::byte> {
@@ -290,6 +288,9 @@ struct Job {
 	std::size_t source = 0;
 };
 
+constexpr std::size_t kBackWindow = std::size_t{64} << 10;
+static_assert(kBackWindow <= kOutputBufferSize);
+
 class Decoder {
 public:
 	struct Buffers {
@@ -303,8 +304,14 @@ public:
 	};
 
 	Decoder(OldReader old_file, Writer out, PatchInput &input, Body &body, const Header &header,
-		const Buffers &buffers) noexcept
-		: old_(old_file), out_(out), input_(input), body_(body), header_(header), buffers_(buffers)
+		const Buffers &buffers, bool verify_old) noexcept
+		: old_(old_file),
+		  out_(out),
+		  input_(input),
+		  body_(body),
+		  header_(header),
+		  buffers_(buffers),
+		  verify_old_(verify_old)
 	{
 	}
 
@@ -320,6 +327,13 @@ public:
 		}
 		if (std::expected<void, Error> result = body_.finish(); !result) {
 			return result;
+		}
+		if (std::expected<void, Error> result = hash_through(header_.old_size, header_.old_size); !result) {
+			return result;
+		}
+		if (verify_old_ && old_hasher_.digest() != header_.old_hash) {
+			return std::unexpected(make_error(ErrorCode::kOldMismatch, input_.offset(),
+							  "the old file's hash does not match the patch"));
 		}
 		if (hasher_.digest() != header_.new_hash) {
 			return std::unexpected(make_error(ErrorCode::kNewMismatch, input_.offset(),
@@ -421,58 +435,146 @@ private:
 		return {};
 	}
 
-	std::expected<void, Error> read_range(std::uint64_t start, std::uint64_t end, std::size_t base) noexcept
+	std::expected<void, Error> read_old(std::uint64_t position, std::span<std::byte> into) noexcept
 	{
-		if (!old_.read(old_.context, start,
-			       buffers_.source.subspan(base, static_cast<std::size_t>(end - start)))) {
+		if (!old_.read(old_.context, position, into)) {
 			return std::unexpected(
 				make_error(ErrorCode::kIo, input_.offset(), "reading the old file failed"));
 		}
 		return {};
 	}
 
-	// Reads the old bytes of the chunk's copies in old order, one read per run of copies that touch or sit within
-	// a short gap of each other, so the reads are few and sequential. The gaps read along the way fit the
-	// buffer's allowance beyond the chunk size.
+	std::span<std::byte> window() const noexcept
+	{
+		return buffers_.source.subspan(static_cast<std::size_t>(header_.chunk_size), kOldBufferSize);
+	}
+
+	// Loads the window at position, stopping at cap, and feeds the old hash the part of it not hashed yet.
+	std::expected<void, Error> load_window(std::uint64_t position, std::uint64_t cap) noexcept
+	{
+		const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(kOldBufferSize, cap - position));
+		if (std::expected<void, Error> result = read_old(position, window().first(length)); !result) {
+			return result;
+		}
+		window_begin_ = position;
+		window_end_ = position + length;
+		frontier_ = std::max(frontier_, window_end_);
+		if (verify_old_ && hashed_to_ >= window_begin_ && hashed_to_ < window_end_) {
+			old_hasher_.update(window().subspan(static_cast<std::size_t>(hashed_to_ - window_begin_),
+							    static_cast<std::size_t>(window_end_ - hashed_to_)));
+			hashed_to_ = window_end_;
+		}
+		return {};
+	}
+
+	// Feeds the old hash every byte before position, through windows that stop at cap.
+	std::expected<void, Error> hash_through(std::uint64_t position, std::uint64_t cap) noexcept
+	{
+		while (verify_old_ && hashed_to_ < position) {
+			if (std::expected<void, Error> result = load_window(hashed_to_, cap); !result) {
+				return result;
+			}
+		}
+		return {};
+	}
+
+	// The output buffer is empty while a chunk's copies are gathered, so its start serves as a second, short window
+	// for copies that lie away from the frontier.
+	std::span<std::byte> back_window() const noexcept { return buffers_.out.first(kBackWindow); }
+
+	std::expected<void, Error> load_back_window(std::uint64_t position) noexcept
+	{
+		const auto length =
+			static_cast<std::size_t>(std::min<std::uint64_t>(kBackWindow, header_.old_size - position));
+		if (std::expected<void, Error> result = read_old(position, back_window().first(length)); !result) {
+			return result;
+		}
+		back_begin_ = position;
+		back_end_ = position + length;
+		return {};
+	}
+
+	// Whether a copy continues the run of old bytes the window is moving through: it starts at or after the
+	// window and within one window of the furthest byte read in line, or it is long enough to be where the bulk of
+	// the copies now is. The first copy of all anchors the run.
+	bool in_line(const Job &job) const noexcept
+	{
+		return !started_ || (job.old_pos >= window_begin_ && job.old_pos <= frontier_ + kOldBufferSize) ||
+		       job.copy >= kOldBufferSize;
+	}
+
+	// Reads the old bytes of the chunk's copies in old order. A window moves forward through old, feeding the old
+	// hash in order, so old is read once as long as the chunks' copies keep to old order. A copy of kDirectRead
+	// bytes or more is read straight into the source buffer, a shorter one is taken from the window, and a copy
+	// that lies away from the window, behind it or far ahead, is served from a short second window so that the
+	// few references a chunk makes elsewhere do not drag the window and the hash about.
 	std::expected<void, Error> gather(std::size_t count) noexcept
 	{
-		constexpr std::uint64_t kGap = std::uint64_t{64} << 10;
+		constexpr std::uint64_t kDirectRead = std::uint64_t{64} << 10;
 		const std::span<std::uint32_t> order = buffers_.order.first(count);
 		for (std::size_t i = 0; i < count; ++i) {
 			order[i] = static_cast<std::uint32_t>(i);
 		}
 		std::ranges::sort(order, {}, [&](std::uint32_t i) { return buffers_.jobs[i].old_pos; });
-		std::uint64_t range_start = 0;
-		std::uint64_t range_end = 0;
 		std::size_t base = 0;
-		std::uint64_t gaps = 0;
-		bool open = false;
 		for (const std::uint32_t index : order) {
 			Job &job = buffers_.jobs[index];
 			if (job.copy == 0) {
 				continue;
 			}
-			const std::uint64_t gap = job.old_pos > range_end ? job.old_pos - range_end : 0;
-			if (!open || gap > kGap || gaps + gap > kOldBufferSize) {
-				if (open) {
+			job.source = base;
+			const std::uint64_t end = job.old_pos + job.copy;
+			const auto length = static_cast<std::size_t>(job.copy);
+			const bool near = in_line(job);
+			started_ = true;
+			if (near) {
+				const std::uint64_t cap = job.copy >= kDirectRead ? job.old_pos : header_.old_size;
+				if (std::expected<void, Error> result = hash_through(job.old_pos, cap); !result) {
+					return result;
+				}
+			}
+			if (job.copy >= kDirectRead) {
+				const std::span<std::byte> into = buffers_.source.subspan(base, length);
+				std::size_t have = 0;
+				if (job.old_pos >= window_begin_ && job.old_pos < window_end_) {
+					have = static_cast<std::size_t>(
+						std::min<std::uint64_t>(window_end_ - job.old_pos, job.copy));
+					std::memcpy(into.data(), &window()[static_cast<std::size_t>(job.old_pos - window_begin_)],
+						    have);
+				}
+				if (have < length) {
 					if (std::expected<void, Error> result =
-						    read_range(range_start, range_end, base);
+						    read_old(job.old_pos + have, into.subspan(have));
 					    !result) {
 						return result;
 					}
-					base += static_cast<std::size_t>(range_end - range_start);
 				}
-				range_start = job.old_pos;
-				range_end = job.old_pos;
-				open = true;
+				if (near) {
+					frontier_ = std::max(frontier_, end);
+				}
+				if (verify_old_ && hashed_to_ >= job.old_pos && hashed_to_ < end) {
+					old_hasher_.update(into.subspan(static_cast<std::size_t>(hashed_to_ - job.old_pos)));
+					hashed_to_ = end;
+				}
+			} else if (job.old_pos >= window_begin_ && end <= window_end_) {
+				std::memcpy(&buffers_.source[base],
+					    &window()[static_cast<std::size_t>(job.old_pos - window_begin_)], length);
+			} else if (near) {
+				if (std::expected<void, Error> result = load_window(job.old_pos, header_.old_size); !result) {
+					return result;
+				}
+				std::memcpy(&buffers_.source[base],
+					    &window()[static_cast<std::size_t>(job.old_pos - window_begin_)], length);
 			} else {
-				gaps += gap;
+				if (job.old_pos < back_begin_ || end > back_end_) {
+					if (std::expected<void, Error> result = load_back_window(job.old_pos); !result) {
+						return result;
+					}
+				}
+				std::memcpy(&buffers_.source[base],
+					    &back_window()[static_cast<std::size_t>(job.old_pos - back_begin_)], length);
 			}
-			range_end = std::max(range_end, job.old_pos + job.copy);
-			job.source = base + static_cast<std::size_t>(job.old_pos - range_start);
-		}
-		if (open) {
-			return read_range(range_start, range_end, base);
+			base += length;
 		}
 		return {};
 	}
@@ -481,13 +583,24 @@ private:
 					std::size_t &other_at) noexcept
 	{
 		for (std::uint64_t done = 0; done < job.copy;) {
+			const std::uint64_t left = job.copy - done;
+			if (left >= buffers_.out.size()) {
+				if (std::expected<void, Error> result = flush(); !result) {
+					return result;
+				}
+				const std::span<std::byte> target = buffers_.source.subspan(
+					job.source + static_cast<std::size_t>(done), static_cast<std::size_t>(left));
+				runs.apply(target, others, other_at);
+				hasher_.update(target);
+				return emit(target);
+			}
 			if (out_fill_ == buffers_.out.size()) {
 				if (std::expected<void, Error> result = flush(); !result) {
 					return result;
 				}
 			}
-			const auto piece = static_cast<std::size_t>(
-				std::min<std::uint64_t>(job.copy - done, buffers_.out.size() - out_fill_));
+			const auto piece =
+				static_cast<std::size_t>(std::min<std::uint64_t>(left, buffers_.out.size() - out_fill_));
 			const std::span<std::byte> target = buffers_.out.subspan(out_fill_, piece);
 			std::memcpy(target.data(), &buffers_.source[job.source + static_cast<std::size_t>(done)],
 				    piece);
@@ -502,6 +615,12 @@ private:
 	std::expected<void, Error> write(std::span<const std::byte> data) noexcept
 	{
 		hasher_.update(data);
+		if (data.size() >= buffers_.out.size()) {
+			if (std::expected<void, Error> result = flush(); !result) {
+				return result;
+			}
+			return emit(data);
+		}
 		while (!data.empty()) {
 			if (out_fill_ == buffers_.out.size()) {
 				if (std::expected<void, Error> result = flush(); !result) {
@@ -521,11 +640,17 @@ private:
 		if (out_fill_ == 0) {
 			return {};
 		}
-		if (!out_.write(out_.context, buffers_.out.first(out_fill_))) {
+		const std::span<const std::byte> pending = buffers_.out.first(out_fill_);
+		out_fill_ = 0;
+		return emit(pending);
+	}
+
+	std::expected<void, Error> emit(std::span<const std::byte> data) noexcept
+	{
+		if (!out_.write(out_.context, data)) {
 			return std::unexpected(
 				make_error(ErrorCode::kIo, input_.offset(), "writing the new file failed"));
 		}
-		out_fill_ = 0;
 		return {};
 	}
 
@@ -535,7 +660,16 @@ private:
 	Body &body_;
 	const Header &header_;
 	Buffers buffers_;
+	bool verify_old_;
 	Hasher hasher_;
+	Hasher old_hasher_;
+	std::uint64_t hashed_to_ = 0;
+	std::uint64_t frontier_ = 0;
+	std::uint64_t window_begin_ = 0;
+	std::uint64_t window_end_ = 0;
+	std::uint64_t back_begin_ = 0;
+	std::uint64_t back_end_ = 0;
+	bool started_ = false;
 	std::uint64_t produced_ = 0;
 	std::uint64_t old_pos_ = 0;
 	std::size_t out_fill_ = 0;
@@ -613,14 +747,6 @@ std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer o
 	}
 	input.rebind(patch_buffer.span());
 
-	if (options.verify_old) {
-		if (std::expected<void, Error> result = check_old(old_file, old_size, header->old_hash,
-								  source.span().first(kOldBufferSize), options);
-		    !result) {
-			return result;
-		}
-	}
-
 	ZSTD_DStream *stream = ZSTD_initStaticDStream(workspace.span().data(), workspace_size);
 	if (stream == nullptr || ZSTD_isError(ZSTD_DCtx_setParameter(stream, ZSTD_d_windowLogMax,
 								     static_cast<int>(header->window_log))) != 0) {
@@ -637,7 +763,8 @@ std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer o
 			 .source = source.span(),
 			 .out = out_buffer.span(),
 			 .jobs = jobs.span(),
-			 .order = order.span()});
+			 .order = order.span()},
+			options.verify_old);
 	return decoder.run(options);
 }
 
