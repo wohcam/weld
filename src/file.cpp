@@ -1,8 +1,10 @@
 #include "file_system.hpp"
 #include "format.hpp"
+#include "memory_io.hpp"
 
 #include <weld/error.hpp>
 #include <weld/file.hpp>
+#include <weld/io.hpp>
 #include <weld/patch.hpp>
 
 #if !WELD_IMPORT_STD
@@ -134,7 +136,11 @@ std::expected<void, Error> apply_file(const std::filesystem::path &old_file, con
 	detail::OldFile old_source{&*old_input};
 	detail::PatchFile patch_source{&*patch_input};
 	detail::NewFile sink{&*output};
-	std::expected<void, Error> applied = apply(old_source, patch_source, sink, options);
+	std::expected<void, Error> applied =
+		patch_input->size() >= detail::kPipelinedPatch
+			? detail::apply_pipelined(detail::old_reader(old_source), detail::patch_reader(patch_source),
+						  detail::writer(sink), options)
+			: weld::apply(old_source, patch_source, sink, options);
 	if (!applied) {
 		return std::unexpected(detail::explain(std::move(applied.error()), old_source, patch_source, sink));
 	}

@@ -320,11 +320,14 @@ struct Outcome {
 	Bytes output;
 };
 
-// Applies through a reader and with old in memory, which must agree.
+enum class Path : std::uint8_t { kReader, kInMemory, kPipelined };
+
+// Applies through a reader, with old in memory and through a reader with decompression on a second thread, which
+// must agree.
 Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 {
 	const std::uint64_t new_size = weld::inspect(patch) ? weld::inspect(patch)->new_size : 0;
-	const auto run = [&](bool in_memory) {
+	const auto run = [&](Path path) {
 		Outcome outcome;
 		weld::detail::SpanOld old_file{old_data};
 		weld::detail::SpanSource source{patch};
@@ -334,17 +337,27 @@ Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 			return true;
 		};
 		const weld::ApplyOptions options{.verify_old = verify_old};
-		outcome.ok = in_memory ? weld::detail::apply_in_memory(old_data, weld::detail::patch_reader(source),
-								       weld::detail::writer(write), options)
-						 .has_value()
-				       : weld::apply(old_file, source, write, options).has_value();
+		if (path == Path::kInMemory) {
+			outcome.ok = weld::detail::apply_in_memory(old_data, weld::detail::patch_reader(source),
+								   weld::detail::writer(write), options, true)
+					     .has_value();
+		} else if (path == Path::kPipelined) {
+			outcome.ok = weld::detail::apply_pipelined(weld::detail::old_reader(old_file),
+								   weld::detail::patch_reader(source),
+								   weld::detail::writer(write), options)
+					     .has_value();
+		} else {
+			outcome.ok = weld::apply(old_file, source, write, options).has_value();
+		}
 		return outcome;
 	};
-	const Outcome read = run(false);
-	const Outcome in_memory = run(true);
-	EXPECT_EQ(read.ok, in_memory.ok);
-	if (read.ok && in_memory.ok) {
-		EXPECT_EQ(read.output, in_memory.output);
+	const Outcome read = run(Path::kReader);
+	for (const Path path : {Path::kInMemory, Path::kPipelined}) {
+		const Outcome other = run(path);
+		EXPECT_EQ(read.ok, other.ok);
+		if (read.ok && other.ok) {
+			EXPECT_EQ(read.output, other.output);
+		}
 	}
 	return read;
 }

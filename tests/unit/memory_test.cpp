@@ -96,19 +96,25 @@ TEST(ApplyMemory, AllocationsStayWithinTheHeader)
 		const auto info = weld::inspect(*patch);
 		ASSERT_TRUE(info.has_value());
 
-		weld::detail::SpanOld old_file{old_data};
-		weld::detail::SpanSource source{*patch};
-		std::uint64_t written = 0;
-		allocated = 0;
-		counting = true;
-		const auto result = weld::apply(old_file, source, [&](std::span<const std::byte> data) {
-			written += data.size();
-			return true;
-		});
-		counting = false;
-		ASSERT_TRUE(result.has_value()) << result.error().detail;
-		EXPECT_EQ(written, new_data.size());
-		EXPECT_LE(allocated.load(), info->memory) << size;
+		for (const bool pipelined : {false, true}) {
+			weld::detail::SpanOld old_file{old_data};
+			weld::detail::SpanSource source{*patch};
+			std::uint64_t written = 0;
+			auto sink = [&](std::span<const std::byte> data) {
+				written += data.size();
+				return true;
+			};
+			allocated = 0;
+			counting = true;
+			const auto result = pipelined ? weld::detail::apply_pipelined(weld::detail::old_reader(old_file),
+										      weld::detail::patch_reader(source),
+										      weld::detail::writer(sink), {})
+						      : weld::apply(old_file, source, sink);
+			counting = false;
+			ASSERT_TRUE(result.has_value()) << result.error().detail;
+			EXPECT_EQ(written, new_data.size());
+			EXPECT_LE(allocated.load(), info->memory) << size << (pipelined ? " pipelined" : "");
+		}
 		EXPECT_LE(info->memory, std::uint64_t{64} << 20) << size;
 	}
 }

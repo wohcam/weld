@@ -1,3 +1,4 @@
+#include "memory_io.hpp"
 #include "test_data.hpp"
 
 #include <weld/weld.hpp>
@@ -18,9 +19,10 @@ namespace {
 using weld_test::Bytes;
 using weld_test::random_bytes;
 
-// Applies through a reader, so that the old file is read through the applier's buffers rather than in place.
+// Applies through a reader, so that the old file is read through the applier's buffers rather than in place;
+// pipelined, zstd decompression runs on a second thread.
 std::expected<Bytes, weld::Error> apply_through_reader(const Bytes &old_data, const Bytes &patch,
-						       const weld::ApplyOptions &options = {})
+						       const weld::ApplyOptions &options = {}, bool pipelined = false)
 {
 	struct Old {
 		const Bytes *data;
@@ -31,21 +33,23 @@ std::expected<Bytes, weld::Error> apply_through_reader(const Bytes &old_data, co
 			return true;
 		}
 	};
+	Old old_file{&old_data};
 	std::size_t at = 0;
 	Bytes rebuilt;
-	const auto applied = weld::apply(
-		Old{&old_data},
-		[&](std::span<std::byte> buffer) -> std::optional<std::size_t> {
-			const std::size_t count = std::min(buffer.size(), patch.size() - at);
-			std::copy_n(patch.begin() + static_cast<std::ptrdiff_t>(at), count, buffer.begin());
-			at += count;
-			return count;
-		},
-		[&](std::span<const std::byte> data) {
-			rebuilt.insert(rebuilt.end(), data.begin(), data.end());
-			return true;
-		},
-		options);
+	auto read = [&](std::span<std::byte> buffer) -> std::optional<std::size_t> {
+		const std::size_t count = std::min(buffer.size(), patch.size() - at);
+		std::copy_n(patch.begin() + static_cast<std::ptrdiff_t>(at), count, buffer.begin());
+		at += count;
+		return count;
+	};
+	auto write = [&](std::span<const std::byte> data) {
+		rebuilt.insert(rebuilt.end(), data.begin(), data.end());
+		return true;
+	};
+	const auto applied = pipelined ? weld::detail::apply_pipelined(weld::detail::old_reader(old_file),
+								       weld::detail::patch_reader(read),
+								       weld::detail::writer(write), options)
+				       : weld::apply(old_file, read, write, options);
 	if (!applied) {
 		return std::unexpected(applied.error());
 	}
@@ -66,9 +70,11 @@ void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::
 	const auto rebuilt = weld::apply(old_data, *patch);
 	ASSERT_TRUE(rebuilt.has_value()) << what << ": " << rebuilt.error().detail;
 	EXPECT_EQ(*rebuilt, new_data) << what;
-	const auto read = apply_through_reader(old_data, *patch);
-	ASSERT_TRUE(read.has_value()) << what << ": " << read.error().detail;
-	EXPECT_EQ(*read, new_data) << what;
+	for (const bool pipelined : {false, true}) {
+		const auto read = apply_through_reader(old_data, *patch, {}, pipelined);
+		ASSERT_TRUE(read.has_value()) << what << ": " << read.error().detail;
+		EXPECT_EQ(*read, new_data) << what;
+	}
 }
 
 TEST(RoundTrip, EdgeCases)
@@ -192,9 +198,11 @@ TEST(RoundTrip, CopiesAwayFromTheWindow)
 	const auto patch = weld::diff(old_data, new_data, {.level = 1});
 	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
 	for (const bool verify : {true, false}) {
-		const auto rebuilt = apply_through_reader(old_data, *patch, {.verify_old = verify});
-		ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
-		EXPECT_EQ(*rebuilt, new_data);
+		for (const bool pipelined : {false, true}) {
+			const auto rebuilt = apply_through_reader(old_data, *patch, {.verify_old = verify}, pipelined);
+			ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
+			EXPECT_EQ(*rebuilt, new_data);
+		}
 		const auto in_memory = weld::apply(old_data, *patch, {.verify_old = verify});
 		ASSERT_TRUE(in_memory.has_value()) << in_memory.error().detail;
 		EXPECT_EQ(*in_memory, new_data);
@@ -202,6 +210,7 @@ TEST(RoundTrip, CopiesAwayFromTheWindow)
 	Bytes changed = old_data;
 	changed[9'500'000] ^= std::byte{1};
 	EXPECT_EQ(apply_through_reader(changed, *patch).error().code, weld::ErrorCode::kOldMismatch);
+	EXPECT_EQ(apply_through_reader(changed, *patch, {}, true).error().code, weld::ErrorCode::kOldMismatch);
 	EXPECT_EQ(weld::apply(changed, *patch).error().code, weld::ErrorCode::kOldMismatch);
 }
 

@@ -134,7 +134,8 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	check.memory_limit = std::numeric_limits<std::uint64_t>::max();
 	check.verify_old = false;
 	check.stop = options.stop;
-	std::expected<void, Error> applied = apply_in_memory(old_data, patch_reader(source), writer(compare), check);
+	std::expected<void, Error> applied = apply_in_memory(old_data, patch_reader(source), writer(compare), check,
+							     patch->size() >= kPipelinedPatch);
 	if (!applied) {
 		if (applied.error().code == ErrorCode::kCancelled) {
 			return std::unexpected(std::move(applied.error()));

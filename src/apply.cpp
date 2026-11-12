@@ -3,6 +3,7 @@
 #include "format.hpp"
 #include "memory_io.hpp"
 #include "hash.hpp"
+#include "parallel.hpp"
 
 #include <weld/error.hpp>
 #include <weld/io.hpp>
@@ -11,15 +12,19 @@
 #if !WELD_IMPORT_STD
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <expected>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 #endif
@@ -127,6 +132,301 @@ private:
 	ZSTD_DStream *stream_;
 	bool done_ = false;
 	std::optional<Error> error_;
+};
+
+// A chunk's length and the lengths of its control, run and difference bytes.
+using ChunkSizes = std::array<std::uint64_t, 4>;
+
+// The body as the decoder reads it, a chunk at a time. Pipelined, a second thread decompresses ahead of the decoder:
+// a chunk's header, control and runs as soon as the decoder asks for the chunk, then its data while the decoder reads
+// old and applies the copies, and data() waits until the bytes asked for are in. Otherwise each call decompresses at
+// once. While the thread runs, only it touches the zstd stream and the patch input.
+class BodyStream {
+public:
+	BodyStream(Body &body, PatchInput &input, std::span<std::byte> control, std::span<std::byte> runs) noexcept
+		: body_(body), input_(input), control_(control), runs_(runs)
+	{
+	}
+	BodyStream(const BodyStream &) = delete;
+	BodyStream(BodyStream &&) = delete;
+	BodyStream &operator=(const BodyStream &) = delete;
+	BodyStream &operator=(BodyStream &&) = delete;
+	~BodyStream() { stop(); }
+
+	// Moves decompression to a second thread; returns false and stays synchronous when the thread cannot start.
+	bool start() noexcept
+	{
+		try {
+			thread_ = std::thread([this] { run(); });
+			return true;
+		} catch (const std::exception &) {
+			return false;
+		}
+	}
+
+	std::expected<ChunkSizes, Error> chunk_header() noexcept
+	{
+		if (!thread_.joinable()) {
+			return read_chunk_header();
+		}
+		chunk_at_ = posted_;
+		enqueue({.kind = Request::Kind::kChunk, .into = {}});
+		if (std::expected<void, Error> result = wait(chunk_at_ + 1); !result) {
+			return std::unexpected(std::move(result.error()));
+		}
+		if (header_) {
+			control_end_ = chunk_at_ + 1 + (*header_)[1];
+			runs_end_ = control_end_ + (*header_)[2];
+		}
+		return std::move(header_);
+	}
+
+	// The chunk's control bytes, into the start of the control buffer.
+	std::expected<void, Error> control(std::size_t length) noexcept
+	{
+		if (!thread_.joinable()) {
+			return body_.read(control_.first(length));
+		}
+		return wait(control_end_);
+	}
+
+	// The chunk's run bytes, into the start of the runs buffer, and then its data: in the pipelined case the data
+	// keeps arriving after this returns.
+	std::expected<void, Error> runs_and_data(std::size_t runs_length, std::span<std::byte> data) noexcept
+	{
+		data_known_ = 0;
+		if (!thread_.joinable()) {
+			if (std::expected<void, Error> result = body_.read(runs_.first(runs_length)); !result) {
+				return result;
+			}
+			data_known_ = data.size();
+			return body_.read(data);
+		}
+		data_at_ = runs_end_;
+		posted_ = data_at_ + data.size();
+		enqueue({.kind = Request::Kind::kData, .into = data});
+		return wait(runs_end_);
+	}
+
+	// Waits until the chunk's data holds its first count bytes.
+	std::expected<void, Error> data(std::uint64_t count) noexcept
+	{
+		if (count <= data_known_) {
+			return {};
+		}
+		std::expected<std::uint64_t, Error> delivered = wait_for(data_at_ + count);
+		if (!delivered) {
+			return std::unexpected(std::move(delivered.error()));
+		}
+		data_known_ = *delivered - data_at_;
+		return {};
+	}
+
+	// Checks that the body and then the patch end here.
+	std::expected<void, Error> finish() noexcept
+	{
+		if (!thread_.joinable()) {
+			return body_.finish();
+		}
+		const std::uint64_t at = posted_;
+		posted_ = at + 1;
+		enqueue({.kind = Request::Kind::kFinish, .into = {}});
+		return wait(at + 1);
+	}
+
+	std::uint64_t offset() const noexcept
+	{
+		return thread_.joinable() ? offset_.load(std::memory_order_relaxed) : input_.offset();
+	}
+
+private:
+	struct Request {
+		enum class Kind : std::uint8_t { kChunk, kData, kFinish };
+		Kind kind = Kind::kChunk;
+		std::span<std::byte> into;
+	};
+
+	static constexpr std::uint64_t kFailed = ~std::uint64_t{0};
+	static constexpr std::size_t kSlice = std::size_t{64} << 10;
+	static constexpr int kSpins = 1 << 14;
+
+	std::expected<ChunkSizes, Error> read_chunk_header() noexcept
+	{
+		ChunkSizes sizes{};
+		const auto next = [&] {
+			return body_.next();
+		};
+		for (std::uint64_t &size : sizes) {
+			const std::optional<std::uint64_t> value = get_uleb(next);
+			if (!value) {
+				if (std::optional<Error> error = body_.take_error()) {
+					return std::unexpected(std::move(*error));
+				}
+				return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
+								  "a chunk header is malformed"));
+			}
+			size = *value;
+		}
+		return sizes;
+	}
+
+	void enqueue(Request request) noexcept
+	{
+		{
+			const std::scoped_lock lock(mutex_);
+			requests_[tail_ % requests_.size()] = request;
+			++tail_;
+			queued_.store(tail_, std::memory_order_release);
+		}
+		wake_.notify_one();
+	}
+
+	// Each side spins for a while before it sleeps: a handoff that waits for the system to wake a thread costs
+	// tens of microseconds, as much as a small patch takes.
+	std::expected<std::uint64_t, Error> wait_for(std::uint64_t position) noexcept
+	{
+		for (int spin = 0;; ++spin) {
+			const std::uint64_t delivered = delivered_.load(std::memory_order_acquire);
+			if (delivered == kFailed && failure_) {
+				return std::unexpected(std::move(*failure_));
+			}
+			if (delivered >= position) {
+				return delivered;
+			}
+			if (spin < kSpins) {
+				spin_pause();
+			} else {
+				delivered_.wait(delivered, std::memory_order_acquire);
+			}
+		}
+	}
+
+	std::expected<void, Error> wait(std::uint64_t position) noexcept
+	{
+		if (std::expected<std::uint64_t, Error> delivered = wait_for(position); !delivered) {
+			return std::unexpected(std::move(delivered.error()));
+		}
+		return {};
+	}
+
+	void stop() noexcept
+	{
+		if (!thread_.joinable()) {
+			return;
+		}
+		stopping_.store(true, std::memory_order_relaxed);
+		{
+			const std::scoped_lock lock(mutex_);
+			stop_requested_ = true;
+		}
+		wake_.notify_one();
+		thread_.join();
+	}
+
+	void publish(std::uint64_t delivered) noexcept
+	{
+		delivered_.store(delivered, std::memory_order_release);
+		delivered_.notify_one();
+	}
+
+	void fail(Error error) noexcept
+	{
+		failure_ = std::move(error);
+		publish(kFailed);
+	}
+
+	bool decompress(std::span<std::byte> into, std::uint64_t &delivered) noexcept
+	{
+		while (!into.empty()) {
+			if (stopping_.load(std::memory_order_relaxed)) {
+				return false;
+			}
+			const std::size_t piece = std::min(into.size(), kSlice);
+			std::expected<void, Error> result = body_.read(into.first(piece));
+			offset_.store(input_.offset(), std::memory_order_relaxed);
+			if (!result) {
+				fail(std::move(result.error()));
+				return false;
+			}
+			into = into.subspan(piece);
+			delivered += piece;
+			publish(delivered);
+		}
+		return true;
+	}
+
+	// The decompressing thread: takes the decoder's requests in order. A chunk's header is followed at once by its
+	// control and runs when they fit their buffers; otherwise the decoder rejects the header and asks no more.
+	void run() noexcept
+	{
+		std::uint64_t delivered = 0;
+		for (;;) {
+			Request request;
+			for (int spin = 0; spin < kSpins && queued_.load(std::memory_order_acquire) == head_ &&
+					   !stopping_.load(std::memory_order_relaxed);
+			     ++spin) {
+				spin_pause();
+			}
+			{
+				std::unique_lock lock(mutex_);
+				wake_.wait(lock, [&] { return stop_requested_ || head_ != tail_; });
+				if (stop_requested_) {
+					return;
+				}
+				request = requests_[head_ % requests_.size()];
+				++head_;
+			}
+			if (request.kind == Request::Kind::kChunk) {
+				header_ = read_chunk_header();
+				offset_.store(input_.offset(), std::memory_order_relaxed);
+				const bool fits = header_ && (*header_)[1] <= control_.size() && (*header_)[2] <= runs_.size();
+				publish(++delivered);
+				if (fits && (!decompress(control_.first(static_cast<std::size_t>((*header_)[1])), delivered) ||
+					     !decompress(runs_.first(static_cast<std::size_t>((*header_)[2])), delivered))) {
+					return;
+				}
+			} else if (request.kind == Request::Kind::kData) {
+				if (!decompress(request.into, delivered)) {
+					return;
+				}
+			} else {
+				std::expected<void, Error> result = body_.finish();
+				offset_.store(input_.offset(), std::memory_order_relaxed);
+				if (!result) {
+					fail(std::move(result.error()));
+					return;
+				}
+				publish(++delivered);
+			}
+		}
+	}
+
+	Body &body_;
+	PatchInput &input_;
+	std::span<std::byte> control_;
+	std::span<std::byte> runs_;
+	std::thread thread_;
+	std::mutex mutex_;
+	std::condition_variable wake_;
+	// The decoder has at most a data request and a finish outstanding.
+	std::array<Request, 4> requests_{};
+	std::size_t head_ = 0;
+	std::size_t tail_ = 0;
+	std::atomic<std::size_t> queued_{0};
+	bool stop_requested_ = false;
+	std::atomic<bool> stopping_{false};
+	std::atomic<std::uint64_t> delivered_{0};
+	std::atomic<std::uint64_t> offset_{0};
+	// Written by the thread before it publishes the position that makes them visible to the decoder.
+	std::expected<ChunkSizes, Error> header_{ChunkSizes{}};
+	std::optional<Error> failure_;
+	// The decoder's side.
+	std::uint64_t posted_ = 0;
+	std::uint64_t chunk_at_ = 0;
+	std::uint64_t control_end_ = 0;
+	std::uint64_t runs_end_ = 0;
+	std::uint64_t data_at_ = 0;
+	std::uint64_t data_known_ = 0;
 };
 
 struct Entry {
@@ -304,12 +604,11 @@ public:
 	};
 
 	// memory, when set, holds the whole old file, and copies read it in place.
-	Decoder(OldReader old_file, const std::span<const std::byte> *memory, Writer out, PatchInput &input, Body &body,
+	Decoder(OldReader old_file, const std::span<const std::byte> *memory, Writer out, BodyStream &body,
 		const Header &header, const Buffers &buffers, bool verify_old) noexcept
 		: old_(old_file),
 		  memory_(memory),
 		  out_(out),
-		  input_(input),
 		  body_(body),
 		  header_(header),
 		  buffers_(buffers),
@@ -321,7 +620,7 @@ public:
 	{
 		while (produced_ < header_.new_size) {
 			if (options.stop.stop_requested()) {
-				return std::unexpected(make_error(ErrorCode::kCancelled, input_.offset(), "cancelled"));
+				return std::unexpected(make_error(ErrorCode::kCancelled, body_.offset(), "cancelled"));
 			}
 			if (std::expected<void, Error> result = chunk(); !result) {
 				return result;
@@ -339,11 +638,11 @@ public:
 			return result;
 		}
 		if (verify_old_ && old_hasher_.digest() != header_.old_hash) {
-			return std::unexpected(make_error(ErrorCode::kOldMismatch, input_.offset(),
+			return std::unexpected(make_error(ErrorCode::kOldMismatch, body_.offset(),
 							  "the old file's hash does not match the patch"));
 		}
 		if (hasher_.digest() != header_.new_hash) {
-			return std::unexpected(make_error(ErrorCode::kNewMismatch, input_.offset(),
+			return std::unexpected(make_error(ErrorCode::kNewMismatch, body_.offset(),
 							  "the new file's hash does not match the patch"));
 		}
 		return {};
@@ -352,26 +651,16 @@ public:
 private:
 	std::expected<void, Error> invalid(const char *what) const noexcept
 	{
-		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(), what));
+		return std::unexpected(make_error(ErrorCode::kInvalidPatch, body_.offset(), what));
 	}
 
 	std::expected<void, Error> chunk() noexcept
 	{
-		const auto next = [&] {
-			return body_.next();
-		};
-		std::array<std::uint64_t, 4> sizes{};
-		for (std::uint64_t &size : sizes) {
-			const std::optional<std::uint64_t> value = get_uleb(next);
-			if (!value) {
-				if (std::optional<Error> error = body_.take_error()) {
-					return std::unexpected(std::move(*error));
-				}
-				return invalid("a chunk header is malformed");
-			}
-			size = *value;
+		std::expected<ChunkSizes, Error> sizes = body_.chunk_header();
+		if (!sizes) {
+			return std::unexpected(std::move(sizes.error()));
 		}
-		const auto [length, control_length, runs_length, others_length] = sizes;
+		const auto [length, control_length, runs_length, others_length] = *sizes;
 		if (length == 0 || length > header_.chunk_size || length > header_.new_size - produced_) {
 			return invalid("a chunk has a bad size");
 		}
@@ -379,7 +668,7 @@ private:
 			return invalid("a chunk has more control or run bytes than the header allows");
 		}
 		const std::span<std::byte> control = buffers_.control.first(static_cast<std::size_t>(control_length));
-		if (std::expected<void, Error> result = body_.read(control); !result) {
+		if (std::expected<void, Error> result = body_.control(control.size()); !result) {
 			return result;
 		}
 		std::uint64_t copied = 0;
@@ -406,10 +695,7 @@ private:
 		const std::span<std::byte> runs_bytes = buffers_.runs.first(static_cast<std::size_t>(runs_length));
 		const std::span<std::byte> data =
 			buffers_.chunk.first(static_cast<std::size_t>(others_length + (length - copied)));
-		if (std::expected<void, Error> result = body_.read(runs_bytes); !result) {
-			return result;
-		}
-		if (std::expected<void, Error> result = body_.read(data); !result) {
+		if (std::expected<void, Error> result = body_.runs_and_data(runs_bytes.size(), data); !result) {
 			return result;
 		}
 		Runs runs(runs_bytes);
@@ -427,11 +713,16 @@ private:
 			if (std::expected<void, Error> result = copy(job, runs, others, other_at); !result) {
 				return result;
 			}
-			const std::span<const std::byte> literals =
-				data.subspan(literal_at, static_cast<std::size_t>(job.literal));
-			literal_at += literals.size();
-			if (std::expected<void, Error> result = write(literals); !result) {
-				return result;
+			for (auto left = static_cast<std::size_t>(job.literal); left > 0;) {
+				const std::size_t piece = std::min(left, buffers_.out.size());
+				if (std::expected<void, Error> result = body_.data(literal_at + piece); !result) {
+					return result;
+				}
+				if (std::expected<void, Error> result = write(data.subspan(literal_at, piece)); !result) {
+					return result;
+				}
+				literal_at += piece;
+				left -= piece;
 			}
 		}
 		if (std::expected<void, Error> result = flush(); !result) {
@@ -446,7 +737,7 @@ private:
 	{
 		if (!old_.read(old_.context, position, into)) {
 			return std::unexpected(
-				make_error(ErrorCode::kIo, input_.offset(), "reading the old file failed"));
+				make_error(ErrorCode::kIo, body_.offset(), "reading the old file failed"));
 		}
 		return {};
 	}
@@ -600,11 +891,23 @@ private:
 				if (std::expected<void, Error> result = flush(); !result) {
 					return result;
 				}
-				const std::span<std::byte> target = buffers_.source.subspan(
-					job.source + static_cast<std::size_t>(done), static_cast<std::size_t>(left));
-				runs.apply(target, others, other_at);
-				hasher_.update(target);
-				return emit(target);
+				std::span<std::byte> rest = buffers_.source.subspan(job.source + static_cast<std::size_t>(done),
+										     static_cast<std::size_t>(left));
+				while (!rest.empty()) {
+					const std::span<std::byte> target = rest.first(std::min(rest.size(), buffers_.out.size()));
+					if (std::expected<void, Error> result =
+						    body_.data(std::min(others.size(), other_at + target.size()));
+					    !result) {
+						return result;
+					}
+					runs.apply(target, others, other_at);
+					hasher_.update(target);
+					if (std::expected<void, Error> result = emit(target); !result) {
+						return result;
+					}
+					rest = rest.subspan(target.size());
+				}
+				return {};
 			}
 			if (out_fill_ == buffers_.out.size()) {
 				if (std::expected<void, Error> result = flush(); !result) {
@@ -615,6 +918,9 @@ private:
 				static_cast<std::size_t>(std::min<std::uint64_t>(left, buffers_.out.size() - out_fill_));
 			const std::span<std::byte> target = buffers_.out.subspan(out_fill_, piece);
 			std::memcpy(target.data(), from + done, piece);
+			if (std::expected<void, Error> result = body_.data(std::min(others.size(), other_at + piece)); !result) {
+				return result;
+			}
 			runs.apply(target, others, other_at);
 			hasher_.update(target);
 			out_fill_ += piece;
@@ -660,7 +966,7 @@ private:
 	{
 		if (!out_.write(out_.context, data)) {
 			return std::unexpected(
-				make_error(ErrorCode::kIo, input_.offset(), "writing the new file failed"));
+				make_error(ErrorCode::kIo, body_.offset(), "writing the new file failed"));
 		}
 		return {};
 	}
@@ -668,8 +974,7 @@ private:
 	OldReader old_;
 	const std::span<const std::byte> *memory_;
 	Writer out_;
-	PatchInput &input_;
-	Body &body_;
+	BodyStream &body_;
 	const Header &header_;
 	Buffers buffers_;
 	bool verify_old_;
@@ -720,7 +1025,7 @@ std::expected<PatchInfo, Error> inspect(PatchReader patch) noexcept
 namespace {
 
 std::expected<void, Error> run_apply(OldReader old_file, const std::span<const std::byte> *memory, PatchReader patch,
-				     Writer out, const ApplyOptions &options) noexcept
+				     Writer out, const ApplyOptions &options, bool pipelined) noexcept
 {
 	std::array<std::byte, kHeaderBufferSize> header_buffer{};
 	PatchInput input(patch, header_buffer);
@@ -770,7 +1075,11 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 		return result;
 	}
 	Body body(input, stream);
-	Decoder decoder(old_file, memory, out, input, body, *header,
+	BodyStream body_stream(body, input, control.span(), runs.span());
+	if (pipelined) {
+		body_stream.start();
+	}
+	Decoder decoder(old_file, memory, out, body_stream, *header,
 			{.chunk = chunk.span(),
 			 .control = control.span(),
 			 .runs = runs.span(),
@@ -787,14 +1096,20 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer out,
 				 const ApplyOptions &options) noexcept
 {
-	return run_apply(old_file, nullptr, patch, out, options);
+	return run_apply(old_file, nullptr, patch, out, options, false);
+}
+
+std::expected<void, Error> apply_pipelined(OldReader old_file, PatchReader patch, Writer out,
+					   const ApplyOptions &options) noexcept
+{
+	return run_apply(old_file, nullptr, patch, out, options, true);
 }
 
 std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
-					   const ApplyOptions &options) noexcept
+					   const ApplyOptions &options, bool pipelined) noexcept
 {
 	SpanOld old_file{old_data};
-	return run_apply(old_reader(old_file), &old_data, patch, out, options);
+	return run_apply(old_reader(old_file), &old_data, patch, out, options, pipelined);
 }
 
 } // namespace weld::detail
@@ -823,7 +1138,8 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 	};
 	detail::SpanSource source{patch};
 	std::expected<void, Error> applied =
-		detail::apply_in_memory(old_data, detail::patch_reader(source), detail::writer(sink), options);
+		detail::apply_in_memory(old_data, detail::patch_reader(source), detail::writer(sink), options,
+					patch.size() >= detail::kPipelinedPatch);
 	if (!applied) {
 		if (out_of_memory) {
 			return std::unexpected(

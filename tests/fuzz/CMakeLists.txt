@@ -1,6 +1,7 @@
 foreach(target IN ITEMS fuzz_apply fuzz_inspect fuzz_roundtrip)
 	add_executable(${target} ${target}.cpp)
 	target_link_libraries(${target} PRIVATE weld::weld)
+	target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src")
 	set_target_properties(${target} PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 	weld_target_defaults(${target})
 	if(weld_clang_cl)

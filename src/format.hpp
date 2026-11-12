@@ -27,6 +27,8 @@ inline constexpr std::uint64_t kMaxWindowLog = 31;
 inline constexpr std::size_t kPatchBufferSize = std::size_t{64} << 10;
 inline constexpr std::size_t kOldBufferSize = std::size_t{1} << 20;
 inline constexpr std::size_t kOutputBufferSize = std::size_t{1} << 20;
+// Covers what the standard library allocates to start the thread that decompresses ahead of the copies.
+inline constexpr std::size_t kThreadAllowance = std::size_t{4} << 10;
 // A control entry is three uleb values, so at least this many bytes; the applier keeps a job of kJobBytes per
 // possible entry while it reads a chunk's copies in old order.
 inline constexpr std::uint64_t kMinControlEntry = 3;

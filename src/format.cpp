@@ -210,6 +210,7 @@ std::uint64_t memory_needed(const Header &header) noexcept
 	total = saturating_add(total, jobs > kMax / kJobBytes ? kMax : jobs * kJobBytes);
 	total = saturating_add(total, kPatchBufferSize);
 	total = saturating_add(total, kOldBufferSize);
+	total = saturating_add(total, kThreadAllowance);
 	return saturating_add(total, kOutputBufferSize);
 }
 

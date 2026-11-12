@@ -12,6 +12,10 @@
   1 MiB or more go to the output straight from their buffers. The window and the output buffer are
   counted in the patch's memory figure. `apply` on spans, and the check `diff` makes of its own
   patch, read the old file in place instead.
+- `apply_file`, and `apply` on spans, decompress the patch body on a second thread that works
+  ahead of the copies when the patch is 128 KiB or more. The thread writes only into the buffers
+  the memory figure already counts; the figure grows by 4 KiB for starting it. `apply` with
+  callbacks still calls them all on the calling thread.
 - The XXH3-128 hashes of the old and new files run xxHash's AVX2 code where the CPU and the
   system support it, chosen at run time; the hashes are the same either way.
 - `diff` compresses in zstd jobs of 512 KiB, or a quarter of the window when that is larger, on up

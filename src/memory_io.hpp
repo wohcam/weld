@@ -44,8 +44,18 @@ struct SpanSource {
 	}
 };
 
-// Applies with the whole old file in memory, which copies then read in place instead of through buffers.
-std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
+// Patches of fewer bytes are applied on the calling thread alone: a second thread takes about 0.1 ms to start and
+// stop, longer than their bodies take to decompress.
+inline constexpr std::uint64_t kPipelinedPatch = std::uint64_t{128} << 10;
+
+// apply with zstd decompression on a second thread that works ahead of the copies. The patch reader runs on that
+// thread, so it must not need the calling thread.
+std::expected<void, Error> apply_pipelined(OldReader old_file, PatchReader patch, Writer out,
 					   const ApplyOptions &options) noexcept;
+
+// Applies with the whole old file in memory, which copies then read in place instead of through buffers, pipelined
+// like apply_pipelined when asked.
+std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
+					   const ApplyOptions &options, bool pipelined) noexcept;
 
 } // namespace weld::detail
