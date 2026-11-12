@@ -79,11 +79,29 @@ Bytes with_header(const Bytes &patch, const weld::detail::Header &header)
 	return result;
 }
 
+// Applies with old in memory and through a reader, which must agree.
 std::optional<ErrorCode> apply_error(const Bytes &old_data, const Bytes &patch, const weld::ApplyOptions &options = {})
 {
 	const auto result = weld::apply(old_data, patch, options);
+	weld::detail::SpanOld old_file{old_data};
+	weld::detail::SpanSource source{patch};
+	Bytes streamed;
+	const auto read = weld::apply(
+		old_file, source,
+		[&](std::span<const std::byte> data) {
+			streamed.insert(streamed.end(), data.begin(), data.end());
+			return true;
+		},
+		options);
+	EXPECT_EQ(result.has_value(), read.has_value());
+	if (result && read) {
+		EXPECT_EQ(*result, streamed);
+	}
 	if (result) {
 		return std::nullopt;
+	}
+	if (!read) {
+		EXPECT_EQ(result.error().code, read.error().code);
 	}
 	return result.error().code;
 }
@@ -302,21 +320,33 @@ struct Outcome {
 	Bytes output;
 };
 
+// Applies through a reader and with old in memory, which must agree.
 Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 {
-	Outcome outcome;
-	weld::detail::SpanOld old_file{old_data};
-	weld::detail::SpanSource source{patch};
 	const std::uint64_t new_size = weld::inspect(patch) ? weld::inspect(patch)->new_size : 0;
-	outcome.ok = weld::apply(old_file, source,
-				 [&](std::span<const std::byte> data) {
-					 EXPECT_LE(outcome.output.size() + data.size(), new_size);
-					 outcome.output.insert(outcome.output.end(), data.begin(), data.end());
-					 return true;
-				 },
-				 {.verify_old = verify_old})
-			     .has_value();
-	return outcome;
+	const auto run = [&](bool in_memory) {
+		Outcome outcome;
+		weld::detail::SpanOld old_file{old_data};
+		weld::detail::SpanSource source{patch};
+		auto write = [&](std::span<const std::byte> data) {
+			EXPECT_LE(outcome.output.size() + data.size(), new_size);
+			outcome.output.insert(outcome.output.end(), data.begin(), data.end());
+			return true;
+		};
+		const weld::ApplyOptions options{.verify_old = verify_old};
+		outcome.ok = in_memory ? weld::detail::apply_in_memory(old_data, weld::detail::patch_reader(source),
+								       weld::detail::writer(write), options)
+						 .has_value()
+				       : weld::apply(old_file, source, write, options).has_value();
+		return outcome;
+	};
+	const Outcome read = run(false);
+	const Outcome in_memory = run(true);
+	EXPECT_EQ(read.ok, in_memory.ok);
+	if (read.ok && in_memory.ok) {
+		EXPECT_EQ(read.output, in_memory.output);
+	}
+	return read;
 }
 
 TEST(ApplyHardening, EveryTruncationFails)

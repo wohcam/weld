@@ -1,6 +1,9 @@
 #pragma once
 
 #include <weld/config.hpp> // IWYU pragma: export
+#include <weld/error.hpp>
+#include <weld/io.hpp>
+#include <weld/patch.hpp>
 
 #if WELD_IMPORT_STD
 import std;
@@ -8,6 +11,7 @@ import std;
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #endif
@@ -39,5 +43,9 @@ struct SpanSource {
 		return count;
 	}
 };
+
+// Applies with the whole old file in memory, which copies then read in place instead of through buffers.
+std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
+					   const ApplyOptions &options) noexcept;
 
 } // namespace weld::detail

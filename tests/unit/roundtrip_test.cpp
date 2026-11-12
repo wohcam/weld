@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,6 +17,40 @@ namespace {
 
 using weld_test::Bytes;
 using weld_test::random_bytes;
+
+// Applies through a reader, so that the old file is read through the applier's buffers rather than in place.
+std::expected<Bytes, weld::Error> apply_through_reader(const Bytes &old_data, const Bytes &patch,
+						       const weld::ApplyOptions &options = {})
+{
+	struct Old {
+		const Bytes *data;
+		std::uint64_t size() const { return data->size(); }
+		bool read(std::uint64_t offset, std::span<std::byte> buffer) const
+		{
+			std::copy_n(data->begin() + static_cast<std::ptrdiff_t>(offset), buffer.size(), buffer.begin());
+			return true;
+		}
+	};
+	std::size_t at = 0;
+	Bytes rebuilt;
+	const auto applied = weld::apply(
+		Old{&old_data},
+		[&](std::span<std::byte> buffer) -> std::optional<std::size_t> {
+			const std::size_t count = std::min(buffer.size(), patch.size() - at);
+			std::copy_n(patch.begin() + static_cast<std::ptrdiff_t>(at), count, buffer.begin());
+			at += count;
+			return count;
+		},
+		[&](std::span<const std::byte> data) {
+			rebuilt.insert(rebuilt.end(), data.begin(), data.end());
+			return true;
+		},
+		options);
+	if (!applied) {
+		return std::unexpected(applied.error());
+	}
+	return rebuilt;
+}
 
 void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::string &what, int level = 19)
 {
@@ -31,6 +66,9 @@ void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::
 	const auto rebuilt = weld::apply(old_data, *patch);
 	ASSERT_TRUE(rebuilt.has_value()) << what << ": " << rebuilt.error().detail;
 	EXPECT_EQ(*rebuilt, new_data) << what;
+	const auto read = apply_through_reader(old_data, *patch);
+	ASSERT_TRUE(read.has_value()) << what << ": " << read.error().detail;
+	EXPECT_EQ(*read, new_data) << what;
 }
 
 TEST(RoundTrip, EdgeCases)
@@ -154,12 +192,16 @@ TEST(RoundTrip, CopiesAwayFromTheWindow)
 	const auto patch = weld::diff(old_data, new_data, {.level = 1});
 	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
 	for (const bool verify : {true, false}) {
-		const auto rebuilt = weld::apply(old_data, *patch, {.verify_old = verify});
+		const auto rebuilt = apply_through_reader(old_data, *patch, {.verify_old = verify});
 		ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
 		EXPECT_EQ(*rebuilt, new_data);
+		const auto in_memory = weld::apply(old_data, *patch, {.verify_old = verify});
+		ASSERT_TRUE(in_memory.has_value()) << in_memory.error().detail;
+		EXPECT_EQ(*in_memory, new_data);
 	}
 	Bytes changed = old_data;
 	changed[9'500'000] ^= std::byte{1};
+	EXPECT_EQ(apply_through_reader(changed, *patch).error().code, weld::ErrorCode::kOldMismatch);
 	EXPECT_EQ(weld::apply(changed, *patch).error().code, weld::ErrorCode::kOldMismatch);
 }
 

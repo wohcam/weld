@@ -303,9 +303,11 @@ public:
 		std::span<std::uint32_t> order;
 	};
 
-	Decoder(OldReader old_file, Writer out, PatchInput &input, Body &body, const Header &header,
-		const Buffers &buffers, bool verify_old) noexcept
+	// memory, when set, holds the whole old file, and copies read it in place.
+	Decoder(OldReader old_file, const std::span<const std::byte> *memory, Writer out, PatchInput &input, Body &body,
+		const Header &header, const Buffers &buffers, bool verify_old) noexcept
 		: old_(old_file),
+		  memory_(memory),
 		  out_(out),
 		  input_(input),
 		  body_(body),
@@ -328,7 +330,12 @@ public:
 		if (std::expected<void, Error> result = body_.finish(); !result) {
 			return result;
 		}
-		if (std::expected<void, Error> result = hash_through(header_.old_size, header_.old_size); !result) {
+		if (memory_ != nullptr) {
+			if (verify_old_) {
+				old_hasher_.update(*memory_);
+			}
+		} else if (std::expected<void, Error> result = hash_through(header_.old_size, header_.old_size);
+			   !result) {
 			return result;
 		}
 		if (verify_old_ && old_hasher_.digest() != header_.old_hash) {
@@ -511,6 +518,9 @@ private:
 	std::expected<void, Error> gather(std::size_t count) noexcept
 	{
 		constexpr std::uint64_t kDirectRead = std::uint64_t{64} << 10;
+		if (memory_ != nullptr) {
+			return {};
+		}
 		const std::span<std::uint32_t> order = buffers_.order.first(count);
 		for (std::size_t i = 0; i < count; ++i) {
 			order[i] = static_cast<std::uint32_t>(i);
@@ -582,9 +592,11 @@ private:
 	std::expected<void, Error> copy(const Job &job, Runs &runs, std::span<const std::byte> others,
 					std::size_t &other_at) noexcept
 	{
+		const std::byte *from = memory_ != nullptr ? memory_->data() + job.old_pos
+							   : buffers_.source.data() + job.source;
 		for (std::uint64_t done = 0; done < job.copy;) {
 			const std::uint64_t left = job.copy - done;
-			if (left >= buffers_.out.size()) {
+			if (left >= buffers_.out.size() && memory_ == nullptr) {
 				if (std::expected<void, Error> result = flush(); !result) {
 					return result;
 				}
@@ -602,8 +614,7 @@ private:
 			const auto piece =
 				static_cast<std::size_t>(std::min<std::uint64_t>(left, buffers_.out.size() - out_fill_));
 			const std::span<std::byte> target = buffers_.out.subspan(out_fill_, piece);
-			std::memcpy(target.data(), &buffers_.source[job.source + static_cast<std::size_t>(done)],
-				    piece);
+			std::memcpy(target.data(), from + done, piece);
 			runs.apply(target, others, other_at);
 			hasher_.update(target);
 			out_fill_ += piece;
@@ -655,6 +666,7 @@ private:
 	}
 
 	OldReader old_;
+	const std::span<const std::byte> *memory_;
 	Writer out_;
 	PatchInput &input_;
 	Body &body_;
@@ -705,8 +717,10 @@ std::expected<PatchInfo, Error> inspect(PatchReader patch) noexcept
 	return patch_info(*header);
 }
 
-std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer out,
-				 const ApplyOptions &options) noexcept
+namespace {
+
+std::expected<void, Error> run_apply(OldReader old_file, const std::span<const std::byte> *memory, PatchReader patch,
+				     Writer out, const ApplyOptions &options) noexcept
 {
 	std::array<std::byte, kHeaderBufferSize> header_buffer{};
 	PatchInput input(patch, header_buffer);
@@ -756,7 +770,7 @@ std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer o
 		return result;
 	}
 	Body body(input, stream);
-	Decoder decoder(old_file, out, input, body, *header,
+	Decoder decoder(old_file, memory, out, input, body, *header,
 			{.chunk = chunk.span(),
 			 .control = control.span(),
 			 .runs = runs.span(),
@@ -766,6 +780,21 @@ std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer o
 			 .order = order.span()},
 			options.verify_old);
 	return decoder.run(options);
+}
+
+} // namespace
+
+std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer out,
+				 const ApplyOptions &options) noexcept
+{
+	return run_apply(old_file, nullptr, patch, out, options);
+}
+
+std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
+					   const ApplyOptions &options) noexcept
+{
+	SpanOld old_file{old_data};
+	return run_apply(old_reader(old_file), &old_data, patch, out, options);
 }
 
 } // namespace weld::detail
@@ -792,10 +821,9 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 			return false;
 		}
 	};
-	detail::SpanOld old_file{old_data};
 	detail::SpanSource source{patch};
-	std::expected<void, Error> applied = detail::apply(detail::old_reader(old_file), detail::patch_reader(source),
-							   detail::writer(sink), options);
+	std::expected<void, Error> applied =
+		detail::apply_in_memory(old_data, detail::patch_reader(source), detail::writer(sink), options);
 	if (!applied) {
 		if (out_of_memory) {
 			return std::unexpected(

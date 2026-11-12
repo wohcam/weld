@@ -9,7 +9,8 @@
 - `apply` reads the old file once: each chunk's copies are gathered through a window that moves
   forward through the old file and feeds the old file's hash on the way, and copies or literals of
   1 MiB or more go to the output straight from their buffers. The window and the output buffer are
-  counted in the patch's memory figure.
+  counted in the patch's memory figure. `apply` on spans, and the check `diff` makes of its own
+  patch, read the old file in place instead.
 - `diff` compresses in zstd jobs of 512 KiB, or a quarter of the window when that is larger, on up
   to eight workers, so compression no longer runs on one core for bodies under 4 MiB.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with

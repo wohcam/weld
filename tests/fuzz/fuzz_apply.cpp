@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <vector>
 
 // Input: a flags byte, the old file's size as two little-endian bytes, the old file, then the patch.
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size)
@@ -34,7 +35,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 	};
 	std::span<const std::byte> unread = patch;
 	const std::uint64_t new_size = weld::inspect(patch) ? weld::inspect(patch)->new_size : 0;
+	const bool compare = new_size <= (std::uint64_t{1} << 20);
+	std::vector<std::byte> streamed;
 	std::uint64_t written = 0;
+	const weld::ApplyOptions options{.verify_old = (static_cast<unsigned>(input[0]) & 1U) != 0};
 	const auto result = weld::apply(
 		Old{old_data},
 		[&](std::span<std::byte> buffer) -> std::optional<std::size_t> {
@@ -48,11 +52,22 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 			if (written > new_size) {
 				__builtin_trap();
 			}
+			if (compare) {
+				streamed.insert(streamed.end(), out.begin(), out.end());
+			}
 			return true;
 		},
-		{.verify_old = (static_cast<unsigned>(input[0]) & 1U) != 0});
+		options);
 	if (result && written != new_size) {
 		__builtin_trap();
+	}
+	// The in-memory apply reads old in place instead of through buffers, and must come to the same result.
+	if (compare) {
+		const auto in_memory = weld::apply(old_data, patch, options);
+		if (in_memory.has_value() != result.has_value() || (in_memory && *in_memory != streamed) ||
+		    (!in_memory && in_memory.error().code != result.error().code)) {
+			__builtin_trap();
+		}
 	}
 	return 0;
 }
