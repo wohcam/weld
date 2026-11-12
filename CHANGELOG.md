@@ -5,7 +5,8 @@
 - `diff` runs on every core by default (`DiffOptions::threads`, `--threads`); the patch does not
   depend on the thread count. It sets aside the runs both files share before building a suffix
   array by induced sorting, and searches with two-byte prefix ranges
-  and word-wise comparisons.
+  and word-wise comparisons. From 1 MiB of old file the suffix array's counting, sorting and
+  induced scans of the bytes run on up to eight threads.
 - `apply` reads the old file once: each chunk's copies are gathered through a window that moves
   forward through the old file and feeds the old file's hash on the way, and copies or literals of
   1 MiB or more go to the output straight from their buffers. The window and the output buffer are

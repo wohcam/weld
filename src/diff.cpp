@@ -31,6 +31,9 @@ namespace {
 // The search runs on blocks of this many new bytes, so its copies do not depend on the thread count.
 constexpr std::size_t kSearchBlock = std::size_t{256} << 10;
 
+// Below this much old text the suffix array's threads cost more than they save.
+constexpr std::size_t kParallelIndex = std::size_t{1} << 20;
+
 Error cancelled() noexcept
 {
 	return make_error(ErrorCode::kCancelled, 0, "cancelled");
@@ -40,7 +43,11 @@ template<class Index>
 std::vector<Copy> search_copies(const Packed &packed, Workers &workers, const std::stop_token &stop)
 {
 	std::vector<Index> sa(packed.old_view.size());
-	build_suffix_array<Index>(packed.old_view, sa);
+	if (packed.old_view.size() >= kParallelIndex) {
+		build_suffix_array<Index>(packed.old_view, sa, workers);
+	} else {
+		build_suffix_array<Index>(packed.old_view, sa);
+	}
 	const std::vector<Index> ranges = prefix_ranges<Index>(packed.old_view, sa, workers);
 	const std::size_t blocks = (packed.new_view.size() + kSearchBlock - 1) / kSearchBlock;
 	std::vector<std::vector<Copy>> found(blocks);
