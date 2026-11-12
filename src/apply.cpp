@@ -157,6 +157,7 @@ public:
 	// Moves decompression to a second thread; returns false and stays synchronous when the thread cannot start.
 	bool start() noexcept
 	{
+		offset_ = input_.offset();
 		try {
 			thread_ = std::thread([this] { run(); });
 			return true;
@@ -175,6 +176,7 @@ public:
 		if (std::expected<void, Error> result = wait(chunk_at_ + 1); !result) {
 			return std::unexpected(std::move(result.error()));
 		}
+		offset_ = reached_;
 		if (header_) {
 			control_end_ = chunk_at_ + 1 + (*header_)[1];
 			runs_end_ = control_end_ + (*header_)[2];
@@ -232,13 +234,16 @@ public:
 		const std::uint64_t at = posted_;
 		posted_ = at + 1;
 		enqueue({.kind = Request::Kind::kFinish, .into = {}});
-		return wait(at + 1);
+		if (std::expected<void, Error> result = wait(at + 1); !result) {
+			return result;
+		}
+		offset_ = reached_;
+		return {};
 	}
 
-	std::uint64_t offset() const noexcept
-	{
-		return thread_.joinable() ? offset_.load(std::memory_order_relaxed) : input_.offset();
-	}
+	// Pipelined, how far the thread has read depends on timing, so the offset is where the current chunk's header
+	// ends, or the end of the patch once finish() has passed.
+	std::uint64_t offset() const noexcept { return thread_.joinable() ? offset_ : input_.offset(); }
 
 private:
 	struct Request {
@@ -343,7 +348,6 @@ private:
 			}
 			const std::size_t piece = std::min(into.size(), slice_);
 			std::expected<void, Error> result = body_.read(into.first(piece));
-			offset_.store(input_.offset(), std::memory_order_relaxed);
 			if (!result) {
 				fail(std::move(result.error()));
 				return false;
@@ -378,7 +382,7 @@ private:
 			}
 			if (request.kind == Request::Kind::kChunk) {
 				header_ = read_chunk_header();
-				offset_.store(input_.offset(), std::memory_order_relaxed);
+				reached_ = input_.offset();
 				const bool fits = header_ && (*header_)[1] <= control_.size() && (*header_)[2] <= runs_.size();
 				publish(++delivered);
 				if (fits && (!decompress(control_.first(static_cast<std::size_t>((*header_)[1])), delivered) ||
@@ -391,7 +395,7 @@ private:
 				}
 			} else {
 				std::expected<void, Error> result = body_.finish();
-				offset_.store(input_.offset(), std::memory_order_relaxed);
+				reached_ = input_.offset();
 				if (!result) {
 					fail(std::move(result.error()));
 					return;
@@ -417,11 +421,12 @@ private:
 	bool stop_requested_ = false;
 	std::atomic<bool> stopping_{false};
 	std::atomic<std::uint64_t> delivered_{0};
-	std::atomic<std::uint64_t> offset_{0};
 	// Written by the thread before it publishes the position that makes them visible to the decoder.
 	std::expected<ChunkSizes, Error> header_{ChunkSizes{}};
 	std::optional<Error> failure_;
+	std::uint64_t reached_ = 0;
 	// The decoder's side.
+	std::uint64_t offset_ = 0;
 	std::uint64_t posted_ = 0;
 	std::uint64_t chunk_at_ = 0;
 	std::uint64_t control_end_ = 0;

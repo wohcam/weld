@@ -16,11 +16,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -313,6 +316,58 @@ TEST(ApplyErrors, ThrowingCallbacksAreReadFailures)
 	const auto result = weld::apply(old_file, source, [](std::span<const std::byte>) -> bool { throw 1; });
 	ASSERT_FALSE(result.has_value());
 	EXPECT_EQ(result.error().code, ErrorCode::kIo);
+}
+
+// Old that cannot be read from a position on, failing after a pause.
+struct FailingOld {
+	const Bytes *data = nullptr;
+	std::uint64_t from = 0;
+	std::chrono::milliseconds pause{0};
+
+	std::uint64_t size() const noexcept { return data->size(); }
+	bool read(std::uint64_t offset, std::span<std::byte> buffer) const
+	{
+		if (offset + buffer.size() > from) {
+			std::this_thread::sleep_for(pause);
+			return false;
+		}
+		std::memcpy(buffer.data(), data->data() + offset, buffer.size());
+		return true;
+	}
+};
+
+// Pipelined, the decompressing thread reads ahead of the copies, so an error found while copying must not take its
+// offset from how far the thread has got. Old fails from 1 MiB on, which the second chunk's copies reach; a slow
+// failure gives the thread time to finish the chunk.
+TEST(ApplyErrors, PipelinedErrorOffsetIsFixed)
+{
+	constexpr std::size_t kMiB = std::size_t{1} << 20;
+	const Bytes old_data = random_bytes(2 * kMiB, 81);
+	Bytes new_data = random_bytes(3 * kMiB, 82);
+	const auto shared = static_cast<std::ptrdiff_t>(kMiB + (kMiB / 2));
+	std::copy_n(old_data.begin() + shared, 200'000, new_data.begin() + shared);
+	const auto patch =
+		weld::detail::diff(old_data, new_data, {.level = 1}, {.chunk_size = kMiB, .check_buffers = std::nullopt});
+	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+	const auto offset = [&](bool pipelined, int pause) -> std::uint64_t {
+		FailingOld old_file{&old_data, kMiB, std::chrono::milliseconds(pause)};
+		weld::detail::SpanSource source{*patch};
+		auto discard = [](std::span<const std::byte>) noexcept { return true; };
+		const auto applied =
+			weld::detail::apply_buffered(weld::detail::old_reader(old_file), weld::detail::patch_reader(source),
+						     weld::detail::writer(discard), {.verify_old = false}, pipelined);
+		if (applied) {
+			ADD_FAILURE() << "applied";
+			return 0;
+		}
+		EXPECT_EQ(applied.error().code, ErrorCode::kIo);
+		return applied.error().offset;
+	};
+	const std::uint64_t first = offset(true, 0);
+	for (const int pause : {50, 0, 50, 0}) {
+		EXPECT_EQ(offset(true, pause), first) << pause;
+	}
+	EXPECT_LE(first, offset(false, 0));
 }
 
 struct Outcome {
