@@ -78,7 +78,12 @@ public:
 		mask_ = (std::size_t{1} << bits) - 1;
 		keys_.assign(mask_ + 1, 0);
 		values_.assign(mask_ + 1, kNone);
+		const unsigned present_bits = std::clamp(bits + 5, 16U, 23U);
+		present_shift_ = 64 - present_bits;
+		present_.assign((std::size_t{1} << present_bits) / 64, 0);
 		for (std::size_t block = 0; block < count; ++block) {
+			const std::size_t bit = present_index(hashes[block]);
+			present_[bit / 64] |= std::uint64_t{1} << (bit % 64);
 			std::size_t slot = index(hashes[block]);
 			while (values_[slot] != kNone && keys_[slot] != hashes[block]) {
 				slot = (slot + 1) & mask_;
@@ -92,6 +97,10 @@ public:
 
 	std::uint32_t find(std::uint64_t hash) const noexcept
 	{
+		const std::size_t bit = present_index(hash);
+		if (((present_[bit / 64] >> (bit % 64)) & 1U) == 0) {
+			return kNone;
+		}
 		for (std::size_t slot = index(hash);; slot = (slot + 1) & mask_) {
 			if (values_[slot] == kNone || keys_[slot] == hash) {
 				return values_[slot];
@@ -105,9 +114,17 @@ private:
 		return static_cast<std::size_t>((hash * kMixer) >> shift_);
 	}
 
+	std::size_t present_index(std::uint64_t hash) const noexcept
+	{
+		return static_cast<std::size_t>((hash * kMixer) >> present_shift_);
+	}
+
 	std::vector<std::uint64_t> keys_;
 	std::vector<std::uint32_t> values_;
+	// Most positions of new match no block of old, and a bit per hash answers them without probing the table.
+	std::vector<std::uint64_t> present_;
 	unsigned shift_ = 0;
+	unsigned present_shift_ = 0;
 	std::size_t mask_ = 0;
 };
 
