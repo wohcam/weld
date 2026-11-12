@@ -13,6 +13,9 @@ import std;
 
 namespace weld::detail {
 
+// Whether XXH3 runs its AVX2 build, which the CPU decides at run time. Both builds give the same hashes.
+bool hash_uses_avx2() noexcept;
+
 // Streaming XXH3-128.
 class Hasher {
 public:
@@ -25,5 +28,7 @@ private:
 };
 
 Hash hash_of(std::span<const std::byte> data) noexcept;
+// hash_of through the build for any x86-64 CPU, whatever the CPU has.
+Hash hash_of_portable(std::span<const std::byte> data) noexcept;
 
 } // namespace weld::detail

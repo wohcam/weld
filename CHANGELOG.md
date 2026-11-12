@@ -12,6 +12,8 @@
   1 MiB or more go to the output straight from their buffers. The window and the output buffer are
   counted in the patch's memory figure. `apply` on spans, and the check `diff` makes of its own
   patch, read the old file in place instead.
+- The XXH3-128 hashes of the old and new files run xxHash's AVX2 code where the CPU and the
+  system support it, chosen at run time; the hashes are the same either way.
 - `diff` compresses in zstd jobs of 512 KiB, or a quarter of the window when that is larger, on up
   to eight workers, so compression no longer runs on one core for bodies under 4 MiB.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with

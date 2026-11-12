@@ -7,6 +7,14 @@ include(CMakePackageConfigHelpers)
 add_library(weld STATIC apply.cpp blocks.cpp diff.cpp encoder.cpp file.cpp format.cpp hash.cpp matcher.cpp
 	suffix_array.cpp version.cpp $<IF:$<PLATFORM_ID:Windows>,file_win.cpp,file_posix.cpp>)
 add_library(weld::weld ALIAS weld)
+set_property(SOURCE hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
+	target_sources(weld PRIVATE hash_avx2.cpp)
+	set_property(SOURCE hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_HASH_AVX2=1)
+	set_property(SOURCE hash_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
+	set_property(SOURCE hash_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS
+		$<IF:$<STREQUAL:${CMAKE_CXX_COMPILER_FRONTEND_VARIANT},MSVC>,/arch:AVX2,-mavx2>)
+endif()
 target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" FILES
 	"${PROJECT_SOURCE_DIR}/include/weld/config.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/error.hpp"
