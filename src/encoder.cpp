@@ -194,9 +194,12 @@ struct FreeCctx {
 };
 
 // The body is compressed as zstd jobs of a fixed size with a fixed overlap, so the frame does not depend on how
-// many workers ran them; one worker per job keeps the memory, about one context per job, bounded.
-constexpr std::size_t kJobSize = std::size_t{4} << 20;
+// many workers ran them. zstd raises the job size to the overlap, a quarter of the window, so jobs are 512 KiB
+// only while the window is small. Each worker holds a level 19 context of about 100 MB, and eight workers finish
+// a 14 MB body as fast as 32 do.
+constexpr std::size_t kJobSize = std::size_t{512} << 10;
 constexpr int kOverlapLog = 7;
+constexpr unsigned kMaxWorkers = 8;
 
 std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte> body, const EncodeOptions &options,
 						      std::uint64_t &window_log)
@@ -216,7 +219,7 @@ std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte>
 	}
 	if (ZSTD_isError(result) == 0) {
 		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_nbWorkers,
-						static_cast<int>(std::min(std::max(1U, options.threads), jobs)));
+						static_cast<int>(std::min({std::max(1U, options.threads), jobs, kMaxWorkers})));
 	}
 	if (ZSTD_isError(result) == 0) {
 		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_jobSize, static_cast<int>(kJobSize));

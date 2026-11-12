@@ -128,6 +128,13 @@ TEST(RoundTrip, SamePatchForAnyThreadCount)
 	const auto rebuilt = weld::apply(old_data, *all);
 	ASSERT_TRUE(rebuilt.has_value());
 	EXPECT_EQ(*rebuilt, new_data);
+
+	// Nothing shared, so the body is 3 MB of literals and the compressor splits it into several jobs.
+	const Bytes unrelated = random_bytes(3'000'000, 53);
+	const auto serial = weld::diff(old_data, unrelated, {.level = 1, .threads = 1});
+	const auto parallel = weld::diff(old_data, unrelated, {.level = 1, .threads = 0});
+	ASSERT_TRUE(serial.has_value() && parallel.has_value());
+	EXPECT_EQ(*serial, *parallel);
 }
 
 TEST(RoundTrip, LevelAndWindowOptions)
