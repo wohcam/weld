@@ -16,6 +16,7 @@
   ahead of the copies when the patch is 128 KiB or more. The thread writes only into the buffers
   the memory figure already counts; the figure grows by 4 KiB for starting it. `apply` with
   callbacks still calls them all on the calling thread.
+- On Linux the `weld` tool links libstdc++ and libgcc statically, which halves its start.
 - The XXH3-128 hashes of the old and new files run xxHash's AVX2 code where the CPU and the
   system support it, chosen at run time; the hashes are the same either way.
 - `diff` compresses in zstd jobs of 512 KiB, or a quarter of the window when that is larger, on up

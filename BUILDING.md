@@ -4,9 +4,9 @@
 
 - Windows: Visual Studio 2026 with the C++ and ClangCL workloads (MSVC 14.51, clang-cl 22),
   CMake 4.4 or newer, Ninja, and vcpkg at `%VCPKG_ROOT%`.
-- Linux: GCC 16 or Clang 22 with libstdc++, clang-tidy, compiler-rt and llvm (for the
-  sanitiser, fuzz and coverage presets), CMake 4.4 or newer, Ninja, and vcpkg at
-  `$VCPKG_ROOT`.
+- Linux: GCC 16 or Clang 22 with libstdc++ and its static library (the tool links it statically;
+  `libstdc++-static` on Fedora), clang-tidy, compiler-rt and llvm (for the sanitiser, fuzz and
+  coverage presets), CMake 4.4 or newer, Ninja, and vcpkg at `$VCPKG_ROOT`.
 - CMake 4.5 for `import std`.
 
 vcpkg installs zstd, xxHash and GoogleTest into the build folder from `vcpkg.json`.
