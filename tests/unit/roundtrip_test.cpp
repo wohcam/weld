@@ -137,6 +137,32 @@ TEST(RoundTrip, SamePatchForAnyThreadCount)
 	EXPECT_EQ(*serial, *parallel);
 }
 
+// Copies far ahead of and behind the run of old bytes the applier's window follows, across two chunks.
+TEST(RoundTrip, CopiesAwayFromTheWindow)
+{
+	const Bytes old_data = random_bytes(10'000'000, 61, 8);
+	Bytes new_data;
+	const auto take = [&](std::size_t at, std::size_t length) {
+		new_data.insert(new_data.end(), old_data.begin() + static_cast<std::ptrdiff_t>(at),
+				old_data.begin() + static_cast<std::ptrdiff_t>(at + length));
+	};
+	take(0, 2'000'000);
+	take(9'000'000, 100);
+	take(2'000'000, 6'500'000);
+	take(500'000, 100);
+	take(8'500'000, 1'000'000);
+	const auto patch = weld::diff(old_data, new_data, {.level = 1});
+	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+	for (const bool verify : {true, false}) {
+		const auto rebuilt = weld::apply(old_data, *patch, {.verify_old = verify});
+		ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
+		EXPECT_EQ(*rebuilt, new_data);
+	}
+	Bytes changed = old_data;
+	changed[9'500'000] ^= std::byte{1};
+	EXPECT_EQ(weld::apply(changed, *patch).error().code, weld::ErrorCode::kOldMismatch);
+}
+
 TEST(RoundTrip, LevelAndWindowOptions)
 {
 	const Bytes old_data = random_bytes(30000, 41);
