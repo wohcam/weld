@@ -107,17 +107,21 @@ InputFile::~InputFile()
 std::expected<InputFile, Error> InputFile::open(const std::filesystem::path &path) noexcept
 {
 	try {
-		const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+		// Without O_NONBLOCK, opening a FIFO waits for a writer. It changes nothing for a regular file.
+		const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 		if (file < 0) {
 			return std::unexpected(system_error("cannot open", path, last_error()));
 		}
 		struct stat status{};
-		if (fstat(file, &status) != 0 || !S_ISREG(status.st_mode)) {
-			const std::error_code error = S_ISREG(status.st_mode)
-							      ? last_error()
-							      : std::make_error_code(std::errc::invalid_argument);
+		if (fstat(file, &status) != 0) {
+			const std::error_code error = last_error();
 			close(file);
 			return std::unexpected(system_error("cannot read", path, error));
+		}
+		if (!S_ISREG(status.st_mode)) {
+			close(file);
+			return std::unexpected(
+				system_error("cannot read", path, std::make_error_code(std::errc::invalid_argument)));
 		}
 		return InputFile(file, static_cast<std::uint64_t>(status.st_size), path);
 	} catch (const std::exception &) {

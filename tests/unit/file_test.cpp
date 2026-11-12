@@ -4,9 +4,13 @@
 #include "file_system.hpp"
 #include "memory_io.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <csignal>
+#include <future>
 #include <span>
 #endif
 
@@ -160,6 +164,22 @@ TEST(MappedOldFileGuard, PassesOtherSignalsOn)
 			_exit(1);
 		},
 		testing::ExitedWithCode(42), "");
+}
+
+// Opening a FIFO must not wait for a writer.
+TEST_F(Files, RefusesAFifo)
+{
+	const fs::path fifo = folder_ / "fifo";
+	ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0);
+	auto inspected = std::async(std::launch::async, [&] { return weld::inspect_file(fifo); });
+	if (inspected.wait_for(std::chrono::seconds(10)) == std::future_status::timeout) {
+		const int writer = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK);
+		close(writer);
+		FAIL() << "opening a FIFO waited for a writer";
+	}
+	const auto info = inspected.get();
+	ASSERT_FALSE(info.has_value());
+	EXPECT_EQ(info.error().code, ErrorCode::kIo);
 }
 #endif
 

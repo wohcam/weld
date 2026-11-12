@@ -14,6 +14,7 @@
 #include <ios>
 #include <iterator>
 #include <string>
+#include <system_error>
 
 namespace {
 
@@ -21,6 +22,7 @@ namespace fs = std::filesystem;
 
 // NOLINTBEGIN(*-avoid-non-const-global-variables)
 bool fail_close = false;
+bool fail_fstat = false;
 fs::path destination;
 bool folder_flushed_after_rename = false;
 // NOLINTEND(*-avoid-non-const-global-variables)
@@ -31,6 +33,7 @@ bool folder_flushed_after_rename = false;
 // NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
 extern "C" int __real_close(int handle);
 extern "C" int __real_fsync(int handle);
+extern "C" int __real_fstat(int handle, struct stat *status);
 
 // Fails the close of a file open for writing, as a network file system does with a deferred write error.
 extern "C" int __wrap_close(int handle)
@@ -54,6 +57,15 @@ extern "C" int __wrap_fsync(int handle)
 		folder_flushed_after_rename = true;
 	}
 	return __real_fsync(handle);
+}
+
+extern "C" int __wrap_fstat(int handle, struct stat *status)
+{
+	if (fail_fstat) {
+		errno = EIO;
+		return -1;
+	}
+	return __real_fstat(handle, status);
 }
 
 // NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
@@ -83,6 +95,7 @@ protected:
 	void TearDown() override
 	{
 		fail_close = false;
+		fail_fstat = false;
 		destination.clear();
 		fs::remove_all(folder_);
 	}
@@ -112,6 +125,18 @@ TEST_F(Faults, FlushMakesTheRenameDurable)
 		ASSERT_TRUE(applied.has_value()) << applied.error().detail;
 		EXPECT_EQ(folder_flushed_after_rename, flush);
 	}
+}
+
+// A failed fstat is reported with its own error, not as a file of the wrong type.
+TEST_F(Faults, FailedFstatKeepsItsError)
+{
+	fail_fstat = true;
+	const auto info = weld::inspect_file(folder_ / "p.weld");
+	fail_fstat = false;
+	ASSERT_FALSE(info.has_value());
+	EXPECT_EQ(info.error().code, weld::ErrorCode::kIo);
+	EXPECT_NE(info.error().detail.find(std::make_error_code(std::errc::io_error).message()), std::string::npos)
+		<< info.error().detail;
 }
 
 } // namespace
