@@ -27,6 +27,17 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
+      # The runner's own LLVM comes first on PATH otherwise; it is older and has no sanitizer runtimes.
+      - name: Visual Studio's clang-cl
+        if: startsWith(matrix.preset, 'clangcl')
+        shell: pwsh
+        run: |
+          $llvm = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin'
+          if (-not (Test-Path "$llvm\clang-cl.exe")) {
+            throw "Visual Studio has no clang-cl in $llvm"
+          }
+          $llvm >> $env:GITHUB_PATH
+          & "$llvm\clang-cl.exe" --version
       - name: CMake 4.5
         if: matrix.cmake == '4.5'
         shell: pwsh
