@@ -44,14 +44,13 @@ inline unsigned thread_count(int requested) noexcept
 
 // A fixed set of threads that run one job at a time: run() hands out the indices of a job to the workers and the
 // caller, returns when every index is done, and rethrows the first exception. Results must go to storage that no
-// two indices share.
+// two indices share. When the system cannot start all the threads asked for, it runs on those that started.
 class Workers {
 public:
 	explicit Workers(unsigned threads) : failures_(std::max(1U, threads))
 	{
 		workers_.reserve(threads - 1);
-		for (std::size_t slot = 1; slot < threads; ++slot) {
-			workers_.emplace_back([this, slot] { serve(slot); });
+		for (std::size_t slot = 1; slot < threads && start(slot); ++slot) {
 		}
 	}
 
@@ -100,6 +99,16 @@ public:
 	}
 
 private:
+	bool start(std::size_t slot) noexcept
+	{
+		try {
+			workers_.emplace_back([this, slot] { serve(slot); });
+			return true;
+		} catch (const std::exception &) {
+			return false;
+		}
+	}
+
 	void take(std::size_t slot) noexcept
 	{
 		try {
@@ -134,7 +143,6 @@ private:
 		}
 	}
 
-	std::vector<std::jthread> workers_;
 	std::vector<std::exception_ptr> failures_;
 	std::mutex mutex_;
 	std::condition_variable wake_;
@@ -145,6 +153,8 @@ private:
 	std::size_t active_ = 0;
 	unsigned generation_ = 0;
 	bool stop_ = false;
+	// Last, so that the threads join before the members they use are destroyed.
+	std::vector<std::jthread> workers_;
 };
 
 // A fixed group of threads that run each step together and can meet at barriers inside it. Steps of a few
