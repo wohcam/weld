@@ -51,6 +51,10 @@ struct SpanSource {
 // stop, longer than their bodies take to decompress.
 inline constexpr std::uint64_t kPipelinedPatch = std::uint64_t{128} << 10;
 
+// Whether to decompress a patch of patch_size bytes on a second thread. Not on one hardware thread, where each side
+// would spin while the other cannot run.
+bool pipelines(std::uint64_t patch_size) noexcept;
+
 // The sizes of the applier's buffers. back_window is at most old_window and output.
 struct BufferSizes {
 	// The window that moves forward through old.

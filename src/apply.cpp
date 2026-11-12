@@ -1158,6 +1158,11 @@ std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer o
 	return run_apply(old_file, nullptr, nullptr, patch, out, options, false, {});
 }
 
+bool pipelines(std::uint64_t patch_size) noexcept
+{
+	return patch_size >= kPipelinedPatch && hardware_threads() > 1;
+}
+
 std::expected<void, Error> apply_buffered(OldReader old_file, PatchReader patch, Writer out,
 					  const ApplyOptions &options, bool pipelined, const BufferSizes &sizes) noexcept
 {
@@ -1199,7 +1204,7 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 	detail::SpanSource source{patch};
 	std::expected<void, Error> applied =
 		detail::apply_in_memory(old_data, detail::patch_reader(source), detail::writer(sink), options,
-					patch.size() >= detail::kPipelinedPatch);
+					detail::pipelines(patch.size()));
 	if (!applied) {
 		if (out_of_memory) {
 			return std::unexpected(

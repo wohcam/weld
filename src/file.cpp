@@ -163,7 +163,7 @@ std::expected<void, Error> apply_file(const std::filesystem::path &old_file, con
 	detail::NewFile sink{&*output};
 	std::expected<void, Error> applied =
 		detail::apply_files(*old_input, old_source, patch_source, sink,
-				    patch_input->size() >= detail::kPipelinedPatch, options, file_options);
+				    detail::pipelines(patch_input->size()), options, file_options);
 	if (!applied) {
 		return std::unexpected(detail::explain(std::move(applied.error()), old_source, patch_source, sink));
 	}

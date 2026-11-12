@@ -159,7 +159,7 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	check.memory_limit = std::numeric_limits<std::uint64_t>::max();
 	check.verify_old = false;
 	check.stop = options.stop;
-	const bool pipelined = patch->size() >= kPipelinedPatch;
+	const bool pipelined = pipelines(patch->size());
 	SpanOld old_file{old_data};
 	std::expected<void, Error> applied =
 		layout.check_buffers ? apply_buffered(old_reader(old_file), patch_reader(source), writer(compare), check,

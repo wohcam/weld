@@ -1,7 +1,10 @@
 #include "parallel.hpp"
 
 #ifdef __linux__
+#include "memory_io.hpp"
+
 #include <pthread.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -56,6 +59,26 @@ TEST(Workers, RunOnTheThreadsThatStart)
 			std::atomic<int> done{0};
 			workers.run(100, [&](std::size_t) { ++done; });
 			_exit(workers.count() > 1 && workers.count() < 16 && done == 100 ? 0 : 1);
+		},
+		testing::ExitedWithCode(0), "");
+}
+#endif
+
+#ifdef __linux__
+// Confined to one hardware thread, as in a container or under taskset, apply runs on one thread and the default
+// thread count is 1.
+TEST(HardwareThreads, FollowTheAffinity)
+{
+	GTEST_FLAG_SET(death_test_style, "threadsafe");
+	EXPECT_EXIT(
+		{
+			const int cpu = sched_getcpu();
+			cpu_set_t one{};
+			CPU_SET(static_cast<std::size_t>(cpu < 0 ? 0 : cpu), &one);
+			sched_setaffinity(0, sizeof(one), &one);
+			const bool confined = weld::detail::hardware_threads() == 1 && weld::detail::thread_count(0) == 1 &&
+					      !weld::detail::pipelines(std::uint64_t{1} << 30);
+			_exit(confined ? 0 : 1);
 		},
 		testing::ExitedWithCode(0), "");
 }

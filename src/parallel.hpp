@@ -34,12 +34,16 @@ inline void spin_pause() noexcept
 #endif
 }
 
+// The hardware threads the process may run on, at least 1. On Linux that is its CPU affinity, which containers and
+// taskset narrow.
+unsigned hardware_threads() noexcept;
+
 inline unsigned thread_count(int requested) noexcept
 {
 	if (requested > 0) {
 		return static_cast<unsigned>(requested);
 	}
-	return std::max(1U, std::thread::hardware_concurrency());
+	return hardware_threads();
 }
 
 // A fixed set of threads that run one job at a time: run() hands out the indices of a job to the workers and the
@@ -158,7 +162,8 @@ private:
 };
 
 // A fixed group of threads that run each step together and can meet at barriers inside it. Steps of a few
-// microseconds are common, so the members spin for a while before they sleep. Steps must not throw.
+// microseconds are common, so the members spin for a while before they sleep, unless there are more members than
+// hardware threads, when a spinning member would keep the one it waits for from running. Steps must not throw.
 class Team {
 public:
 	unsigned size() const noexcept { return size_; }
@@ -223,11 +228,11 @@ private:
 		Team &team;
 	};
 
-	explicit Team(unsigned size) noexcept : size_(size) {}
+	explicit Team(unsigned size) noexcept : size_(size), spins_(size <= hardware_threads() ? kSpins : 0) {}
 
-	static void await_change(const std::atomic<unsigned> &value, unsigned old) noexcept
+	void await_change(const std::atomic<unsigned> &value, unsigned old) const noexcept
 	{
-		for (int spin = 0; spin < kSpins; ++spin) {
+		for (int spin = 0; spin < spins_; ++spin) {
 			if (value.load(std::memory_order_acquire) != old) {
 				return;
 			}
@@ -256,6 +261,7 @@ private:
 	static constexpr int kSpins = 1 << 14;
 
 	unsigned size_;
+	int spins_;
 	const void *context_ = nullptr;
 	void (*call_)(const void *, unsigned) = nullptr;
 	std::atomic<unsigned> round_{0};
