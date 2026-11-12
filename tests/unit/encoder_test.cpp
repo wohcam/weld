@@ -3,10 +3,12 @@
 #include "test_data.hpp"
 
 #include <gtest/gtest.h>
+#include <zstd.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <random>
 #include <span>
 #include <vector>
@@ -84,6 +86,54 @@ void check_random_sequences(std::uint32_t seed, int rounds)
 TEST(SplitZeroRuns, SameAsTheDifferencesLaidOutInFull)
 {
 	check_random_sequences(11, 3000);
+}
+
+// A repeated block compresses quickly at any level; the contexts zstd sizes do not depend on the bytes.
+TEST(ZstdMemory, CoversWhatZstdAllocates)
+{
+	const Bytes block = weld_test::random_bytes(4096, 81);
+	for (const std::size_t size : {std::size_t{300'000}, std::size_t{1'500'000}, std::size_t{5'000'000}}) {
+		Bytes body;
+		while (body.size() < size) {
+			body.insert(body.end(), block.begin(), block.end());
+		}
+		for (const int level : {3, 19}) {
+			const weld::detail::EncodeOptions options{.level = level};
+			for (const unsigned workers : {1U, 2U, 3U}) {
+				const std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context(ZSTD_createCCtx(),
+												   &ZSTD_freeCCtx);
+				ASSERT_EQ(ZSTD_isError(weld::detail::configure(context.get(), options, workers)), 0U);
+				Bytes frame(ZSTD_compressBound(body.size()));
+				ASSERT_EQ(ZSTD_isError(ZSTD_compress2(context.get(), frame.data(), frame.size(),
+								      body.data(), body.size())),
+					  0U);
+				const std::uint64_t estimate = weld::detail::zstd_memory(body.size(), options, workers);
+				const std::size_t allocated = ZSTD_sizeof_CCtx(context.get());
+				EXPECT_LE(allocated, estimate) << size << " bytes, level " << level << ", " << workers;
+				// With more workers, one that ends a job before the next job starts takes over its context, so the
+				// number of contexts zstd makes depends on timing; the model counts one per worker with a job.
+				if (level == 19 && workers == 1) {
+					EXPECT_GE(allocated, estimate / 10 * 9) << size << " bytes, " << workers;
+				}
+			}
+		}
+	}
+}
+
+TEST(ZstdMemory, WorkersFitTheBudget)
+{
+	// At level 19 a 6 MB body keeps the 8 MiB window and goes in three jobs of 2 MiB.
+	constexpr std::size_t kBody = 6'000'000;
+	weld::detail::EncodeOptions options{.level = 19, .threads = 32};
+	EXPECT_EQ(weld::detail::zstd_workers(kBody, options, 0), 3U);
+	options.memory_budget = 1;
+	EXPECT_EQ(weld::detail::zstd_workers(kBody, options, 0), 1U);
+	options.memory_budget = 100 + weld::detail::zstd_memory(kBody, options, 2);
+	EXPECT_EQ(weld::detail::zstd_workers(kBody, options, 100), 2U);
+	EXPECT_EQ(weld::detail::zstd_workers(kBody, options, 101), 1U);
+	options.threads = 1;
+	options.memory_budget = 0;
+	EXPECT_EQ(weld::detail::zstd_workers(kBody, options, 0), 1U);
 }
 
 } // namespace

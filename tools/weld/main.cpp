@@ -3,6 +3,7 @@
 
 #include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <expected>
@@ -29,6 +30,7 @@ Options:
   --level N         zstd level for diff, 1 to 22 (default 19)
   --window-log N    zstd window log for diff, 10 to 31 (default 23)
   --threads N       threads for diff, 0 for every core (default 0)
+  --memory MIB      memory budget for diff in MiB, 0 for none (default 0)
   --version         print the version
   --help            print this help
 )";
@@ -109,6 +111,13 @@ int run(std::span<char *> argv)
 			if (i + 1 == argv.size() || !parse_int(argv[i + 1], *value)) {
 				return usage(std::format("{} needs a number", argument));
 			}
+			++i;
+		} else if (argument == "--memory") {
+			int mib = 0;
+			if (i + 1 == argv.size() || !parse_int(argv[i + 1], mib) || mib < 0) {
+				return usage("--memory needs a number of MiB");
+			}
+			arguments.diff.memory_budget = static_cast<std::uint64_t>(mib) << 20;
 			++i;
 		} else if (argument.starts_with("--")) {
 			return usage(std::format("unknown option {}", argument));

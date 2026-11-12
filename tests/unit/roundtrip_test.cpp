@@ -181,6 +181,22 @@ TEST(RoundTrip, SamePatchForAnyThreadCount)
 	EXPECT_EQ(*serial, *parallel);
 }
 
+TEST(RoundTrip, SamePatchForAnyMemoryBudget)
+{
+	const Bytes old_data = random_bytes(4'000'000, 54, 8);
+	const Bytes new_data = weld_test::mutate(old_data, 55, 40);
+	const Bytes unrelated = random_bytes(2'000'000, 56);
+	for (const Bytes *target : {&new_data, &unrelated}) {
+		const auto none = weld::diff(old_data, *target, {.level = 1});
+		ASSERT_TRUE(none.has_value());
+		for (const std::uint64_t budget : {std::uint64_t{1}, std::uint64_t{40} << 20, std::uint64_t{90} << 20}) {
+			const auto within = weld::diff(old_data, *target, {.level = 1, .memory_budget = budget});
+			ASSERT_TRUE(within.has_value());
+			EXPECT_EQ(*within, *none) << budget;
+		}
+	}
+}
+
 // Copies far ahead of and behind the run of old bytes the applier's window follows, across two chunks.
 TEST(RoundTrip, CopiesAwayFromTheWindow)
 {

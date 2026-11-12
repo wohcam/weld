@@ -14,6 +14,7 @@
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -34,13 +35,27 @@ constexpr std::size_t kSearchBlock = std::size_t{256} << 10;
 // Below this much old text the suffix array's threads cost more than they save.
 constexpr std::size_t kParallelIndex = std::size_t{1} << 20;
 
+// Each search thread holds two byte-pair tables of 768 KiB and the covers of its block.
+constexpr std::uint64_t kSearchThreadMemory = std::uint64_t{2} << 20;
+
 Error cancelled() noexcept
 {
 	return make_error(ErrorCode::kCancelled, 0, "cancelled");
 }
 
+// As many threads as there are, or as fit the budget besides held bytes, down to one.
+unsigned threads_within(std::uint64_t budget, std::uint64_t held, std::uint64_t per_thread, unsigned threads) noexcept
+{
+	if (budget == 0) {
+		return threads;
+	}
+	const std::uint64_t fit = budget > held ? (budget - held) / per_thread : 0;
+	return static_cast<unsigned>(std::clamp<std::uint64_t>(fit, 1, threads));
+}
+
 template<class Index>
-std::vector<Copy> search_copies(const Packed &packed, Workers &workers, const std::stop_token &stop)
+std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Workers &workers,
+				const DiffOptions &options)
 {
 	std::vector<Index> sa(packed.old_view.size());
 	if (packed.old_view.size() >= kParallelIndex) {
@@ -51,18 +66,21 @@ std::vector<Copy> search_copies(const Packed &packed, Workers &workers, const st
 	const std::vector<Index> ranges = prefix_ranges<Index>(packed.old_view, sa, workers);
 	const std::size_t blocks = (packed.new_view.size() + kSearchBlock - 1) / kSearchBlock;
 	std::vector<std::vector<Copy>> found(blocks);
-	workers.run(blocks, [&](std::size_t block) {
-		if (stop.stop_requested()) {
-			return;
-		}
-		const std::size_t begin = block * kSearchBlock;
-		const auto part =
-			packed.new_view.subspan(begin, std::min(kSearchBlock, packed.new_view.size() - begin));
-		found[block] = match<Index>(packed.old_view, sa, ranges, part, nullptr, LiteralPricing::kPlain);
-		for (Copy &copy : found[block]) {
-			copy.new_pos += begin;
-		}
-	});
+	held += (sa.size() + ranges.size()) * sizeof(Index);
+	std::atomic<std::size_t> next{0};
+	workers.run(threads_within(options.memory_budget, held, kSearchThreadMemory, workers.count()),
+		    [&](std::size_t) {
+			    for (std::size_t block = next++; block < blocks && !options.stop.stop_requested();
+				 block = next++) {
+				    const std::size_t begin = block * kSearchBlock;
+				    const auto part = packed.new_view.subspan(
+					    begin, std::min(kSearchBlock, packed.new_view.size() - begin));
+				    found[block] = match<Index>(packed.old_view, sa, ranges, part, nullptr, LiteralPricing::kPlain);
+				    for (Copy &copy : found[block]) {
+					    copy.new_pos += begin;
+				    }
+			    }
+		    });
 	std::vector<Copy> copies;
 	for (const std::vector<Copy> &part : found) {
 		copies.insert(copies.end(), part.begin(), part.end());
@@ -71,18 +89,20 @@ std::vector<Copy> search_copies(const Packed &packed, Workers &workers, const st
 }
 
 std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-			      Workers &workers, const std::stop_token &stop)
+			      Workers &workers, const DiffOptions &options)
 {
 	const std::vector<Copy> blocks = match_blocks(old_data, new_data, workers);
-	if (stop.stop_requested()) {
+	if (options.stop.stop_requested()) {
 		return {};
 	}
 	const Packed packed = pack(old_data, new_data, blocks, workers);
+	const std::uint64_t held =
+		(packed.old_bytes ? packed.old_view.size() : 0) + (packed.new_bytes ? packed.new_view.size() : 0);
 	std::vector<Copy> copies;
 	if (!packed.old_view.empty() && !packed.new_view.empty()) {
 		copies = std::cmp_less_equal(packed.old_view.size(), std::numeric_limits<std::int32_t>::max())
-				 ? search_copies<std::uint32_t>(packed, workers, stop)
-				 : search_copies<std::uint64_t>(packed, workers, stop);
+				 ? search_copies<std::uint32_t>(packed, held, workers, options)
+				 : search_copies<std::uint64_t>(packed, held, workers, options);
 	}
 	return unpack(std::move(copies), packed, blocks, old_data, new_data);
 }
@@ -117,13 +137,16 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 		return std::unexpected(cancelled());
 	}
 	Workers workers(thread_count(options.threads));
-	const std::vector<Copy> copies = find_copies(old_data, new_data, workers, options.stop);
+	const std::vector<Copy> copies = find_copies(old_data, new_data, workers, options);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
 	std::expected<std::vector<std::byte>, Error> patch =
 		encode(old_data, new_data, copies,
-		       {.level = options.level, .window_log = options.window_log, .threads = workers.count()});
+		       {.level = options.level,
+			.window_log = options.window_log,
+			.threads = workers.count(),
+			.memory_budget = options.memory_budget});
 	if (!patch) {
 		return patch;
 	}

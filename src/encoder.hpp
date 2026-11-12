@@ -5,6 +5,8 @@
 
 #include "matcher.hpp"
 
+#include <zstd.h>
+
 #if WELD_IMPORT_STD
 import std;
 #else
@@ -21,6 +23,9 @@ struct EncodeOptions {
 	int level = 19;
 	int window_log = 23;
 	unsigned threads = 1;
+	// Memory the encoder may hold while it compresses, zstd's included, or 0 for no budget. It runs fewer zstd
+	// workers to fit, down to one.
+	std::uint64_t memory_budget = 0;
 	std::uint64_t chunk_size = std::uint64_t{8} << 20;
 };
 
@@ -35,6 +40,15 @@ struct DifferencePair {
 // than as a run. No pair is empty.
 void split_zero_runs(std::span<const DifferencePair> pairs, std::vector<std::byte> &runs,
 		     std::vector<std::byte> &others);
+
+// Sets up context to compress a body as the encoder does, on the given number of workers.
+std::size_t configure(ZSTD_CCtx *context, const EncodeOptions &options, unsigned workers) noexcept;
+
+// What zstd allocates at most to compress a body of this size as the encoder does, on the given number of workers.
+std::uint64_t zstd_memory(std::size_t body, const EncodeOptions &options, unsigned workers) noexcept;
+
+// How many zstd workers the encoder runs for a body of this size while it holds held bytes besides zstd's.
+unsigned zstd_workers(std::size_t body, const EncodeOptions &options, std::uint64_t held) noexcept;
 
 // Writes a whole patch from the copies the matcher found. The options must be in range.
 std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> old_data,

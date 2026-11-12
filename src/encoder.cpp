@@ -182,7 +182,16 @@ public:
 		}
 	}
 
-	void finish() { close_chunk(); }
+	// Closes the last chunk and frees what only building the body needed.
+	void finish()
+	{
+		close_chunk();
+		control_ = {};
+		pairs_ = {};
+		runs_ = {};
+		others_ = {};
+		literals_ = {};
+	}
 
 	std::vector<std::byte> &body() { return body_; }
 	std::uint64_t max_chunk() const { return max_chunk_; }
@@ -268,38 +277,35 @@ struct FreeCctx {
 
 // The body is compressed as zstd jobs of a fixed size with a fixed overlap, so the frame does not depend on how
 // many workers ran them. zstd raises the job size to the overlap, a quarter of the window, so jobs are 512 KiB
-// only while the window is small. Each worker holds a level 19 context of about 100 MB, and eight workers finish
-// a 14 MB body as fast as 32 do.
+// only while the window is small. Each worker holds a context sized for the whole body, about 85 MB at level 19,
+// and eight workers finish a 14 MB body as fast as 32 do.
 constexpr std::size_t kJobSize = std::size_t{512} << 10;
 constexpr int kOverlapLog = 7;
 constexpr unsigned kMaxWorkers = 8;
 
+// The frame parameters zstd derives from the options for a body of this size.
+ZSTD_compressionParameters frame_parameters(std::size_t body, const EncodeOptions &options) noexcept
+{
+	ZSTD_compressionParameters parameters = ZSTD_getCParams(options.level, body, 0);
+	parameters.windowLog = static_cast<unsigned>(options.window_log);
+	return ZSTD_adjustCParams(parameters, body, 0);
+}
+
+std::uint64_t job_size(const ZSTD_compressionParameters &parameters) noexcept
+{
+	return std::max<std::uint64_t>(kJobSize, std::uint64_t{1} << (parameters.windowLog - (9 - kOverlapLog)));
+}
+
 std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte> body, const EncodeOptions &options,
-						      std::uint64_t &window_log)
+						      std::uint64_t held, std::uint64_t &window_log)
 {
 	const std::unique_ptr<ZSTD_CCtx, FreeCctx> context(ZSTD_createCCtx());
 	if (!context) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}
 	std::vector<std::byte> frame(ZSTD_compressBound(body.size()));
-	const auto jobs = static_cast<unsigned>(std::max<std::size_t>(1, (body.size() + kJobSize - 1) / kJobSize));
-	std::size_t result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_compressionLevel, options.level);
-	if (ZSTD_isError(result) == 0) {
-		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_windowLog, options.window_log);
-	}
-	if (ZSTD_isError(result) == 0) {
-		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_checksumFlag, 1);
-	}
-	if (ZSTD_isError(result) == 0) {
-		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_nbWorkers,
-						static_cast<int>(std::min({std::max(1U, options.threads), jobs, kMaxWorkers})));
-	}
-	if (ZSTD_isError(result) == 0) {
-		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_jobSize, static_cast<int>(kJobSize));
-	}
-	if (ZSTD_isError(result) == 0) {
-		result = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_overlapLog, kOverlapLog);
-	}
+	std::size_t result =
+		configure(context.get(), options, zstd_workers(body.size(), options, held + frame.size()));
 	if (ZSTD_isError(result) == 0) {
 		result = ZSTD_compress2(context.get(), frame.data(), frame.size(), body.data(), body.size());
 	}
@@ -334,6 +340,58 @@ void split_zero_runs(std::span<const DifferencePair> pairs, std::vector<std::byt
 	}
 }
 
+std::size_t configure(ZSTD_CCtx *context, const EncodeOptions &options, unsigned workers) noexcept
+{
+	std::size_t result = ZSTD_CCtx_setParameter(context, ZSTD_c_compressionLevel, options.level);
+	if (ZSTD_isError(result) == 0) {
+		result = ZSTD_CCtx_setParameter(context, ZSTD_c_windowLog, options.window_log);
+	}
+	if (ZSTD_isError(result) == 0) {
+		result = ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, 1);
+	}
+	if (ZSTD_isError(result) == 0) {
+		result = ZSTD_CCtx_setParameter(context, ZSTD_c_nbWorkers, static_cast<int>(workers));
+	}
+	if (ZSTD_isError(result) == 0) {
+		result = ZSTD_CCtx_setParameter(context, ZSTD_c_jobSize, static_cast<int>(kJobSize));
+	}
+	if (ZSTD_isError(result) == 0) {
+		result = ZSTD_CCtx_setParameter(context, ZSTD_c_overlapLog, kOverlapLog);
+	}
+	return result;
+}
+
+// zstd compresses a body of up to one minimum job on the calling thread. Otherwise each worker that gets a job
+// holds a context, a job's output waits in a buffer until it is flushed, which can be after later jobs finish, and
+// the input buffer has a job's room per worker and three more.
+std::uint64_t zstd_memory(std::size_t body, const EncodeOptions &options, unsigned workers) noexcept
+{
+	constexpr std::uint64_t kOverhead = std::uint64_t{64} << 10;
+	const ZSTD_compressionParameters parameters = frame_parameters(body, options);
+	const std::uint64_t context = ZSTD_estimateCCtxSize_usingCParams(parameters);
+	if (body <= kJobSize) {
+		return context + kOverhead;
+	}
+	const std::uint64_t job = job_size(parameters);
+	const std::uint64_t jobs = (body + job - 1) / job;
+	const std::uint64_t outputs = std::min<std::uint64_t>(jobs, (2 * std::uint64_t{workers}) + 3);
+	return (std::min<std::uint64_t>(workers, jobs) * context) + (outputs * ZSTD_compressBound(job)) +
+	       ((workers + std::uint64_t{3}) * job) + kOverhead;
+}
+
+unsigned zstd_workers(std::size_t body, const EncodeOptions &options, std::uint64_t held) noexcept
+{
+	const std::uint64_t job = job_size(frame_parameters(body, options));
+	const std::uint64_t jobs = std::max<std::uint64_t>(1, (body + job - 1) / job);
+	auto workers = static_cast<unsigned>(std::min<std::uint64_t>({std::max(1U, options.threads), jobs, kMaxWorkers}));
+	if (options.memory_budget != 0) {
+		while (workers > 1 && held + zstd_memory(body, options, workers) > options.memory_budget) {
+			--workers;
+		}
+	}
+	return workers;
+}
+
 std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> old_data,
 						    std::span<const std::byte> new_data, std::span<const Copy> copies,
 						    const EncodeOptions &options)
@@ -356,7 +414,8 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 	header.chunk_size = builder.max_chunk();
 	header.control_size = builder.max_control();
 	header.runs_size = builder.max_runs();
-	std::expected<std::vector<std::byte>, Error> frame = compress(builder.body(), options, header.window_log);
+	const std::uint64_t held = builder.body().capacity() + copies.size_bytes();
+	std::expected<std::vector<std::byte>, Error> frame = compress(builder.body(), options, held, header.window_log);
 	if (!frame) {
 		return frame;
 	}

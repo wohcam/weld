@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `DiffOptions::memory_budget` and `--memory MIB`: `diff` runs fewer search threads and zstd
+  workers to stay within a memory budget; the patch does not depend on it. Off by default.
 - `diff` runs on every core by default (`DiffOptions::threads`, `--threads`); the patch does not
   depend on the thread count. It sets aside the runs both files share before building a suffix
   array by induced sorting, and searches with two-byte prefix ranges

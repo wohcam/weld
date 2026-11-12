@@ -45,6 +45,10 @@ WELD_EXPORT struct DiffOptions {
 	int window_log = 23;
 	// 0 uses every core. The patch does not depend on the thread count.
 	int threads = 0;
+	// Bytes diff aims to stay within besides old and new, or 0 for no budget. It runs fewer threads and zstd
+	// workers to fit, down to one each, so a budget below what one thread needs is exceeded. The patch does not
+	// depend on the budget.
+	std::uint64_t memory_budget = 0;
 	std::stop_token stop{};
 };
 
