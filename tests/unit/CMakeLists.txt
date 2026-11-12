@@ -19,6 +19,16 @@ if(NOT (WELD_SANITIZERS OR WELD_FUZZ))
 	gtest_discover_tests(weld_memory_tests DISCOVERY_MODE PRE_TEST PROPERTIES ${weld_test_properties})
 endif()
 
+# Wraps system calls of the library's file layer to make them fail, which needs the GNU linkers' --wrap.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	add_executable(weld_fault_tests fault_test.cpp)
+	target_link_libraries(weld_fault_tests PRIVATE weld::weld GTest::gtest_main)
+	target_link_options(weld_fault_tests PRIVATE "LINKER:--wrap=close,--wrap=fsync")
+	set_target_properties(weld_fault_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+	weld_target_defaults(weld_fault_tests)
+	gtest_discover_tests(weld_fault_tests DISCOVERY_MODE PRE_TEST PROPERTIES ${weld_test_properties})
+endif()
+
 if(WELD_BUILD_MODULE)
 	add_executable(weld_module_smoke module_smoke.cpp)
 	target_link_libraries(weld_module_smoke PRIVATE weld::module)

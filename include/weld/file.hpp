@@ -18,7 +18,8 @@ namespace weld {
 WELD_EXPORT struct FileOptions {
 	// Replace an existing output file instead of failing with kExists.
 	bool overwrite = false;
-	// Flush the output to disk before renaming it into place, so a crash right after cannot lose it.
+	// Flush the output to disk before renaming it into place. On Linux the rename is flushed too, so that a crash
+	// right after cannot lose the file.
 	bool flush = false;
 	// Linux only, ignored elsewhere: apply_file reads the old file through a memory mapping when it is no larger
 	// than the memory limit. The first such call installs a SIGBUS handler for the process, which turns an old file

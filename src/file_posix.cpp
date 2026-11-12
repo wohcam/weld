@@ -50,6 +50,24 @@ Error out_of_memory() noexcept
 	return make_error(ErrorCode::kOutOfMemory, 0, "out of memory");
 }
 
+// Makes a rename into the folder of path survive a crash.
+std::expected<void, Error> flush_folder(const std::filesystem::path &path)
+{
+	const std::filesystem::path folder = path.has_parent_path() ? path.parent_path() : ".";
+	const int handle = ::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (handle < 0) {
+		return std::unexpected(system_error("cannot flush", folder, last_error()));
+	}
+	// Some file systems cannot flush a folder and say so with EINVAL.
+	const bool flushed = fsync(handle) == 0 || errno == EINVAL;
+	const std::error_code error = last_error();
+	close(handle);
+	if (!flushed) {
+		return std::unexpected(system_error("cannot flush", folder, error));
+	}
+	return {};
+}
+
 } // namespace
 
 Error system_error(std::string_view what, const std::filesystem::path &path, std::error_code error) noexcept
@@ -316,7 +334,10 @@ std::expected<void, Error> OutputFile::commit() noexcept
 		if (flush_ && fsync(native(handle_)) != 0) {
 			return std::unexpected(system_error("cannot write", temporary_, last_error()));
 		}
-		close(native(std::exchange(handle_, kInvalid)));
+		// Network file systems and quotas can report a failed write first here.
+		if (close(native(std::exchange(handle_, kInvalid))) != 0) {
+			return std::unexpected(system_error("cannot write", temporary_, last_error()));
+		}
 		int result = 0;
 		if (overwrite_) {
 			result = rename(temporary_.c_str(), destination_.c_str());
@@ -341,6 +362,9 @@ std::expected<void, Error> OutputFile::commit() noexcept
 			return std::unexpected(system_error("cannot rename to", destination_, last_error()));
 		}
 		temporary_.clear();
+		if (flush_) {
+			return flush_folder(destination_);
+		}
 		return {};
 	} catch (const std::exception &) {
 		return std::unexpected(out_of_memory());
