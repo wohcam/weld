@@ -94,6 +94,27 @@ Error explain(Error error, const OldFile &old_file, const PatchFile &patch, cons
 	return error;
 }
 
+// Applies through the reader, or with old mapped into memory where that is asked for and supported. Any mapping is
+// gone when this returns, so before the output is renamed.
+std::expected<void, Error> apply_files([[maybe_unused]] InputFile &old_input, OldFile &old_source,
+				       PatchFile &patch_source, NewFile &sink, bool pipelined, const ApplyOptions &options,
+				       [[maybe_unused]] const FileOptions &file_options) noexcept
+{
+#ifdef __linux__
+	if (file_options.map_old && old_input.size() != 0 && old_input.size() <= options.memory_limit &&
+	    install_read_guard()) {
+		if (const std::expected<MappedFile, Error> mapped = MappedFile::open(old_input); mapped) {
+			return apply_in_memory(mapped->bytes(), patch_reader(patch_source), writer(sink), options,
+					       pipelined, guard_mapped_read);
+		}
+	}
+#endif
+	if (pipelined) {
+		return apply_pipelined(old_reader(old_source), patch_reader(patch_source), writer(sink), options);
+	}
+	return weld::apply(old_source, patch_source, sink, options);
+}
+
 } // namespace
 } // namespace weld::detail
 
@@ -137,10 +158,8 @@ std::expected<void, Error> apply_file(const std::filesystem::path &old_file, con
 	detail::PatchFile patch_source{&*patch_input};
 	detail::NewFile sink{&*output};
 	std::expected<void, Error> applied =
-		patch_input->size() >= detail::kPipelinedPatch
-			? detail::apply_pipelined(detail::old_reader(old_source), detail::patch_reader(patch_source),
-						  detail::writer(sink), options)
-			: weld::apply(old_source, patch_source, sink, options);
+		detail::apply_files(*old_input, old_source, patch_source, sink,
+				    patch_input->size() >= detail::kPipelinedPatch, options, file_options);
 	if (!applied) {
 		return std::unexpected(detail::explain(std::move(applied.error()), old_source, patch_source, sink));
 	}

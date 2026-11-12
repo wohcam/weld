@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- On Linux, `FileOptions::map_old` and `apply --map-old` make `apply_file` read the old file
+  through a memory mapping when it fits the memory limit, with a `SIGBUS` handler that turns a
+  truncated old file into an error. Off by default.
 - `DiffOptions::memory_budget` and `--memory MIB`: `diff` runs fewer search threads and zstd
   workers to stay within a memory budget; the patch does not depend on it. Off by default.
 - `diff` runs on every core by default (`DiffOptions::threads`, `--threads`); the patch does not

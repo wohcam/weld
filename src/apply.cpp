@@ -603,11 +603,12 @@ public:
 		std::span<std::uint32_t> order;
 	};
 
-	// memory, when set, holds the whole old file, and copies read it in place.
-	Decoder(OldReader old_file, const std::span<const std::byte> *memory, Writer out, BodyStream &body,
-		const Header &header, const Buffers &buffers, bool verify_old) noexcept
+	// memory, when set, holds the whole old file, and copies read it in place, under guard when that is set.
+	Decoder(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard, Writer out,
+		BodyStream &body, const Header &header, const Buffers &buffers, bool verify_old) noexcept
 		: old_(old_file),
 		  memory_(memory),
+		  guard_(guard),
 		  out_(out),
 		  body_(body),
 		  header_(header),
@@ -630,8 +631,8 @@ public:
 			return result;
 		}
 		if (memory_ != nullptr) {
-			if (verify_old_) {
-				old_hasher_.update(*memory_);
+			if (verify_old_ && !hash_memory()) {
+				return memory_failed();
 			}
 		} else if (std::expected<void, Error> result = hash_through(header_.old_size, header_.old_size);
 			   !result) {
@@ -917,7 +918,9 @@ private:
 			const auto piece =
 				static_cast<std::size_t>(std::min<std::uint64_t>(left, buffers_.out.size() - out_fill_));
 			const std::span<std::byte> target = buffers_.out.subspan(out_fill_, piece);
-			std::memcpy(target.data(), from + done, piece);
+			if (!copy_from(target.data(), from + done, piece)) {
+				return memory_failed();
+			}
 			if (std::expected<void, Error> result = body_.data(std::min(others.size(), other_at + piece)); !result) {
 				return result;
 			}
@@ -962,6 +965,49 @@ private:
 		return emit(pending);
 	}
 
+	// Reads of old in memory run under the guard when there is one, since a mapped file can fail to read.
+	bool copy_from(std::byte *to, const std::byte *from, std::size_t size) const noexcept
+	{
+		if (guard_ == nullptr) {
+			std::memcpy(to, from, size);
+			return true;
+		}
+		struct Copy {
+			std::byte *to;
+			const std::byte *from;
+			std::size_t size;
+		} copy{to, from, size};
+		return guard_(
+			[](void *context) {
+				const auto *job = static_cast<Copy *>(context);
+				std::memcpy(job->to, job->from, job->size);
+			},
+			&copy);
+	}
+
+	bool hash_memory() noexcept
+	{
+		if (guard_ == nullptr) {
+			old_hasher_.update(*memory_);
+			return true;
+		}
+		struct Update {
+			Hasher *hasher = nullptr;
+			std::span<const std::byte> data;
+		} update{&old_hasher_, *memory_};
+		return guard_(
+			[](void *context) {
+				const auto *job = static_cast<Update *>(context);
+				job->hasher->update(job->data);
+			},
+			&update);
+	}
+
+	std::expected<void, Error> memory_failed() const noexcept
+	{
+		return std::unexpected(make_error(ErrorCode::kIo, body_.offset(), "reading the old file failed"));
+	}
+
 	std::expected<void, Error> emit(std::span<const std::byte> data) noexcept
 	{
 		if (!out_.write(out_.context, data)) {
@@ -973,6 +1019,7 @@ private:
 
 	OldReader old_;
 	const std::span<const std::byte> *memory_;
+	ReadGuard guard_;
 	Writer out_;
 	BodyStream &body_;
 	const Header &header_;
@@ -1024,8 +1071,8 @@ std::expected<PatchInfo, Error> inspect(PatchReader patch) noexcept
 
 namespace {
 
-std::expected<void, Error> run_apply(OldReader old_file, const std::span<const std::byte> *memory, PatchReader patch,
-				     Writer out, const ApplyOptions &options, bool pipelined) noexcept
+std::expected<void, Error> run_apply(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard,
+				     PatchReader patch, Writer out, const ApplyOptions &options, bool pipelined) noexcept
 {
 	std::array<std::byte, kHeaderBufferSize> header_buffer{};
 	PatchInput input(patch, header_buffer);
@@ -1079,7 +1126,7 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	if (pipelined) {
 		body_stream.start();
 	}
-	Decoder decoder(old_file, memory, out, body_stream, *header,
+	Decoder decoder(old_file, memory, guard, out, body_stream, *header,
 			{.chunk = chunk.span(),
 			 .control = control.span(),
 			 .runs = runs.span(),
@@ -1096,20 +1143,20 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer out,
 				 const ApplyOptions &options) noexcept
 {
-	return run_apply(old_file, nullptr, patch, out, options, false);
+	return run_apply(old_file, nullptr, nullptr, patch, out, options, false);
 }
 
 std::expected<void, Error> apply_pipelined(OldReader old_file, PatchReader patch, Writer out,
 					   const ApplyOptions &options) noexcept
 {
-	return run_apply(old_file, nullptr, patch, out, options, true);
+	return run_apply(old_file, nullptr, nullptr, patch, out, options, true);
 }
 
 std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
-					   const ApplyOptions &options, bool pipelined) noexcept
+					   const ApplyOptions &options, bool pipelined, ReadGuard guard) noexcept
 {
 	SpanOld old_file{old_data};
-	return run_apply(old_reader(old_file), &old_data, patch, out, options, pipelined);
+	return run_apply(old_reader(old_file), &old_data, guard, patch, out, options, pipelined);
 }
 
 } // namespace weld::detail

@@ -1,5 +1,12 @@
 #include "memory_io.hpp"
 
+#ifdef __linux__
+#include "file_system.hpp"
+
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <weld/weld.hpp>
 
 #include <algorithm>
@@ -88,6 +95,34 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 		    (!pipelined && pipelined.error().code != result.error().code)) {
 			__builtin_trap();
 		}
+#ifdef __linux__
+		// apply_file's mapped old file: old in a mapping of a memory file, every read of it under the guard.
+		static const int file = memfd_create("fuzz_apply_old", 0);
+		if (!old_data.empty() && file >= 0 && weld::detail::install_read_guard() &&
+		    ftruncate(file, static_cast<off_t>(old_data.size())) == 0 &&
+		    pwrite(file, old_data.data(), old_data.size(), 0) == static_cast<ssize_t>(old_data.size())) {
+			void *view = mmap(nullptr, old_data.size(), PROT_READ, MAP_PRIVATE, file, 0);
+			if (view == MAP_FAILED) {
+				__builtin_trap();
+			}
+			std::span<const std::byte> mapped_patch = patch;
+			auto mapped_read = reader(mapped_patch);
+			std::vector<std::byte> mapped_out;
+			auto mapped_sink = [&](std::span<const std::byte> out) {
+				mapped_out.insert(mapped_out.end(), out.begin(), out.end());
+				return mapped_out.size() <= new_size;
+			};
+			const auto mapped = weld::detail::apply_in_memory(
+				{static_cast<const std::byte *>(view), old_data.size()}, weld::detail::patch_reader(mapped_read),
+				weld::detail::writer(mapped_sink), options, patch.size() >= weld::detail::kPipelinedPatch,
+				weld::detail::guard_mapped_read);
+			munmap(view, old_data.size());
+			if (mapped.has_value() != result.has_value() || (mapped && mapped_out != streamed) ||
+			    (!mapped && mapped.error().code != result.error().code)) {
+				__builtin_trap();
+			}
+		}
+#endif
 	}
 	return 0;
 }

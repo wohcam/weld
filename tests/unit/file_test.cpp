@@ -1,11 +1,22 @@
 #include "test_data.hpp"
 
+#ifdef __linux__
+#include "file_system.hpp"
+#include "memory_io.hpp"
+
+#include <unistd.h>
+
+#include <csignal>
+#include <span>
+#endif
+
 #include <weld/weld.hpp>
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -81,6 +92,76 @@ TEST_F(Files, RoundTrip)
 	EXPECT_EQ(read_file(folder_ / "out.bin"), new_data_);
 	EXPECT_EQ(entries(folder_), 4U);
 }
+
+// Linux maps the old file when asked, and other systems ignore the option; either way the output is the same. The
+// unrelated new file makes a patch large enough to decompress on a second thread.
+TEST_F(Files, MapOldFile)
+{
+	write_file(folder_ / "unrelated.bin", weld_test::random_bytes(300'000, 3));
+	for (const char *name : {"new.bin", "unrelated.bin"}) {
+		ASSERT_TRUE(weld::diff_file(folder_ / "old.bin", folder_ / name, folder_ / "p.weld", {}, {.overwrite = true})
+				    .has_value());
+		for (const bool verify_old : {true, false}) {
+			const auto applied = weld::apply_file(folder_ / "old.bin", folder_ / "p.weld", folder_ / "out.bin",
+							      {.verify_old = verify_old}, {.overwrite = true, .map_old = true});
+			ASSERT_TRUE(applied.has_value()) << applied.error().detail;
+			EXPECT_EQ(read_file(folder_ / "out.bin"), read_file(folder_ / name));
+		}
+	}
+	Bytes changed = old_data_;
+	changed[123] ^= std::byte{1};
+	write_file(folder_ / "old.bin", changed);
+	const auto applied = weld::apply_file(folder_ / "old.bin", folder_ / "p.weld", folder_ / "out.bin", {},
+					      {.overwrite = true, .map_old = true});
+	ASSERT_FALSE(applied.has_value());
+	EXPECT_EQ(applied.error().code, ErrorCode::kOldMismatch);
+}
+
+#ifdef __linux__
+// Reading a page of a mapped file past its end raises SIGBUS, which the guard turns into an apply error.
+TEST_F(Files, TruncatedMappedOldFile)
+{
+	using namespace weld::detail;
+	const Bytes old_data = weld_test::random_bytes(1'000'000, 7, 16);
+	const auto patch = weld::diff(old_data, weld_test::mutate(old_data, 3));
+	ASSERT_TRUE(patch.has_value());
+	write_file(folder_ / "big.bin", old_data);
+	std::expected<InputFile, weld::Error> input = InputFile::open(folder_ / "big.bin");
+	ASSERT_TRUE(input.has_value());
+	ASSERT_TRUE(install_read_guard());
+	const std::expected<MappedFile, weld::Error> mapped = MappedFile::open(*input);
+	ASSERT_TRUE(mapped.has_value());
+	fs::resize_file(folder_ / "big.bin", 1000);
+	for (const bool verify_old : {true, false}) {
+		for (const bool pipelined : {false, true}) {
+			SpanSource source{*patch};
+			auto discard = [](std::span<const std::byte>) noexcept { return true; };
+			const std::expected<void, weld::Error> applied =
+				apply_in_memory(mapped->bytes(), patch_reader(source), writer(discard),
+						{.verify_old = verify_old}, pipelined, guard_mapped_read);
+			ASSERT_FALSE(applied.has_value());
+			EXPECT_EQ(applied.error().code, ErrorCode::kIo);
+		}
+	}
+}
+
+// The guard's handler hands a SIGBUS from outside a guarded read to the handler that was in place before it.
+TEST(MappedOldFileGuard, PassesOtherSignalsOn)
+{
+	GTEST_FLAG_SET(death_test_style, "threadsafe");
+	EXPECT_EXIT(
+		{
+			struct sigaction action{};
+			action.sa_handler = [](int) { _exit(42); };
+			sigaction(SIGBUS, &action, nullptr);
+			if (weld::detail::install_read_guard()) {
+				std::raise(SIGBUS);
+			}
+			_exit(1);
+		},
+		testing::ExitedWithCode(42), "");
+}
+#endif
 
 TEST_F(Files, EmptyFiles)
 {

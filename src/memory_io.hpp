@@ -53,9 +53,13 @@ inline constexpr std::uint64_t kPipelinedPatch = std::uint64_t{128} << 10;
 std::expected<void, Error> apply_pipelined(OldReader old_file, PatchReader patch, Writer out,
 					   const ApplyOptions &options) noexcept;
 
+// Runs read(context) and returns false instead of ending the process when read touches a page of a mapped file
+// that cannot be read.
+using ReadGuard = bool (*)(void (*read)(void *context), void *context) noexcept;
+
 // Applies with the whole old file in memory, which copies then read in place instead of through buffers, pipelined
-// like apply_pipelined when asked.
+// like apply_pipelined when asked. When old_data is a mapped file, guard runs every read of it.
 std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
-					   const ApplyOptions &options, bool pipelined) noexcept;
+					   const ApplyOptions &options, bool pipelined, ReadGuard guard = nullptr) noexcept;
 
 } // namespace weld::detail

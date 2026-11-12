@@ -1,9 +1,12 @@
 #include <fcntl.h>
+#include <setjmp.h> // NOLINT(modernize-deprecated-headers): sigjmp_buf and sigsetjmp are POSIX, not in <csetjmp>.
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 
 #include "file_system.hpp"
@@ -13,6 +16,7 @@
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -167,6 +171,69 @@ std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &p
 	}
 	return MappedFile({static_cast<std::byte *>(view), static_cast<std::size_t>(file->size())});
 }
+
+#ifdef __linux__
+std::expected<MappedFile, Error> MappedFile::open(const InputFile &file) noexcept
+{
+	void *view = mmap(nullptr, file.size(), PROT_READ, MAP_PRIVATE, native(file.handle()), 0);
+	if (view == MAP_FAILED) {
+		return std::unexpected(make_error(ErrorCode::kIo, 0, "cannot map the old file"));
+	}
+	return MappedFile({static_cast<std::byte *>(view), static_cast<std::size_t>(file.size())});
+}
+
+namespace {
+
+// A signal handler can only reach its state through globals.
+constinit thread_local std::atomic<sigjmp_buf *> guard_jump{nullptr}; // NOLINT(*-avoid-non-const-global-variables)
+struct sigaction previous_bus{};                                        // NOLINT(*-avoid-non-const-global-variables)
+
+extern "C" void on_bus(int signal, siginfo_t *info, void *context)
+{
+	if (sigjmp_buf *jump = guard_jump.exchange(nullptr); jump != nullptr) {
+		// The jump keeps the handler's signal mask, which can block SIGBUS (an interposed sigaction, as under
+		// ThreadSanitizer, blocks every signal), so put back the mask of the read that faulted first.
+		pthread_sigmask(SIG_SETMASK, &static_cast<const ucontext_t *>(context)->uc_sigmask, nullptr);
+		siglongjmp(*jump, 1);
+	}
+	if ((previous_bus.sa_flags & SA_SIGINFO) != 0) {
+		previous_bus.sa_sigaction(signal, info, context);
+	} else if (previous_bus.sa_handler != SIG_DFL && previous_bus.sa_handler != SIG_IGN) {
+		previous_bus.sa_handler(signal);
+	} else {
+		// Returning repeats the fault, which the default action then ends the process for.
+		std::signal(SIGBUS, SIG_DFL);
+	}
+}
+
+} // namespace
+
+bool install_read_guard() noexcept
+{
+	static const bool kInstalled = [] {
+		struct sigaction action{};
+		action.sa_sigaction = on_bus;
+		action.sa_flags = SA_SIGINFO;
+		sigemptyset(&action.sa_mask);
+		return sigaction(SIGBUS, &action, &previous_bus) == 0;
+	}();
+	return kInstalled;
+}
+
+// The handler restores the signal mask before it jumps, so sigsetjmp need not save it, which costs a system call per
+// guarded read.
+bool guard_mapped_read(void (*read)(void *context), void *context) noexcept
+{
+	sigjmp_buf jump;
+	if (sigsetjmp(jump, 0) != 0) {
+		return false;
+	}
+	guard_jump = &jump;
+	read(context);
+	guard_jump = nullptr;
+	return true;
+}
+#endif
 
 OutputFile::OutputFile(std::intptr_t handle, std::filesystem::path temporary, std::filesystem::path destination,
 		       bool overwrite, bool flush) noexcept

@@ -20,6 +20,11 @@ WELD_EXPORT struct FileOptions {
 	bool overwrite = false;
 	// Flush the output to disk before renaming it into place, so a crash right after cannot lose it.
 	bool flush = false;
+	// Linux only, ignored elsewhere: apply_file reads the old file through a memory mapping when it is no larger
+	// than the memory limit. The first such call installs a SIGBUS handler for the process, which turns an old file
+	// truncated during apply into an error and hands every other SIGBUS to the handler that was in place before;
+	// a handler installed after it replaces it.
+	bool map_old = false;
 };
 
 WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> inspect_file(const std::filesystem::path &patch) noexcept;
