@@ -207,25 +207,63 @@ std::expected<MappedFile, Error> MappedFile::open(const InputFile &file) noexcep
 namespace {
 
 // A signal handler can only reach its state through globals.
-constinit thread_local std::atomic<sigjmp_buf *> guard_jump{nullptr}; // NOLINT(*-avoid-non-const-global-variables)
-struct sigaction previous_bus{};                                        // NOLINT(*-avoid-non-const-global-variables)
+// NOLINTBEGIN(*-avoid-non-const-global-variables)
+constinit thread_local std::atomic<sigjmp_buf *> guard_jump{nullptr};
+constinit thread_local std::uintptr_t guard_begin = 0;
+constinit thread_local std::uintptr_t guard_end = 0;
+struct sigaction previous_bus{};
+// NOLINTEND(*-avoid-non-const-global-variables)
+
+// Hands the signal on as the system would have delivered it to the previous disposition.
+void pass_on(int signal, siginfo_t *info, void *context) noexcept
+{
+	// The kernel raises a fault itself (si_code above 0); kill, raise and sigqueue do not.
+	const bool fault = info->si_code > 0;
+	const struct sigaction previous = previous_bus;
+	if ((previous.sa_flags & SA_SIGINFO) == 0 && (previous.sa_handler == SIG_DFL || previous.sa_handler == SIG_IGN)) {
+		if (previous.sa_handler == SIG_IGN && !fault) {
+			return;
+		}
+		// The default action ends the process, and so does a fault while SIGBUS is ignored. A fault repeats when
+		// the handler returns; a sent signal stays pending until then, as SIGBUS is blocked here.
+		std::signal(SIGBUS, SIG_DFL);
+		if (!fault) {
+			std::raise(SIGBUS);
+		}
+		return;
+	}
+	if ((static_cast<unsigned>(previous.sa_flags) & SA_RESETHAND) != 0) {
+		previous_bus.sa_handler = SIG_DFL;
+		previous_bus.sa_flags = 0;
+	}
+	sigset_t mask{};
+	pthread_sigmask(SIG_BLOCK, &previous.sa_mask, &mask);
+	if ((previous.sa_flags & SA_NODEFER) != 0) {
+		sigset_t bus{};
+		sigemptyset(&bus);
+		sigaddset(&bus, SIGBUS);
+		pthread_sigmask(SIG_UNBLOCK, &bus, nullptr);
+	}
+	if ((previous.sa_flags & SA_SIGINFO) != 0) {
+		previous.sa_sigaction(signal, info, context);
+	} else {
+		previous.sa_handler(signal);
+	}
+	pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+}
 
 extern "C" void on_bus(int signal, siginfo_t *info, void *context)
 {
-	if (sigjmp_buf *jump = guard_jump.exchange(nullptr); jump != nullptr) {
+	const auto address = reinterpret_cast<std::uintptr_t>(info->si_addr);
+	sigjmp_buf *jump = guard_jump.load();
+	if (jump != nullptr && info->si_code > 0 && address >= guard_begin && address < guard_end) {
+		guard_jump = nullptr;
 		// The jump keeps the handler's signal mask, which can block SIGBUS (an interposed sigaction, as under
 		// ThreadSanitizer, blocks every signal), so put back the mask of the read that faulted first.
 		pthread_sigmask(SIG_SETMASK, &static_cast<const ucontext_t *>(context)->uc_sigmask, nullptr);
 		siglongjmp(*jump, 1);
 	}
-	if ((previous_bus.sa_flags & SA_SIGINFO) != 0) {
-		previous_bus.sa_sigaction(signal, info, context);
-	} else if (previous_bus.sa_handler != SIG_DFL && previous_bus.sa_handler != SIG_IGN) {
-		previous_bus.sa_handler(signal);
-	} else {
-		// Returning repeats the fault, which the default action then ends the process for.
-		std::signal(SIGBUS, SIG_DFL);
-	}
+	pass_on(signal, info, context);
 }
 
 } // namespace
@@ -235,7 +273,8 @@ bool install_read_guard() noexcept
 	static const bool kInstalled = [] {
 		struct sigaction action{};
 		action.sa_sigaction = on_bus;
-		action.sa_flags = SA_SIGINFO;
+		// Hosts such as Go and the JVM run threads whose stacks only fit a handler on the alternate stack.
+		action.sa_flags = SA_SIGINFO | SA_ONSTACK;
 		sigemptyset(&action.sa_mask);
 		return sigaction(SIGBUS, &action, &previous_bus) == 0;
 	}();
@@ -244,12 +283,14 @@ bool install_read_guard() noexcept
 
 // The handler restores the signal mask before it jumps, so sigsetjmp need not save it, which costs a system call per
 // guarded read.
-bool guard_mapped_read(void (*read)(void *context), void *context) noexcept
+bool guard_mapped_read(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept
 {
 	sigjmp_buf jump;
 	if (sigsetjmp(jump, 0) != 0) {
 		return false;
 	}
+	guard_begin = reinterpret_cast<std::uintptr_t>(mapped.data());
+	guard_end = guard_begin + mapped.size();
 	guard_jump = &jump;
 	read(context);
 	guard_jump = nullptr;

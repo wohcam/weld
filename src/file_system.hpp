@@ -107,10 +107,10 @@ Error system_error(std::string_view what, const std::filesystem::path &path, std
 // every other SIGBUS to the handler that was in place before. Returns whether it is installed.
 bool install_read_guard() noexcept;
 
-// Runs read(context) and returns false when read touches a page of a mapped file that cannot be read, as when the
-// file was truncated under the mapping. install_read_guard() must have succeeded, and read must not leave anything to
-// destroy when it is cut short.
-bool guard_mapped_read(void (*read)(void *context), void *context) noexcept;
+// Runs read(context) and returns false when read touches a page of mapped, a mapped file, that cannot be read, as when
+// the file was truncated under the mapping. install_read_guard() must have succeeded, and read must not leave
+// anything to destroy when it is cut short.
+bool guard_mapped_read(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept;
 #endif
 
 } // namespace weld::detail

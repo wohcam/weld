@@ -981,6 +981,7 @@ private:
 			std::size_t size;
 		} copy{to, from, size};
 		return guard_(
+			*memory_,
 			[](void *context) {
 				const auto *job = static_cast<Copy *>(context);
 				std::memcpy(job->to, job->from, job->size);
@@ -999,6 +1000,7 @@ private:
 			std::span<const std::byte> data;
 		} update{&old_hasher_, *memory_};
 		return guard_(
+			*memory_,
 			[](void *context) {
 				const auto *job = static_cast<Update *>(context);
 				job->hasher->update(job->data);

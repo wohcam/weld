@@ -71,9 +71,9 @@ std::expected<void, Error> apply_buffered(OldReader old_file, PatchReader patch,
 					  const ApplyOptions &options, bool pipelined,
 					  const BufferSizes &sizes = {}) noexcept;
 
-// Runs read(context) and returns false instead of ending the process when read touches a page of a mapped file
-// that cannot be read.
-using ReadGuard = bool (*)(void (*read)(void *context), void *context) noexcept;
+// Runs read(context) and returns false instead of ending the process when read touches a page of mapped, a mapped
+// file, that cannot be read.
+using ReadGuard = bool (*)(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept;
 
 // Applies with the whole old file in memory, which copies then read in place instead of through buffers, pipelined
 // like apply_buffered when asked. When old_data is a mapped file, guard runs every read of it.

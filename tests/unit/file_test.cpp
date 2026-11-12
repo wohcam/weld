@@ -5,9 +5,11 @@
 #include "memory_io.hpp"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <csignal>
 #include <future>
@@ -162,6 +164,81 @@ TEST(MappedOldFileGuard, PassesOtherSignalsOn)
 				std::raise(SIGBUS);
 			}
 			_exit(1);
+		},
+		testing::ExitedWithCode(42), "");
+}
+
+// A SIGBUS sent during a guarded read is not a fault of the mapping, so it goes to the previous handler too.
+TEST(MappedOldFileGuard, PassesOnSentSignalsDuringARead)
+{
+	GTEST_FLAG_SET(death_test_style, "threadsafe");
+	const std::array<std::byte, 64> mapped{};
+	EXPECT_EXIT(
+		{
+			struct sigaction action{};
+			action.sa_handler = [](int) { _exit(42); };
+			sigaction(SIGBUS, &action, nullptr);
+			if (weld::detail::install_read_guard()) {
+				weld::detail::guard_mapped_read(mapped, [](void *) { std::raise(SIGBUS); }, nullptr);
+			}
+			_exit(1);
+		},
+		testing::ExitedWithCode(42), "");
+}
+
+// The previous handler runs with its own signal mask, as the system would have run it.
+TEST(MappedOldFileGuard, PreviousHandlerKeepsItsMask)
+{
+	GTEST_FLAG_SET(death_test_style, "threadsafe");
+	EXPECT_EXIT(
+		{
+			struct sigaction action{};
+			action.sa_handler = [](int) {
+				sigset_t now{};
+				pthread_sigmask(SIG_BLOCK, nullptr, &now);
+				_exit(sigismember(&now, SIGUSR1) == 1 ? 42 : 1);
+			};
+			sigemptyset(&action.sa_mask);
+			sigaddset(&action.sa_mask, SIGUSR1);
+			sigaction(SIGBUS, &action, nullptr);
+			if (weld::detail::install_read_guard()) {
+				std::raise(SIGBUS);
+			}
+			_exit(2);
+		},
+		testing::ExitedWithCode(42), "");
+}
+
+// With the default action before it, a sent SIGBUS still ends the process.
+TEST(MappedOldFileGuard, SentSignalKeepsTheDefaultAction)
+{
+	GTEST_FLAG_SET(death_test_style, "threadsafe");
+	EXPECT_EXIT(
+		{
+			std::signal(SIGBUS, SIG_DFL);
+			if (weld::detail::install_read_guard()) {
+				std::raise(SIGBUS);
+			}
+			_exit(1);
+		},
+		testing::KilledBySignal(SIGBUS), "");
+}
+
+// An ignored SIGBUS stays ignored when sent, and the guard stays in place.
+TEST(MappedOldFileGuard, SentSignalStaysIgnored)
+{
+	GTEST_FLAG_SET(death_test_style, "threadsafe");
+	EXPECT_EXIT(
+		{
+			std::signal(SIGBUS, SIG_IGN);
+			if (!weld::detail::install_read_guard()) {
+				_exit(1);
+			}
+			std::raise(SIGBUS);
+			std::raise(SIGBUS);
+			struct sigaction now{};
+			sigaction(SIGBUS, nullptr, &now);
+			_exit((now.sa_flags & SA_SIGINFO) != 0 && (now.sa_flags & SA_ONSTACK) != 0 ? 42 : 2);
 		},
 		testing::ExitedWithCode(42), "");
 }
