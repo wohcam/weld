@@ -813,6 +813,9 @@ private:
 		if (memory_ != nullptr) {
 			return {};
 		}
+		// The back window is the start of the output buffer, which the previous chunk wrote over.
+		back_begin_ = 0;
+		back_end_ = 0;
 		const std::span<std::uint32_t> order = buffers_.order.first(count);
 		for (std::size_t i = 0; i < count; ++i) {
 			order[i] = static_cast<std::uint32_t>(i);

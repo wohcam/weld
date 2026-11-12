@@ -1,3 +1,5 @@
+#include "encoder.hpp"
+#include "matcher.hpp"
 #include "memory_io.hpp"
 #include "test_data.hpp"
 
@@ -193,6 +195,36 @@ TEST(RoundTrip, SamePatchForAnyMemoryBudget)
 			const auto within = weld::diff(old_data, *target, {.level = 1, .memory_budget = budget});
 			ASSERT_TRUE(within.has_value());
 			EXPECT_EQ(*within, *none) << budget;
+		}
+	}
+}
+
+// The same short copy far behind the window in every chunk of many: each chunk must reload the back window, whose
+// storage the previous chunk's output wrote over. The copies are laid out by hand and the chunks kept small, so the
+// patch crosses many chunk boundaries with a few MB.
+TEST(RoundTrip, BackWindowInEveryChunk)
+{
+	const Bytes old_data = random_bytes(4'000'000, 71);
+	Bytes new_data;
+	std::vector<weld::detail::Copy> copies;
+	const auto take = [&](std::size_t at, std::size_t length) {
+		copies.push_back({.new_pos = new_data.size(), .old_pos = at, .length = length});
+		new_data.insert(new_data.end(), old_data.begin() + static_cast<std::ptrdiff_t>(at),
+				old_data.begin() + static_cast<std::ptrdiff_t>(at + length));
+	};
+	for (std::size_t at = 1'500'000; at + 20'000 <= 3'900'000; at += 20'000) {
+		take(at, 20'000);
+		if ((at / 20'000) % 4 == 0) {
+			take(100, 1000);
+		}
+	}
+	const auto patch = weld::detail::encode(old_data, new_data, copies, {.level = 1, .chunk_size = 64 << 10});
+	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+	for (const bool verify : {true, false}) {
+		for (const bool pipelined : {false, true}) {
+			const auto rebuilt = apply_through_reader(old_data, *patch, {.verify_old = verify}, pipelined);
+			ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
+			EXPECT_EQ(*rebuilt, new_data);
 		}
 	}
 }
