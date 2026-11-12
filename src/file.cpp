@@ -109,10 +109,7 @@ std::expected<void, Error> apply_files([[maybe_unused]] InputFile &old_input, Ol
 		}
 	}
 #endif
-	if (pipelined) {
-		return apply_pipelined(old_reader(old_source), patch_reader(patch_source), writer(sink), options);
-	}
-	return weld::apply(old_source, patch_source, sink, options);
+	return apply_buffered(old_reader(old_source), patch_reader(patch_source), writer(sink), options, pipelined);
 }
 
 } // namespace

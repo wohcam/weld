@@ -14,13 +14,15 @@ def main():
     for target in ("apply", "inspect", "roundtrip"):
         (HERE / "corpus" / target).mkdir(parents=True, exist_ok=True)
     for patch_path in sorted(DATA.glob("*.weld")):
-        name = patch_path.stem
-        old = (DATA / f"{name}.old").read_bytes()
-        new = (DATA / f"{name}.new").read_bytes()
+        name = patch_path.name.removesuffix(".weld")
+        pair = name.removesuffix(".chunked")
+        old = (DATA / f"{pair}.old").read_bytes()
+        new = (DATA / f"{pair}.new").read_bytes()
         patch = patch_path.read_bytes()
         (HERE / "corpus" / "inspect" / name).write_bytes(patch)
         (HERE / "corpus" / "apply" / name).write_bytes(framed(1, old, patch))
-        (HERE / "corpus" / "roundtrip" / name).write_bytes(framed(0, old[:2048], new[:2048]))
+        if name == pair:
+            (HERE / "corpus" / "roundtrip" / name).write_bytes(framed(0, old[:2048], new[:2048]))
 
 
 if __name__ == "__main__":

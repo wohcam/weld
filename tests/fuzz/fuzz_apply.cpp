@@ -72,29 +72,35 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 	if (result && written != new_size) {
 		__builtin_trap();
 	}
-	// The in-memory apply reads old in place instead of through buffers, and it and the pipelined apply decompress on a
-	// second thread; both must come to the same result.
+	// The in-memory apply reads old in place instead of through buffers, it and the pipelined apply decompress on a
+	// second thread, and small buffers make small inputs cross the boundaries of the windows and slices; all must come
+	// to the same result.
 	if (compare) {
 		const auto in_memory = weld::apply(old_data, patch, options);
 		if (in_memory.has_value() != result.has_value() || (in_memory && *in_memory != streamed) ||
 		    (!in_memory && in_memory.error().code != result.error().code)) {
 			__builtin_trap();
 		}
-		Old old_file{old_data};
-		std::span<const std::byte> again = patch;
-		auto read = reader(again);
-		std::vector<std::byte> piped;
-		auto sink = [&](std::span<const std::byte> out) {
-			piped.insert(piped.end(), out.begin(), out.end());
-			return piped.size() <= new_size;
+		const auto buffered = [&](bool pipelined, const weld::detail::BufferSizes &sizes) {
+			Old old_file{old_data};
+			std::span<const std::byte> again = patch;
+			auto read = reader(again);
+			std::vector<std::byte> output;
+			auto sink = [&](std::span<const std::byte> out) {
+				output.insert(output.end(), out.begin(), out.end());
+				return output.size() <= new_size;
+			};
+			const auto applied = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
+									  weld::detail::patch_reader(read),
+									  weld::detail::writer(sink), options, pipelined, sizes);
+			if (applied.has_value() != result.has_value() || (applied && output != streamed) ||
+			    (!applied && applied.error().code != result.error().code)) {
+				__builtin_trap();
+			}
 		};
-		const auto pipelined = weld::detail::apply_pipelined(weld::detail::old_reader(old_file),
-								     weld::detail::patch_reader(read),
-								     weld::detail::writer(sink), options);
-		if (pipelined.has_value() != result.has_value() || (pipelined && piped != streamed) ||
-		    (!pipelined && pipelined.error().code != result.error().code)) {
-			__builtin_trap();
-		}
+		buffered(true, {});
+		buffered(false, weld::detail::kSmallBuffers);
+		buffered(true, weld::detail::kSmallBuffers);
 #ifdef __linux__
 		// apply_file's mapped old file: old in a mapping of a memory file, every read of it under the guard.
 		static const int file = memfd_create("fuzz_apply_old", 0);

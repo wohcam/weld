@@ -24,7 +24,8 @@ using weld_test::random_bytes;
 // Applies through a reader, so that the old file is read through the applier's buffers rather than in place;
 // pipelined, zstd decompression runs on a second thread.
 std::expected<Bytes, weld::Error> apply_through_reader(const Bytes &old_data, const Bytes &patch,
-						       const weld::ApplyOptions &options = {}, bool pipelined = false)
+						       const weld::ApplyOptions &options = {}, bool pipelined = false,
+						       const weld::detail::BufferSizes &sizes = {})
 {
 	struct Old {
 		const Bytes *data;
@@ -48,10 +49,9 @@ std::expected<Bytes, weld::Error> apply_through_reader(const Bytes &old_data, co
 		rebuilt.insert(rebuilt.end(), data.begin(), data.end());
 		return true;
 	};
-	const auto applied = pipelined ? weld::detail::apply_pipelined(weld::detail::old_reader(old_file),
-								       weld::detail::patch_reader(read),
-								       weld::detail::writer(write), options)
-				       : weld::apply(old_file, read, write, options);
+	const auto applied = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
+							  weld::detail::patch_reader(read), weld::detail::writer(write),
+							  options, pipelined, sizes);
 	if (!applied) {
 		return std::unexpected(applied.error());
 	}
@@ -77,6 +77,19 @@ void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::
 		ASSERT_TRUE(read.has_value()) << what << ": " << read.error().detail;
 		EXPECT_EQ(*read, new_data) << what;
 	}
+
+	// Small chunks and buffers, checked through them, so that the input crosses their boundaries many times.
+	const auto chunked = weld::detail::diff(old_data, new_data, {.level = level},
+						{.chunk_size = 1024, .check_buffers = weld::detail::kSmallBuffers});
+	ASSERT_TRUE(chunked.has_value()) << what << ": " << chunked.error().detail;
+	for (const bool pipelined : {false, true}) {
+		const auto read = apply_through_reader(old_data, *chunked, {}, pipelined, weld::detail::kSmallBuffers);
+		ASSERT_TRUE(read.has_value()) << what << ": " << read.error().detail;
+		EXPECT_EQ(*read, new_data) << what;
+	}
+	const auto in_memory = weld::apply(old_data, *chunked);
+	ASSERT_TRUE(in_memory.has_value()) << what << ": " << in_memory.error().detail;
+	EXPECT_EQ(*in_memory, new_data) << what;
 }
 
 TEST(RoundTrip, EdgeCases)
@@ -227,6 +240,31 @@ TEST(RoundTrip, BackWindowInEveryChunk)
 			EXPECT_EQ(*rebuilt, new_data);
 		}
 	}
+}
+
+// The differ checks the patch through small buffers, so a short copy far behind the window in many chunks, whose
+// back window the previous chunk's output wrote over, fails the diff itself if the applier mishandles it. The first
+// chunk has none, so that the window follows the run of copies from the start.
+TEST(RoundTrip, DiffChecksThroughSmallBuffers)
+{
+	const Bytes old_data = random_bytes(40'000, 72);
+	Bytes new_data;
+	const auto take = [&](std::size_t at, std::size_t length) {
+		new_data.insert(new_data.end(), old_data.begin() + static_cast<std::ptrdiff_t>(at),
+				old_data.begin() + static_cast<std::ptrdiff_t>(at + length));
+	};
+	for (std::size_t at = 20'000; at + 200 <= 39'000; at += 200) {
+		take(at, 200);
+		if (at >= 22'000 && (at / 200) % 4 == 0) {
+			take(100, 100);
+		}
+	}
+	const auto patch = weld::detail::diff(old_data, new_data, {.level = 1},
+					      {.chunk_size = 1024, .check_buffers = weld::detail::kSmallBuffers});
+	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+	const auto rebuilt = weld::apply(old_data, *patch);
+	ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
+	EXPECT_EQ(*rebuilt, new_data);
 }
 
 // Copies far ahead of and behind the run of old bytes the applier's window follows, across two chunks.

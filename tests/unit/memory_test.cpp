@@ -106,10 +106,9 @@ TEST(ApplyMemory, AllocationsStayWithinTheHeader)
 			};
 			allocated = 0;
 			counting = true;
-			const auto result = pipelined ? weld::detail::apply_pipelined(weld::detail::old_reader(old_file),
-										      weld::detail::patch_reader(source),
-										      weld::detail::writer(sink), {})
-						      : weld::apply(old_file, source, sink);
+			const auto result = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
+									 weld::detail::patch_reader(source),
+									 weld::detail::writer(sink), {}, pipelined);
 			counting = false;
 			ASSERT_TRUE(result.has_value()) << result.error().detail;
 			EXPECT_EQ(written, new_data.size());

@@ -3,6 +3,7 @@
 #include <weld/config.hpp> // IWYU pragma: export
 #include <weld/error.hpp>
 
+#include "format.hpp"
 #include "matcher.hpp"
 
 #include <zstd.h>
@@ -26,7 +27,7 @@ struct EncodeOptions {
 	// Memory the encoder may hold while it compresses, zstd's included, or 0 for no budget. It runs fewer zstd
 	// workers to fit, down to one.
 	std::uint64_t memory_budget = 0;
-	std::uint64_t chunk_size = std::uint64_t{8} << 20;
+	std::uint64_t chunk_size = kChunkSize;
 };
 
 // New bytes of a copy and the old bytes they are coded against, of the same length.

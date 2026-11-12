@@ -143,8 +143,9 @@ using ChunkSizes = std::array<std::uint64_t, 4>;
 // once. While the thread runs, only it touches the zstd stream and the patch input.
 class BodyStream {
 public:
-	BodyStream(Body &body, PatchInput &input, std::span<std::byte> control, std::span<std::byte> runs) noexcept
-		: body_(body), input_(input), control_(control), runs_(runs)
+	BodyStream(Body &body, PatchInput &input, std::span<std::byte> control, std::span<std::byte> runs,
+		   std::size_t slice) noexcept
+		: body_(body), input_(input), control_(control), runs_(runs), slice_(slice)
 	{
 	}
 	BodyStream(const BodyStream &) = delete;
@@ -247,7 +248,6 @@ private:
 	};
 
 	static constexpr std::uint64_t kFailed = ~std::uint64_t{0};
-	static constexpr std::size_t kSlice = std::size_t{64} << 10;
 	static constexpr int kSpins = 1 << 14;
 
 	std::expected<ChunkSizes, Error> read_chunk_header() noexcept
@@ -341,7 +341,7 @@ private:
 			if (stopping_.load(std::memory_order_relaxed)) {
 				return false;
 			}
-			const std::size_t piece = std::min(into.size(), kSlice);
+			const std::size_t piece = std::min(into.size(), slice_);
 			std::expected<void, Error> result = body_.read(into.first(piece));
 			offset_.store(input_.offset(), std::memory_order_relaxed);
 			if (!result) {
@@ -405,6 +405,7 @@ private:
 	PatchInput &input_;
 	std::span<std::byte> control_;
 	std::span<std::byte> runs_;
+	std::size_t slice_;
 	std::thread thread_;
 	std::mutex mutex_;
 	std::condition_variable wake_;
@@ -588,9 +589,6 @@ struct Job {
 	std::size_t source = 0;
 };
 
-constexpr std::size_t kBackWindow = std::size_t{64} << 10;
-static_assert(kBackWindow <= kOutputBufferSize);
-
 class Decoder {
 public:
 	struct Buffers {
@@ -605,7 +603,8 @@ public:
 
 	// memory, when set, holds the whole old file, and copies read it in place, under guard when that is set.
 	Decoder(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard, Writer out,
-		BodyStream &body, const Header &header, const Buffers &buffers, bool verify_old) noexcept
+		BodyStream &body, const Header &header, const Buffers &buffers, const BufferSizes &sizes,
+		bool verify_old) noexcept
 		: old_(old_file),
 		  memory_(memory),
 		  guard_(guard),
@@ -613,6 +612,7 @@ public:
 		  body_(body),
 		  header_(header),
 		  buffers_(buffers),
+		  sizes_(sizes),
 		  verify_old_(verify_old)
 	{
 	}
@@ -745,13 +745,13 @@ private:
 
 	std::span<std::byte> window() const noexcept
 	{
-		return buffers_.source.subspan(static_cast<std::size_t>(header_.chunk_size), kOldBufferSize);
+		return buffers_.source.subspan(static_cast<std::size_t>(header_.chunk_size), sizes_.old_window);
 	}
 
 	// Loads the window at position, stopping at cap, and feeds the old hash the part of it not hashed yet.
 	std::expected<void, Error> load_window(std::uint64_t position, std::uint64_t cap) noexcept
 	{
-		const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(kOldBufferSize, cap - position));
+		const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(sizes_.old_window, cap - position));
 		if (std::expected<void, Error> result = read_old(position, window().first(length)); !result) {
 			return result;
 		}
@@ -779,12 +779,12 @@ private:
 
 	// The output buffer is empty while a chunk's copies are gathered, so its start serves as a second, short window
 	// for copies that lie away from the frontier.
-	std::span<std::byte> back_window() const noexcept { return buffers_.out.first(kBackWindow); }
+	std::span<std::byte> back_window() const noexcept { return buffers_.out.first(sizes_.back_window); }
 
 	std::expected<void, Error> load_back_window(std::uint64_t position) noexcept
 	{
 		const auto length =
-			static_cast<std::size_t>(std::min<std::uint64_t>(kBackWindow, header_.old_size - position));
+			static_cast<std::size_t>(std::min<std::uint64_t>(sizes_.back_window, header_.old_size - position));
 		if (std::expected<void, Error> result = read_old(position, back_window().first(length)); !result) {
 			return result;
 		}
@@ -798,18 +798,18 @@ private:
 	// the copies now is. The first copy of all anchors the run.
 	bool in_line(const Job &job) const noexcept
 	{
-		return !started_ || (job.old_pos >= window_begin_ && job.old_pos <= frontier_ + kOldBufferSize) ||
-		       job.copy >= kOldBufferSize;
+		return !started_ || (job.old_pos >= window_begin_ && job.old_pos <= frontier_ + sizes_.old_window) ||
+		       job.copy >= sizes_.old_window;
 	}
 
 	// Reads the old bytes of the chunk's copies in old order. A window moves forward through old, feeding the old
-	// hash in order, so old is read once as long as the chunks' copies keep to old order. A copy of kDirectRead
-	// bytes or more is read straight into the source buffer, a shorter one is taken from the window, and a copy
-	// that lies away from the window, behind it or far ahead, is served from a short second window so that the
-	// few references a chunk makes elsewhere do not drag the window and the hash about.
+	// hash in order, so old is read once as long as the chunks' copies keep to old order. A copy as long as the
+	// back window or longer is read straight into the source buffer, a shorter one is taken from the window, and a
+	// copy that lies away from the window, behind it or far ahead, is served from the back window so that the few
+	// references a chunk makes elsewhere do not drag the window and the hash about.
 	std::expected<void, Error> gather(std::size_t count) noexcept
 	{
-		constexpr std::uint64_t kDirectRead = std::uint64_t{64} << 10;
+		const std::uint64_t direct_read = sizes_.back_window;
 		if (memory_ != nullptr) {
 			return {};
 		}
@@ -833,12 +833,12 @@ private:
 			const bool near = in_line(job);
 			started_ = true;
 			if (near) {
-				const std::uint64_t cap = job.copy >= kDirectRead ? job.old_pos : header_.old_size;
+				const std::uint64_t cap = job.copy >= direct_read ? job.old_pos : header_.old_size;
 				if (std::expected<void, Error> result = hash_through(job.old_pos, cap); !result) {
 					return result;
 				}
 			}
-			if (job.copy >= kDirectRead) {
+			if (job.copy >= direct_read) {
 				const std::span<std::byte> into = buffers_.source.subspan(base, length);
 				std::size_t have = 0;
 				if (job.old_pos >= window_begin_ && job.old_pos < window_end_) {
@@ -1027,6 +1027,7 @@ private:
 	BodyStream &body_;
 	const Header &header_;
 	Buffers buffers_;
+	BufferSizes sizes_;
 	bool verify_old_;
 	Hasher hasher_;
 	Hasher old_hasher_;
@@ -1075,7 +1076,8 @@ std::expected<PatchInfo, Error> inspect(PatchReader patch) noexcept
 namespace {
 
 std::expected<void, Error> run_apply(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard,
-				     PatchReader patch, Writer out, const ApplyOptions &options, bool pipelined) noexcept
+				     PatchReader patch, Writer out, const ApplyOptions &options, bool pipelined,
+				     const BufferSizes &sizes) noexcept
 {
 	std::array<std::byte, kHeaderBufferSize> header_buffer{};
 	PatchInput input(patch, header_buffer);
@@ -1110,8 +1112,8 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	const std::uint64_t job_count = (header->control_size / kMinControlEntry) + 1;
 	if (!workspace.allocate(workspace_size) || !patch_buffer.allocate(kPatchBufferSize) ||
 	    !chunk.allocate(header->chunk_size) || !control.allocate(header->control_size) ||
-	    !runs.allocate(header->runs_size) || !source.allocate(header->chunk_size + kOldBufferSize) ||
-	    !out_buffer.allocate(kOutputBufferSize) || !jobs.allocate(job_count) || !order.allocate(job_count)) {
+	    !runs.allocate(header->runs_size) || !source.allocate(header->chunk_size + sizes.old_window) ||
+	    !out_buffer.allocate(sizes.output) || !jobs.allocate(job_count) || !order.allocate(job_count)) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
 	}
 	input.rebind(patch_buffer.span());
@@ -1125,7 +1127,7 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 		return result;
 	}
 	Body body(input, stream);
-	BodyStream body_stream(body, input, control.span(), runs.span());
+	BodyStream body_stream(body, input, control.span(), runs.span(), sizes.slice);
 	if (pipelined) {
 		body_stream.start();
 	}
@@ -1137,7 +1139,7 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 			 .out = out_buffer.span(),
 			 .jobs = jobs.span(),
 			 .order = order.span()},
-			options.verify_old);
+			sizes, options.verify_old);
 	return decoder.run(options);
 }
 
@@ -1146,20 +1148,21 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer out,
 				 const ApplyOptions &options) noexcept
 {
-	return run_apply(old_file, nullptr, nullptr, patch, out, options, false);
+	return run_apply(old_file, nullptr, nullptr, patch, out, options, false, {});
 }
 
-std::expected<void, Error> apply_pipelined(OldReader old_file, PatchReader patch, Writer out,
-					   const ApplyOptions &options) noexcept
+std::expected<void, Error> apply_buffered(OldReader old_file, PatchReader patch, Writer out,
+					  const ApplyOptions &options, bool pipelined, const BufferSizes &sizes) noexcept
 {
-	return run_apply(old_file, nullptr, nullptr, patch, out, options, true);
+	return run_apply(old_file, nullptr, nullptr, patch, out, options, pipelined, sizes);
 }
 
 std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
-					   const ApplyOptions &options, bool pipelined, ReadGuard guard) noexcept
+					   const ApplyOptions &options, bool pipelined, ReadGuard guard,
+					   const BufferSizes &sizes) noexcept
 {
 	SpanOld old_file{old_data};
-	return run_apply(old_reader(old_file), &old_data, guard, patch, out, options, pipelined);
+	return run_apply(old_reader(old_file), &old_data, guard, patch, out, options, pipelined, sizes);
 }
 
 } // namespace weld::detail

@@ -1,3 +1,5 @@
+#include "memory_io.hpp"
+
 #include <weld/weld.hpp>
 
 #include <algorithm>
@@ -5,8 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
 
-// Input: a level byte, the old file's size as two little-endian bytes, the old file, then the new file.
+// Input: a byte for the level and the chunk size, the old file's size as two little-endian bytes, the old file, then
+// the new file.
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size)
 {
 	const std::span<const std::byte> input = std::as_bytes(std::span(data, size));
@@ -18,7 +22,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 		return 0;
 	}
 	constexpr std::array kLevels{1, 3, 9, 19};
-	const int level = kLevels[static_cast<std::size_t>(input[0]) % kLevels.size()];
+	const auto settings = static_cast<std::size_t>(input[0]);
+	const int level = kLevels[settings % kLevels.size()];
 	const std::span<const std::byte> old_data = input.subspan(3, old_size);
 	const std::span<const std::byte> new_data = input.subspan(3 + old_size);
 	const auto patch = weld::diff(old_data, new_data, {.level = level});
@@ -27,6 +32,31 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 	}
 	const auto rebuilt = weld::apply(old_data, *patch);
 	if (!rebuilt || !std::ranges::equal(*rebuilt, new_data)) {
+		__builtin_trap();
+	}
+
+	// Chunks of 64 bytes to 8 KB, checked by the differ through small buffers, cross the applier's boundaries often.
+	const auto chunked = weld::detail::diff(
+		old_data, new_data, {.level = level},
+		{.chunk_size = std::uint64_t{64} << ((settings / kLevels.size()) % 8),
+		 .check_buffers = weld::detail::kSmallBuffers});
+	if (!chunked) {
+		__builtin_trap();
+	}
+	const auto from_chunks = weld::apply(old_data, *chunked);
+	if (!from_chunks || !std::ranges::equal(*from_chunks, new_data)) {
+		__builtin_trap();
+	}
+	weld::detail::SpanOld old_file{old_data};
+	weld::detail::SpanSource source{*chunked};
+	std::vector<std::byte> piped;
+	auto sink = [&](std::span<const std::byte> out) {
+		piped.insert(piped.end(), out.begin(), out.end());
+		return true;
+	};
+	if (!weld::detail::apply_buffered(weld::detail::old_reader(old_file), weld::detail::patch_reader(source),
+					  weld::detail::writer(sink), {}, true, weld::detail::kSmallBuffers) ||
+	    !std::ranges::equal(piped, new_data)) {
 		__builtin_trap();
 	}
 	return 0;

@@ -1,3 +1,4 @@
+#include "memory_io.hpp"
 #include "test_data.hpp"
 
 #include <weld/weld.hpp>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,7 +39,8 @@ void write_file(const std::filesystem::path &path, const Bytes &bytes)
 class DataPairs : public testing::TestWithParam<const char *> {};
 
 // The committed patches pin the exact bytes weld writes, so every compiler and system must agree. Delete a .weld file
-// and run the test to write it again after a deliberate format change.
+// and run the test to write it again after a deliberate format change. The .chunked.weld patches have chunks of 1 KB,
+// so that the fuzz corpus made from them crosses chunk boundaries.
 TEST_P(DataPairs, PatchIsStableAndApplies)
 {
 	const std::filesystem::path folder = WELD_TEST_DATA_DIR;
@@ -46,17 +49,22 @@ TEST_P(DataPairs, PatchIsStableAndApplies)
 	const Bytes new_data = read_file(folder / (name + ".new"));
 	ASSERT_FALSE(new_data.empty());
 
-	const auto patch = weld::diff(old_data, new_data);
-	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
-	const std::filesystem::path committed = folder / (name + ".weld");
-	if (!std::filesystem::exists(committed)) {
-		write_file(committed, *patch);
-		FAIL() << "wrote " << committed.string();
+	for (const bool chunked : {false, true}) {
+		const auto patch = chunked ? weld::detail::diff(old_data, new_data, {},
+									 {.chunk_size = 1024, .check_buffers = std::nullopt})
+					   : weld::diff(old_data, new_data);
+		ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+		const std::filesystem::path committed = folder / (name + (chunked ? ".chunked.weld" : ".weld"));
+		if (!std::filesystem::exists(committed)) {
+			write_file(committed, *patch);
+			ADD_FAILURE() << "wrote " << committed.string();
+			continue;
+		}
+		EXPECT_EQ(*patch, read_file(committed));
+		const auto rebuilt = weld::apply(old_data, read_file(committed));
+		ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
+		EXPECT_EQ(*rebuilt, new_data);
 	}
-	EXPECT_EQ(*patch, read_file(committed));
-	const auto rebuilt = weld::apply(old_data, read_file(committed));
-	ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
-	EXPECT_EQ(*rebuilt, new_data);
 }
 
 INSTANTIATE_TEST_SUITE_P(Committed, DataPairs, testing::Values("random", "sparse", "table", "text"));

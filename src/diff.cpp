@@ -121,7 +121,8 @@ struct Compare {
 };
 
 std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byte> old_data,
-							std::span<const std::byte> new_data, const DiffOptions &options)
+							std::span<const std::byte> new_data, const DiffOptions &options,
+							const DiffLayout &layout)
 {
 	if (options.level < 1 || options.level > ZSTD_maxCLevel()) {
 		return std::unexpected(
@@ -146,7 +147,8 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 		       {.level = options.level,
 			.window_log = options.window_log,
 			.threads = workers.count(),
-			.memory_budget = options.memory_budget});
+			.memory_budget = options.memory_budget,
+			.chunk_size = layout.chunk_size});
 	if (!patch) {
 		return patch;
 	}
@@ -157,8 +159,12 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	check.memory_limit = std::numeric_limits<std::uint64_t>::max();
 	check.verify_old = false;
 	check.stop = options.stop;
-	std::expected<void, Error> applied = apply_in_memory(old_data, patch_reader(source), writer(compare), check,
-							     patch->size() >= kPipelinedPatch);
+	const bool pipelined = patch->size() >= kPipelinedPatch;
+	SpanOld old_file{old_data};
+	std::expected<void, Error> applied =
+		layout.check_buffers ? apply_buffered(old_reader(old_file), patch_reader(source), writer(compare), check,
+						      pipelined, *layout.check_buffers)
+				     : apply_in_memory(old_data, patch_reader(source), writer(compare), check, pipelined);
 	if (!applied) {
 		if (applied.error().code == ErrorCode::kCancelled) {
 			return std::unexpected(std::move(applied.error()));
@@ -170,6 +176,17 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 }
 
 } // namespace
+
+std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old_data,
+						  std::span<const std::byte> new_data, const DiffOptions &options,
+						  const DiffLayout &layout) noexcept
+{
+	try {
+		return make_patch(old_data, new_data, options, layout);
+	} catch (const std::exception &) {
+		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	}
+}
 
 std::expected<void, Error> diff(std::span<const std::byte> old_data, std::span<const std::byte> new_data, Writer out,
 				const DiffOptions &options) noexcept
@@ -191,11 +208,7 @@ namespace weld {
 std::expected<std::vector<std::byte>, Error>
 diff(std::span<const std::byte> old_data, std::span<const std::byte> new_data, const DiffOptions &options) noexcept
 {
-	try {
-		return detail::make_patch(old_data, new_data, options);
-	} catch (const std::exception &) {
-		return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
-	}
+	return detail::diff(old_data, new_data, options, {});
 }
 
 } // namespace weld

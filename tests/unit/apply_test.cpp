@@ -342,9 +342,9 @@ Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 								   weld::detail::writer(write), options, true)
 					     .has_value();
 		} else if (path == Path::kPipelined) {
-			outcome.ok = weld::detail::apply_pipelined(weld::detail::old_reader(old_file),
-								   weld::detail::patch_reader(source),
-								   weld::detail::writer(write), options)
+			outcome.ok = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
+								  weld::detail::patch_reader(source),
+								  weld::detail::writer(write), options, true)
 					     .has_value();
 		} else {
 			outcome.ok = weld::apply(old_file, source, write, options).has_value();
