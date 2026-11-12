@@ -36,6 +36,8 @@ public:
 	bool read(std::uint64_t offset, std::span<std::byte> buffer) noexcept;
 	// "cannot read <path>: <system message>" after a failed read.
 	Error error() const noexcept;
+	// Records a failed read that did not go through read() or read_some().
+	void fail(std::error_code error) noexcept { error_ = error; }
 	std::intptr_t handle() const noexcept { return handle_; }
 
 private:

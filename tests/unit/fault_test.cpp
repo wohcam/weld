@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <weld/weld.hpp>
@@ -9,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -25,6 +27,7 @@ bool fail_close = false;
 bool fail_fstat = false;
 fs::path destination;
 bool folder_flushed_after_rename = false;
+fs::path shrink_after_mapping;
 // NOLINTEND(*-avoid-non-const-global-variables)
 
 } // namespace
@@ -34,6 +37,7 @@ bool folder_flushed_after_rename = false;
 extern "C" int __real_close(int handle);
 extern "C" int __real_fsync(int handle);
 extern "C" int __real_fstat(int handle, struct stat *status);
+extern "C" void *__real_mmap(void *address, std::size_t length, int protection, int flags, int handle, off_t offset);
 
 // Fails the close of a file open for writing, as a network file system does with a deferred write error.
 extern "C" int __wrap_close(int handle)
@@ -68,6 +72,16 @@ extern "C" int __wrap_fstat(int handle, struct stat *status)
 	return __real_fstat(handle, status);
 }
 
+// Truncates the file once it is mapped, so that reading the mapping faults.
+extern "C" void *__wrap_mmap(void *address, std::size_t length, int protection, int flags, int handle, off_t offset)
+{
+	void *view = __real_mmap(address, length, protection, flags, handle, offset);
+	if (!shrink_after_mapping.empty()) {
+		fs::resize_file(shrink_after_mapping, 100);
+	}
+	return view;
+}
+
 // NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
 
 namespace {
@@ -97,6 +111,7 @@ protected:
 		fail_close = false;
 		fail_fstat = false;
 		destination.clear();
+		shrink_after_mapping.clear();
 		fs::remove_all(folder_);
 	}
 
@@ -137,6 +152,25 @@ TEST_F(Faults, FailedFstatKeepsItsError)
 	EXPECT_EQ(info.error().code, weld::ErrorCode::kIo);
 	EXPECT_NE(info.error().detail.find(std::make_error_code(std::errc::io_error).message()), std::string::npos)
 		<< info.error().detail;
+}
+
+// An old file that shrinks under its mapping fails the apply with the old file's path and a system message.
+TEST_F(Faults, ShrunkMappedOldFileNamesTheFile)
+{
+	const weld_test::Bytes old_data = weld_test::random_bytes(1'000'000, 7, 16);
+	write_file(folder_ / "big.bin", old_data);
+	write_file(folder_ / "big-new.bin", weld_test::mutate(old_data, 3));
+	ASSERT_TRUE(weld::diff_file(folder_ / "big.bin", folder_ / "big-new.bin", folder_ / "big.weld").has_value());
+	shrink_after_mapping = folder_ / "big.bin";
+	const auto applied = weld::apply_file(folder_ / "big.bin", folder_ / "big.weld", folder_ / "out.bin", {},
+					      {.map_old = true});
+	shrink_after_mapping.clear();
+	ASSERT_FALSE(applied.has_value());
+	EXPECT_EQ(applied.error().code, weld::ErrorCode::kIo);
+	EXPECT_NE(applied.error().detail.find((folder_ / "big.bin").string()), std::string::npos)
+		<< applied.error().detail;
+	EXPECT_NE(applied.error().detail.find(std::make_error_code(std::errc::io_error).message()), std::string::npos)
+		<< applied.error().detail;
 }
 
 } // namespace
