@@ -17,6 +17,8 @@
   1 MiB or more go to the output straight from their buffers. The window and the output buffer are
   counted in the patch's memory figure. `apply` on spans, and the check `diff` makes of its own
   patch, read the old file in place instead.
+- `apply` hashes the new file a buffer at a time as it goes out, rather than copy by copy and
+  literal by literal.
 - `apply_file`, and `apply` on spans, decompress the patch body on a second thread that works
   ahead of the copies when the patch is 128 KiB or more. The thread writes only into the buffers
   the memory figure already counts; the figure grows by 4 KiB for starting it. `apply` with

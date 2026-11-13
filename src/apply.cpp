@@ -910,7 +910,6 @@ private:
 						return result;
 					}
 					runs.apply(target, others, other_at);
-					hasher_.update(target);
 					if (std::expected<void, Error> result = emit(target); !result) {
 						return result;
 					}
@@ -933,7 +932,6 @@ private:
 				return result;
 			}
 			runs.apply(target, others, other_at);
-			hasher_.update(target);
 			out_fill_ += piece;
 			done += piece;
 		}
@@ -942,7 +940,6 @@ private:
 
 	std::expected<void, Error> write(std::span<const std::byte> data) noexcept
 	{
-		hasher_.update(data);
 		if (data.size() >= buffers_.out.size()) {
 			if (std::expected<void, Error> result = flush(); !result) {
 				return result;
@@ -1018,8 +1015,10 @@ private:
 		return std::unexpected(make_error(ErrorCode::kIo, body_.offset(), "reading the old file failed"));
 	}
 
+	// The new file's hash takes whole buffers: an update per copy or literal costs more than the hashing itself.
 	std::expected<void, Error> emit(std::span<const std::byte> data) noexcept
 	{
+		hasher_.update(data);
 		if (!out_.write(out_.context, data)) {
 			return std::unexpected(
 				make_error(ErrorCode::kIo, body_.offset(), "writing the new file failed"));
