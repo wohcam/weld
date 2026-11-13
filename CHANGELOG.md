@@ -27,6 +27,10 @@
   when the new file is 2 MiB or more and the patch at least 1% of it, so that the writes overlap
   the decoding. The output buffer is split into four slots that the decoder fills while the thread
   writes the others, so the memory figure does not change.
+- On Linux, `apply_file` and `apply` map their buffers of 2 MiB or more on their own and ask for
+  transparent huge pages, which spares them most of the page faults of fresh memory. The buffers
+  keep the sizes the memory figure counts; a huge page is resident whole once touched, so the
+  resident size can come closer to the figure.
 - On Linux the `weld` tool links libstdc++ and libgcc statically, which halves its start.
 - The XXH3-128 hashes of the old and new files run xxHash's AVX2 code where the CPU and the
   system support it, chosen at run time; the hashes are the same either way.

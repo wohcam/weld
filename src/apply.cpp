@@ -1,5 +1,8 @@
 #include <zstd.h>
 
+#ifdef __linux__
+#include "file_system.hpp"
+#endif
 #include "format.hpp"
 #include "memory_io.hpp"
 #include "hash.hpp"
@@ -27,6 +30,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef __linux__
+#include <type_traits>
+#endif
 #endif
 
 namespace weld::detail {
@@ -34,16 +40,44 @@ namespace {
 
 template<class T> class Array {
 public:
-	bool allocate(std::uint64_t count) noexcept
+	Array() = default;
+	Array(const Array &) = delete;
+	Array(Array &&) = delete;
+	Array &operator=(const Array &) = delete;
+	Array &operator=(Array &&) = delete;
+	~Array()
+	{
+#ifdef __linux__
+		if constexpr (std::is_same_v<T, std::byte>) {
+			if (mapped_ != nullptr) {
+				unmap_huge(mapped_, size_);
+			}
+		}
+#endif
+	}
+
+	// A byte array of map_from bytes or more is mapped on its own on Linux where it can be.
+	bool allocate(std::uint64_t count, [[maybe_unused]] std::size_t map_from) noexcept
 	{
 		size_ = static_cast<std::size_t>(count);
+#ifdef __linux__
+		if constexpr (std::is_same_v<T, std::byte>) {
+			if (size_ != 0 && size_ >= map_from) {
+				mapped_ = map_huge(size_);
+				if (mapped_ != nullptr) {
+					return true;
+				}
+			}
+		}
+#endif
 		data_.reset(size_ == 0 ? nullptr : new (std::nothrow) T[size_]);
 		return size_ == 0 || data_ != nullptr;
 	}
-	std::span<T> span() const noexcept { return {data_.get(), size_}; }
+	std::span<T> span() const noexcept { return {mapped_ != nullptr ? mapped_ : data_.get(), size_}; }
 
 private:
 	std::unique_ptr<T[]> data_;
+	T *mapped_ = nullptr;
 	std::size_t size_ = 0;
 };
 
@@ -1308,10 +1342,13 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	Array<Job> jobs;
 	Array<std::uint32_t> order;
 	const std::uint64_t job_count = (header->control_size / kMinControlEntry) + 1;
-	if (!workspace.allocate(workspace_size) || !patch_buffer.allocate(kPatchBufferSize) ||
-	    !chunk.allocate(header->chunk_size) || !control.allocate(header->control_size) ||
-	    !runs.allocate(header->runs_size) || !source.allocate(header->chunk_size + sizes.old_window) ||
-	    !out_buffer.allocate(sizes.output) || !jobs.allocate(job_count) || !order.allocate(job_count)) {
+	const std::size_t map_from = sizes.map_from;
+	if (!workspace.allocate(workspace_size, map_from) || !patch_buffer.allocate(kPatchBufferSize, map_from) ||
+	    !chunk.allocate(header->chunk_size, map_from) || !control.allocate(header->control_size, map_from) ||
+	    !runs.allocate(header->runs_size, map_from) ||
+	    !source.allocate(header->chunk_size + sizes.old_window, map_from) ||
+	    !out_buffer.allocate(sizes.output, map_from) || !jobs.allocate(job_count, map_from) ||
+	    !order.allocate(job_count, map_from)) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
 	}
 	input.rebind(patch_buffer.span());

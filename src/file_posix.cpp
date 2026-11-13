@@ -22,6 +22,7 @@
 #include <exception>
 #include <expected>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -295,6 +296,53 @@ bool guard_mapped_read(std::span<const std::byte> mapped, void (*read)(void *con
 	read(context);
 	guard_jump = nullptr;
 	return true;
+}
+
+namespace {
+
+constexpr std::size_t kHugePage = std::size_t{2} << 20;
+
+#ifdef __SANITIZE_ADDRESS__
+constexpr bool kAddressSanitizer = true;
+#elifdef __has_feature
+constexpr bool kAddressSanitizer = __has_feature(address_sanitizer);
+#else
+constexpr bool kAddressSanitizer = false;
+#endif
+
+std::size_t page_rounded(std::size_t size) noexcept
+{
+	const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+	return (size + page - 1) / page * page;
+}
+
+} // namespace
+
+std::byte *map_huge(std::size_t size) noexcept
+{
+	// AddressSanitizer checks the bounds of heap buffers, not of mappings.
+	if (kAddressSanitizer || size > std::numeric_limits<std::size_t>::max() - (2 * kHugePage)) {
+		return nullptr;
+	}
+	const std::size_t length = page_rounded(size);
+	void *mapped = mmap(nullptr, length + kHugePage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (mapped == MAP_FAILED) {
+		return nullptr;
+	}
+	auto *base = static_cast<std::byte *>(mapped);
+	const std::size_t lead = (kHugePage - (reinterpret_cast<std::uintptr_t>(base) % kHugePage)) % kHugePage;
+	if (lead > 0) {
+		munmap(base, lead);
+	}
+	munmap(base + lead + length, kHugePage - lead);
+	// Without transparent huge pages the call fails and the mapping keeps small pages.
+	madvise(base + lead, length, MADV_HUGEPAGE);
+	return base + lead;
+}
+
+void unmap_huge(std::byte *memory, std::size_t size) noexcept
+{
+	munmap(memory, page_rounded(size));
 }
 #endif
 

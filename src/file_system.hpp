@@ -113,6 +113,11 @@ bool install_read_guard() noexcept;
 // the file was truncated under the mapping. install_read_guard() must have succeeded, and read must not leave
 // anything to destroy when it is cut short.
 bool guard_mapped_read(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept;
+
+// Maps size bytes of zeroed memory on their own, from a 2 MiB boundary and asking for transparent huge pages.
+// Returns nullptr when it cannot, and always under AddressSanitizer; unmap_huge takes the same size back.
+std::byte *map_huge(std::size_t size) noexcept;
+void unmap_huge(std::byte *memory, std::size_t size) noexcept;
 #endif
 
 } // namespace weld::detail

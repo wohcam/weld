@@ -80,6 +80,9 @@ struct BufferSizes {
 	std::size_t output = kOutputBufferSize;
 	// How much the decompressing thread delivers at a time.
 	std::size_t slice = std::size_t{64} << 10;
+	// On Linux, byte buffers of this size or more are mapped on their own with transparent huge pages: a fresh
+	// 4 KiB page can cost more to fault in than the copies through it.
+	std::size_t map_from = std::size_t{2} << 20;
 };
 
 // Small enough that inputs of a few KB, in chunks of 1 KB, cross every boundary of the chunks, windows and slices.

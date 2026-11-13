@@ -123,6 +123,27 @@ TEST(RoundTrip, ManyChunks)
 	expect_round_trip(old_data, new_data, "three megabytes", 3);
 }
 
+TEST(RoundTrip, MappedBuffers)
+{
+	const Bytes old_data = random_bytes(200'000, 81);
+	const Bytes new_data = weld_test::mutate(old_data, 82, 20);
+	const auto patch = weld::diff(old_data, new_data, {.level = 3});
+	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+	const auto chunked = weld::detail::diff(old_data, new_data, {.level = 3},
+						{.chunk_size = 1024, .check_buffers = weld::detail::kSmallBuffers});
+	ASSERT_TRUE(chunked.has_value()) << chunked.error().detail;
+	weld::detail::BufferSizes small = weld::detail::kSmallBuffers;
+	small.map_from = 1;
+	for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+		const auto read = apply_through_reader(old_data, *patch, {}, threads, {.map_from = 1});
+		ASSERT_TRUE(read.has_value()) << read.error().detail;
+		EXPECT_EQ(*read, new_data);
+		const auto small_read = apply_through_reader(old_data, *chunked, {}, threads, small);
+		ASSERT_TRUE(small_read.has_value()) << small_read.error().detail;
+		EXPECT_EQ(*small_read, new_data);
+	}
+}
+
 TEST(RoundTrip, StreamingMatchesMemory)
 {
 	const Bytes old_data = random_bytes(20000, 21);

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <new>
 #include <span>
 
@@ -86,7 +87,8 @@ namespace {
 
 using weld_test::Bytes;
 
-// Every allocation apply makes is counted, freed or not, so the total bounds the peak.
+// Every allocation apply makes is counted, freed or not, so the total bounds the peak. Buffers mapped on their own
+// would bypass operator new, so none is; they are the same sizes.
 TEST(ApplyMemory, AllocationsStayWithinTheHeader)
 {
 	for (const std::size_t size : {0U, 1U, 5000U, 300'000U, 3'000'000U}) {
@@ -107,9 +109,10 @@ TEST(ApplyMemory, AllocationsStayWithinTheHeader)
 			};
 			allocated = 0;
 			counting = true;
-			const auto result = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
-									 weld::detail::patch_reader(source),
-									 weld::detail::writer(sink), {}, threads);
+			const auto result = weld::detail::apply_buffered(
+				weld::detail::old_reader(old_file), weld::detail::patch_reader(source),
+				weld::detail::writer(sink), {}, threads,
+				{.map_from = std::numeric_limits<std::size_t>::max()});
 			counting = false;
 			ASSERT_TRUE(result.has_value()) << result.error().detail;
 			EXPECT_EQ(written, new_data.size());
