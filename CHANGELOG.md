@@ -31,6 +31,8 @@
   transparent huge pages, which spares them most of the page faults of fresh memory. The buffers
   keep the sizes the memory figure counts; a huge page is resident whole once touched, so the
   resident size can come closer to the figure.
+- `apply` on spans reserves its result before it writes it, up to the size of the old file and the
+  patch, instead of growing it as it goes.
 - On Linux the `weld` tool links libstdc++ and libgcc statically, which halves its start.
 - The XXH3-128 hashes of the old and new files run xxHash's AVX2 code where the CPU and the
   system support it, chosen at run time; the hashes are the same either way.

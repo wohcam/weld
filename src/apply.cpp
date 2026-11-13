@@ -1430,6 +1430,16 @@ std::expected<std::vector<std::byte>, Error>
 apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, const ApplyOptions &options) noexcept
 {
 	std::vector<std::byte> result;
+	// Grown as it is written, the result would be copied about twice over. The reservation stops at the size of the
+	// inputs, which the caller holds already, whatever size a patch states.
+	if (const std::expected<PatchInfo, Error> info = inspect(patch); info) {
+		try {
+			result.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(info->new_size,
+											 old_data.size() + patch.size())));
+		} catch (const std::exception &) {
+			return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+		}
+	}
 	bool out_of_memory = false;
 	auto sink = [&](std::span<const std::byte> data) noexcept {
 		try {
