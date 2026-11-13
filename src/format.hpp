@@ -29,7 +29,8 @@ inline constexpr std::size_t kOldBufferSize = std::size_t{1} << 20;
 inline constexpr std::size_t kOutputBufferSize = std::size_t{1} << 20;
 // New bytes per chunk.
 inline constexpr std::uint64_t kChunkSize = std::uint64_t{8} << 20;
-// Covers what the standard library allocates to start the thread that decompresses ahead of the copies.
+// Covers what the standard library allocates to start the threads that decompress ahead of the copies and write
+// behind them.
 inline constexpr std::size_t kThreadAllowance = std::size_t{4} << 10;
 // A control entry is three uleb values, so at least this many bytes; the applier keeps a job of kJobBytes per
 // possible entry while it reads a chunk's copies in old order.

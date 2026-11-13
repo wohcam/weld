@@ -6,6 +6,7 @@
 #include "parallel.hpp"
 #include "suffix_array.hpp"
 #include "test_data.hpp"
+#include "test_threads.hpp"
 
 #include <weld/weld.hpp>
 
@@ -353,9 +354,9 @@ TEST(ApplyErrors, PipelinedErrorOffsetIsFixed)
 		FailingOld old_file{&old_data, kMiB, std::chrono::milliseconds(pause)};
 		weld::detail::SpanSource source{*patch};
 		auto discard = [](std::span<const std::byte>) noexcept { return true; };
-		const auto applied =
-			weld::detail::apply_buffered(weld::detail::old_reader(old_file), weld::detail::patch_reader(source),
-						     weld::detail::writer(discard), {.verify_old = false}, pipelined);
+		const auto applied = weld::detail::apply_buffered(
+			weld::detail::old_reader(old_file), weld::detail::patch_reader(source), weld::detail::writer(discard),
+			{.verify_old = false}, {.decompress = pipelined, .write_from = std::nullopt});
 		if (applied) {
 			ADD_FAILURE() << "applied";
 			return 0;
@@ -370,15 +371,93 @@ TEST(ApplyErrors, PipelinedErrorOffsetIsFixed)
 	EXPECT_LE(first, offset(false, 0));
 }
 
+// A new file that cannot be written from a position on, failing after a pause.
+struct FailingNew {
+	std::uint64_t from = 0;
+	std::chrono::milliseconds pause{0};
+	std::uint64_t written = 0;
+
+	bool operator()(std::span<const std::byte> data)
+	{
+		if (written + data.size() > from) {
+			std::this_thread::sleep_for(pause);
+			return false;
+		}
+		written += data.size();
+		return true;
+	}
+};
+
+// Written on another thread, the last write of the first chunk fails while the decoder goes on into the second
+// chunk's copy from old, which cannot be read. The write is reported, as on one thread, at an offset that does not
+// depend on how far the decoder got.
+TEST(ApplyErrors, FailedWriteComesFirst)
+{
+	constexpr std::size_t kMiB = std::size_t{1} << 20;
+	const Bytes old_data = random_bytes(2 * kMiB, 83);
+	Bytes new_data = random_bytes(3 * kMiB, 84);
+	std::copy_n(old_data.begin(), kMiB + 200'000, new_data.begin());
+	const auto patch =
+		weld::detail::diff(old_data, new_data, {.level = 1}, {.chunk_size = kMiB, .check_buffers = std::nullopt});
+	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+	for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+		std::optional<std::uint64_t> first;
+		for (const int pause : {0, 50, 0}) {
+			FailingOld old_file{&old_data, kMiB + 100'000, std::chrono::milliseconds(0)};
+			weld::detail::SpanSource source{*patch};
+			FailingNew sink{kMiB - 1, std::chrono::milliseconds(pause)};
+			const auto applied = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
+									  weld::detail::patch_reader(source),
+									  weld::detail::writer(sink), {.verify_old = false}, threads);
+			ASSERT_FALSE(applied.has_value());
+			EXPECT_EQ(applied.error().code, ErrorCode::kIo);
+			EXPECT_EQ(applied.error().detail, "writing the new file failed");
+			if (!first) {
+				first = applied.error().offset;
+			}
+			EXPECT_EQ(applied.error().offset, *first) << pause;
+		}
+	}
+}
+
+// A writer slower than the decoder makes the decoder wait for slots and for room to queue, many times over.
+TEST(ApplyWriteBehind, SlowWriterRebuildsTheFile)
+{
+	const Bytes old_data = random_bytes(200'000, 85, 16);
+	const Bytes new_data = weld_test::mutate(old_data, 9, 40);
+	const auto patch = weld::detail::diff(old_data, new_data, {.level = 1},
+					      {.chunk_size = 8192, .check_buffers = weld::detail::kSmallBuffers});
+	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+	for (const bool decompress : {false, true}) {
+		weld::detail::SpanOld old_file{old_data};
+		weld::detail::SpanSource source{*patch};
+		Bytes output;
+		std::size_t calls = 0;
+		auto sink = [&](std::span<const std::byte> data) {
+			if (++calls % 64 == 0) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			output.insert(output.end(), data.begin(), data.end());
+			return true;
+		};
+		const auto applied = weld::detail::apply_buffered(
+			weld::detail::old_reader(old_file), weld::detail::patch_reader(source), weld::detail::writer(sink), {},
+			{.decompress = decompress, .write_from = 0}, weld::detail::kSmallBuffers);
+		ASSERT_TRUE(applied.has_value()) << applied.error().detail;
+		EXPECT_EQ(output, new_data);
+		EXPECT_GT(calls, 64U);
+	}
+}
+
 struct Outcome {
 	bool ok = false;
 	Bytes output;
 };
 
-enum class Path : std::uint8_t { kReader, kInMemory, kPipelined };
+enum class Path : std::uint8_t { kReader, kInMemory, kPipelined, kWriteBehind };
 
-// Applies through a reader, with old in memory and through a reader with decompression on a second thread, which
-// must agree.
+// Applies through a reader, with old in memory, through a reader with decompression on a second thread, and through a
+// reader and small buffers with the writes on a further thread, which must agree.
 Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 {
 	const std::uint64_t new_size = weld::inspect(patch) ? weld::inspect(patch)->new_size : 0;
@@ -394,12 +473,21 @@ Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 		const weld::ApplyOptions options{.verify_old = verify_old};
 		if (path == Path::kInMemory) {
 			outcome.ok = weld::detail::apply_in_memory(old_data, weld::detail::patch_reader(source),
-								   weld::detail::writer(write), options, true)
+								   weld::detail::writer(write), options,
+								   {.decompress = true, .write_from = 0})
 					     .has_value();
 		} else if (path == Path::kPipelined) {
 			outcome.ok = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
 								  weld::detail::patch_reader(source),
-								  weld::detail::writer(write), options, true)
+								  weld::detail::writer(write), options,
+								  {.decompress = true, .write_from = std::nullopt})
+					     .has_value();
+		} else if (path == Path::kWriteBehind) {
+			outcome.ok = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
+								  weld::detail::patch_reader(source),
+								  weld::detail::writer(write), options,
+								  {.decompress = true, .write_from = 0},
+								  weld::detail::kSmallBuffers)
 					     .has_value();
 		} else {
 			outcome.ok = weld::apply(old_file, source, write, options).has_value();
@@ -407,7 +495,7 @@ Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 		return outcome;
 	};
 	const Outcome read = run(Path::kReader);
-	for (const Path path : {Path::kInMemory, Path::kPipelined}) {
+	for (const Path path : {Path::kInMemory, Path::kPipelined, Path::kWriteBehind}) {
 		const Outcome other = run(path);
 		EXPECT_EQ(read.ok, other.ok);
 		if (read.ok && other.ok) {

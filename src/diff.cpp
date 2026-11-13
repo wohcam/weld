@@ -159,12 +159,12 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	check.memory_limit = std::numeric_limits<std::uint64_t>::max();
 	check.verify_old = false;
 	check.stop = options.stop;
-	const bool pipelined = pipelines(patch->size());
+	const ApplyThreads threads = apply_threads(patch->size());
 	SpanOld old_file{old_data};
 	std::expected<void, Error> applied =
 		layout.check_buffers ? apply_buffered(old_reader(old_file), patch_reader(source), writer(compare), check,
-						      pipelined, *layout.check_buffers)
-				     : apply_in_memory(old_data, patch_reader(source), writer(compare), check, pipelined);
+						      threads, *layout.check_buffers)
+				     : apply_in_memory(old_data, patch_reader(source), writer(compare), check, threads);
 	if (!applied) {
 		if (applied.error().code == ErrorCode::kCancelled) {
 			return std::unexpected(std::move(applied.error()));

@@ -435,6 +435,148 @@ private:
 	std::uint64_t data_known_ = 0;
 };
 
+// Writes the new file and takes its hash on a further thread, in the order the pieces are queued. A queued piece's
+// bytes must stay as they are until wait_done() has passed the count queue() returned for it.
+class WriteBehind {
+public:
+	explicit WriteBehind(Writer out) noexcept : out_(out) {}
+	WriteBehind(const WriteBehind &) = delete;
+	WriteBehind(WriteBehind &&) = delete;
+	WriteBehind &operator=(const WriteBehind &) = delete;
+	WriteBehind &operator=(WriteBehind &&) = delete;
+	~WriteBehind() { stop(); }
+
+	bool start() noexcept
+	{
+		try {
+			thread_ = std::thread([this] { run(); });
+			return true;
+		} catch (const std::exception &) {
+			return false;
+		}
+	}
+
+	// Queues data, to be reported at offset if writing it fails.
+	std::uint64_t queue(std::span<const std::byte> data, std::uint64_t offset) noexcept
+	{
+		const std::uint64_t at = queued_.load(std::memory_order_relaxed);
+		if (at >= kPieces) {
+			wait_done(at + 1 - kPieces);
+		}
+		pieces_[at % kPieces] = {.data = data, .offset = offset};
+		queued_.store(at + 1, std::memory_order_seq_cst);
+		if (writer_sleeps_.load(std::memory_order_seq_cst)) {
+			queued_.notify_one();
+		}
+		return at + 1;
+	}
+
+	// Waits until the first count pieces are written.
+	void wait_done(std::uint64_t count) noexcept
+	{
+		for (int spin = 0; spin < kSpins; ++spin) {
+			if (done_.load(std::memory_order_acquire) >= count) {
+				return;
+			}
+			spin_pause();
+		}
+		decoder_sleeps_.store(true, std::memory_order_seq_cst);
+		for (std::uint64_t done = done_.load(std::memory_order_seq_cst); done < count;
+		     done = done_.load(std::memory_order_seq_cst)) {
+			done_.wait(done, std::memory_order_seq_cst);
+		}
+		decoder_sleeps_.store(false, std::memory_order_relaxed);
+	}
+
+	void wait_all() noexcept { wait_done(queued_.load(std::memory_order_relaxed)); }
+	bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+
+	// Writes what is queued and stops the thread; the hash is then complete.
+	std::expected<void, Error> finish() noexcept
+	{
+		stop();
+		if (failed()) {
+			return std::unexpected(make_error(ErrorCode::kIo, failed_at_, "writing the new file failed"));
+		}
+		return {};
+	}
+
+	Hash digest() const noexcept { return hasher_.digest(); }
+
+private:
+	struct Piece {
+		std::span<const std::byte> data;
+		std::uint64_t offset = 0;
+	};
+
+	static constexpr std::uint64_t kPieces = 64;
+	static constexpr int kSpins = 1 << 14;
+
+	void stop() noexcept
+	{
+		if (!thread_.joinable()) {
+			return;
+		}
+		queue({}, 0);
+		thread_.join();
+	}
+
+	void await(std::uint64_t count) noexcept
+	{
+		for (int spin = 0; spin < kSpins; ++spin) {
+			if (queued_.load(std::memory_order_acquire) >= count) {
+				return;
+			}
+			spin_pause();
+		}
+		writer_sleeps_.store(true, std::memory_order_seq_cst);
+		for (std::uint64_t queued = queued_.load(std::memory_order_seq_cst); queued < count;
+		     queued = queued_.load(std::memory_order_seq_cst)) {
+			queued_.wait(queued, std::memory_order_seq_cst);
+		}
+		writer_sleeps_.store(false, std::memory_order_relaxed);
+	}
+
+	// A piece with no data asks the thread to stop. After a failed write the rest are only counted.
+	void run() noexcept
+	{
+		for (std::uint64_t next = 0;; ++next) {
+			await(next + 1);
+			const Piece piece = pieces_[next % kPieces];
+			if (piece.data.data() == nullptr) {
+				return;
+			}
+			if (!failed_.load(std::memory_order_relaxed)) {
+				hasher_.update(piece.data);
+				if (!out_.write(out_.context, piece.data)) {
+					failed_at_ = piece.offset;
+					failed_.store(true, std::memory_order_release);
+				}
+			}
+			done_.store(next + 1, std::memory_order_seq_cst);
+			if (decoder_sleeps_.load(std::memory_order_seq_cst)) {
+				done_.notify_one();
+			}
+		}
+	}
+
+	Writer out_;
+	std::thread thread_;
+	std::array<Piece, kPieces> pieces_{};
+	std::atomic<std::uint64_t> queued_{0};
+	std::atomic<std::uint64_t> done_{0};
+	std::atomic<bool> writer_sleeps_{false};
+	std::atomic<bool> decoder_sleeps_{false};
+	std::atomic<bool> failed_{false};
+	// The thread's own, read by the decoder once the thread has stopped.
+	Hasher hasher_;
+	std::uint64_t failed_at_ = 0;
+};
+
+// With a writer thread, the output buffer is split into this many slots that the decoder fills in turn while the
+// thread writes the others.
+constexpr std::size_t kWriteSlots = 4;
+
 struct Entry {
 	std::uint64_t old_pos = 0;
 	std::uint64_t copy = 0;
@@ -606,23 +748,48 @@ public:
 		std::span<std::uint32_t> order;
 	};
 
-	// memory, when set, holds the whole old file, and copies read it in place, under guard when that is set.
+	// memory, when set, holds the whole old file, and copies read it in place, under guard when that is set. behind,
+	// when set, writes the new file and takes its hash instead of out.
 	Decoder(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard, Writer out,
-		BodyStream &body, const Header &header, const Buffers &buffers, const BufferSizes &sizes,
-		bool verify_old) noexcept
+		WriteBehind *behind, BodyStream &body, const Header &header, const Buffers &buffers,
+		const BufferSizes &sizes, bool verify_old) noexcept
 		: old_(old_file),
 		  memory_(memory),
 		  guard_(guard),
 		  out_(out),
+		  behind_(behind),
 		  body_(body),
 		  header_(header),
 		  buffers_(buffers),
 		  sizes_(sizes),
-		  verify_old_(verify_old)
+		  verify_old_(verify_old),
+		  slots_(behind != nullptr ? kWriteSlots : 1),
+		  slot_size_(buffers.out.size() / slots_)
 	{
 	}
 
+	// A failed write comes first: everything queued precedes what the decoder reached, so on one thread the write
+	// would have failed before any later error was found.
 	std::expected<void, Error> run(const ApplyOptions &options) noexcept
+	{
+		std::expected<void, Error> decoded = decode(options);
+		if (behind_ != nullptr) {
+			if (std::expected<void, Error> written = behind_->finish(); !written) {
+				return written;
+			}
+		}
+		if (!decoded) {
+			return decoded;
+		}
+		if ((behind_ != nullptr ? behind_->digest() : hasher_.digest()) != header_.new_hash) {
+			return std::unexpected(make_error(ErrorCode::kNewMismatch, body_.offset(),
+							  "the new file's hash does not match the patch"));
+		}
+		return {};
+	}
+
+private:
+	std::expected<void, Error> decode(const ApplyOptions &options) noexcept
 	{
 		while (produced_ < header_.new_size) {
 			if (options.stop.stop_requested()) {
@@ -647,14 +814,9 @@ public:
 			return std::unexpected(make_error(ErrorCode::kOldMismatch, body_.offset(),
 							  "the old file's hash does not match the patch"));
 		}
-		if (hasher_.digest() != header_.new_hash) {
-			return std::unexpected(make_error(ErrorCode::kNewMismatch, body_.offset(),
-							  "the new file's hash does not match the patch"));
-		}
 		return {};
 	}
 
-private:
 	std::expected<void, Error> invalid(const char *what) const noexcept
 	{
 		return std::unexpected(make_error(ErrorCode::kInvalidPatch, body_.offset(), what));
@@ -701,6 +863,10 @@ private:
 		const std::span<std::byte> runs_bytes = buffers_.runs.first(static_cast<std::size_t>(runs_length));
 		const std::span<std::byte> data =
 			buffers_.chunk.first(static_cast<std::size_t>(others_length + (length - copied)));
+		// The data, the gathered copies and the back window overwrite what the last chunk queued.
+		if (behind_ != nullptr) {
+			behind_->wait_all();
+		}
 		if (std::expected<void, Error> result = body_.runs_and_data(runs_bytes.size(), data); !result) {
 			return result;
 		}
@@ -720,7 +886,7 @@ private:
 				return result;
 			}
 			for (auto left = static_cast<std::size_t>(job.literal); left > 0;) {
-				const std::size_t piece = std::min(left, buffers_.out.size());
+				const std::size_t piece = std::min(left, slot_size_);
 				if (std::expected<void, Error> result = body_.data(literal_at + piece); !result) {
 					return result;
 				}
@@ -896,14 +1062,14 @@ private:
 							   : buffers_.source.data() + job.source;
 		for (std::uint64_t done = 0; done < job.copy;) {
 			const std::uint64_t left = job.copy - done;
-			if (left >= buffers_.out.size() && memory_ == nullptr) {
+			if (left >= slot_size_ && memory_ == nullptr) {
 				if (std::expected<void, Error> result = flush(); !result) {
 					return result;
 				}
 				std::span<std::byte> rest = buffers_.source.subspan(job.source + static_cast<std::size_t>(done),
 										     static_cast<std::size_t>(left));
 				while (!rest.empty()) {
-					const std::span<std::byte> target = rest.first(std::min(rest.size(), buffers_.out.size()));
+					const std::span<std::byte> target = rest.first(std::min(rest.size(), slot_size_));
 					if (std::expected<void, Error> result =
 						    body_.data(std::min(others.size(), other_at + target.size()));
 					    !result) {
@@ -917,14 +1083,13 @@ private:
 				}
 				return {};
 			}
-			if (out_fill_ == buffers_.out.size()) {
+			if (out_fill_ == slot_size_) {
 				if (std::expected<void, Error> result = flush(); !result) {
 					return result;
 				}
 			}
-			const auto piece =
-				static_cast<std::size_t>(std::min<std::uint64_t>(left, buffers_.out.size() - out_fill_));
-			const std::span<std::byte> target = buffers_.out.subspan(out_fill_, piece);
+			const auto piece = static_cast<std::size_t>(std::min<std::uint64_t>(left, slot_size_ - out_fill_));
+			const std::span<std::byte> target = slot().subspan(out_fill_, piece);
 			if (!copy_from(target.data(), from + done, piece)) {
 				return memory_failed();
 			}
@@ -938,22 +1103,24 @@ private:
 		return {};
 	}
 
+	std::span<std::byte> slot() const noexcept { return buffers_.out.subspan(slot_ * slot_size_, slot_size_); }
+
 	std::expected<void, Error> write(std::span<const std::byte> data) noexcept
 	{
-		if (data.size() >= buffers_.out.size()) {
+		if (data.size() >= slot_size_) {
 			if (std::expected<void, Error> result = flush(); !result) {
 				return result;
 			}
 			return emit(data);
 		}
 		while (!data.empty()) {
-			if (out_fill_ == buffers_.out.size()) {
+			if (out_fill_ == slot_size_) {
 				if (std::expected<void, Error> result = flush(); !result) {
 					return result;
 				}
 			}
-			const std::size_t piece = std::min(data.size(), buffers_.out.size() - out_fill_);
-			std::memcpy(&buffers_.out[out_fill_], data.data(), piece);
+			const std::size_t piece = std::min(data.size(), slot_size_ - out_fill_);
+			std::memcpy(&slot()[out_fill_], data.data(), piece);
 			out_fill_ += piece;
 			data = data.subspan(piece);
 		}
@@ -965,9 +1132,24 @@ private:
 		if (out_fill_ == 0) {
 			return {};
 		}
-		const std::span<const std::byte> pending = buffers_.out.first(out_fill_);
+		const std::span<const std::byte> pending = slot().first(out_fill_);
 		out_fill_ = 0;
-		return emit(pending);
+		if (behind_ == nullptr) {
+			return emit(pending);
+		}
+		slot_free_at_[slot_] = behind_->queue(pending, body_.offset());
+		slot_ = (slot_ + 1) % slots_;
+		behind_->wait_done(slot_free_at_[slot_]);
+		return written();
+	}
+
+	// After a failed write the decoder stops; run() then reports the write.
+	std::expected<void, Error> written() const noexcept
+	{
+		if (behind_->failed()) {
+			return std::unexpected(make_error(ErrorCode::kIo, body_.offset(), "writing the new file failed"));
+		}
+		return {};
 	}
 
 	// Reads of old in memory run under the guard when there is one, since a mapped file can fail to read.
@@ -1018,6 +1200,10 @@ private:
 	// The new file's hash takes whole buffers: an update per copy or literal costs more than the hashing itself.
 	std::expected<void, Error> emit(std::span<const std::byte> data) noexcept
 	{
+		if (behind_ != nullptr) {
+			behind_->queue(data, body_.offset());
+			return written();
+		}
 		hasher_.update(data);
 		if (!out_.write(out_.context, data)) {
 			return std::unexpected(
@@ -1030,11 +1216,17 @@ private:
 	const std::span<const std::byte> *memory_;
 	ReadGuard guard_;
 	Writer out_;
+	WriteBehind *behind_;
 	BodyStream &body_;
 	const Header &header_;
 	Buffers buffers_;
 	BufferSizes sizes_;
 	bool verify_old_;
+	std::size_t slots_;
+	std::size_t slot_size_;
+	std::size_t slot_ = 0;
+	// How many pieces the writer thread must have written before each slot is free again.
+	std::array<std::uint64_t, kWriteSlots> slot_free_at_{};
 	Hasher hasher_;
 	Hasher old_hasher_;
 	std::uint64_t hashed_to_ = 0;
@@ -1082,8 +1274,8 @@ std::expected<PatchInfo, Error> inspect(PatchReader patch) noexcept
 namespace {
 
 std::expected<void, Error> run_apply(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard,
-				     PatchReader patch, Writer out, const ApplyOptions &options, bool pipelined,
-				     const BufferSizes &sizes) noexcept
+				     PatchReader patch, Writer out, const ApplyOptions &options,
+				     const ApplyThreads &threads, const BufferSizes &sizes) noexcept
 {
 	std::array<std::byte, kHeaderBufferSize> header_buffer{};
 	PatchInput input(patch, header_buffer);
@@ -1134,10 +1326,13 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	}
 	Body body(input, stream);
 	BodyStream body_stream(body, input, control.span(), runs.span(), sizes.slice);
-	if (pipelined) {
+	if (threads.decompress) {
 		body_stream.start();
 	}
-	Decoder decoder(old_file, memory, guard, out, body_stream, *header,
+	WriteBehind behind(out);
+	const bool writes_behind = threads.write_from && header->new_size >= *threads.write_from &&
+				   header->new_size <= threads.write_up_to && behind.start();
+	Decoder decoder(old_file, memory, guard, out, writes_behind ? &behind : nullptr, body_stream, *header,
 			{.chunk = chunk.span(),
 			 .control = control.span(),
 			 .runs = runs.span(),
@@ -1154,26 +1349,34 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer out,
 				 const ApplyOptions &options) noexcept
 {
-	return run_apply(old_file, nullptr, nullptr, patch, out, options, false, {});
+	return run_apply(old_file, nullptr, nullptr, patch, out, options, {}, {});
 }
 
-bool pipelines(std::uint64_t patch_size) noexcept
+ApplyThreads apply_threads(std::uint64_t patch_size) noexcept
 {
-	return patch_size >= kPipelinedPatch && hardware_threads() > 1;
+	const unsigned hardware = hardware_threads();
+	ApplyThreads threads{.decompress = patch_size >= kPipelinedPatch && hardware > 1};
+	if (hardware > (threads.decompress ? 2U : 1U)) {
+		threads.write_from = kWriteBehindOutput;
+		threads.write_up_to = patch_size > threads.write_up_to / kWriteBehindRatio ? threads.write_up_to
+											   : patch_size * kWriteBehindRatio;
+	}
+	return threads;
 }
 
 std::expected<void, Error> apply_buffered(OldReader old_file, PatchReader patch, Writer out,
-					  const ApplyOptions &options, bool pipelined, const BufferSizes &sizes) noexcept
+					  const ApplyOptions &options, const ApplyThreads &threads,
+					  const BufferSizes &sizes) noexcept
 {
-	return run_apply(old_file, nullptr, nullptr, patch, out, options, pipelined, sizes);
+	return run_apply(old_file, nullptr, nullptr, patch, out, options, threads, sizes);
 }
 
 std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
-					   const ApplyOptions &options, bool pipelined, ReadGuard guard,
+					   const ApplyOptions &options, const ApplyThreads &threads, ReadGuard guard,
 					   const BufferSizes &sizes) noexcept
 {
 	SpanOld old_file{old_data};
-	return run_apply(old_reader(old_file), &old_data, guard, patch, out, options, pipelined, sizes);
+	return run_apply(old_reader(old_file), &old_data, guard, patch, out, options, threads, sizes);
 }
 
 } // namespace weld::detail
@@ -1203,7 +1406,7 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 	detail::SpanSource source{patch};
 	std::expected<void, Error> applied =
 		detail::apply_in_memory(old_data, detail::patch_reader(source), detail::writer(sink), options,
-					detail::pipelines(patch.size()));
+					detail::apply_threads(patch.size()));
 	if (!applied) {
 		if (out_of_memory) {
 			return std::unexpected(

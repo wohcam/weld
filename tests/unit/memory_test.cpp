@@ -1,5 +1,6 @@
 #include "memory_io.hpp"
 #include "test_data.hpp"
+#include "test_threads.hpp"
 
 #include <weld/weld.hpp>
 
@@ -96,7 +97,7 @@ TEST(ApplyMemory, AllocationsStayWithinTheHeader)
 		const auto info = weld::inspect(*patch);
 		ASSERT_TRUE(info.has_value());
 
-		for (const bool pipelined : {false, true}) {
+		for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
 			weld::detail::SpanOld old_file{old_data};
 			weld::detail::SpanSource source{*patch};
 			std::uint64_t written = 0;
@@ -108,11 +109,13 @@ TEST(ApplyMemory, AllocationsStayWithinTheHeader)
 			counting = true;
 			const auto result = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
 									 weld::detail::patch_reader(source),
-									 weld::detail::writer(sink), {}, pipelined);
+									 weld::detail::writer(sink), {}, threads);
 			counting = false;
 			ASSERT_TRUE(result.has_value()) << result.error().detail;
 			EXPECT_EQ(written, new_data.size());
-			EXPECT_LE(allocated.load(), info->memory) << size << (pipelined ? " pipelined" : "");
+			EXPECT_LE(allocated.load(), info->memory)
+				<< size << (threads.decompress ? " decompressing ahead" : "")
+				<< (threads.write_from ? " writing behind" : "");
 		}
 		EXPECT_LE(info->memory, std::uint64_t{64} << 20) << size;
 	}

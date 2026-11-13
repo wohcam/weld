@@ -14,6 +14,7 @@ import std;
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -47,13 +48,28 @@ struct SpanSource {
 	}
 };
 
-// Patches of fewer bytes are applied on the calling thread alone: a second thread takes about 0.1 ms to start and
+// Patches of fewer bytes are decompressed on the calling thread: a second thread takes about 0.1 ms to start and
 // stop, longer than their bodies take to decompress.
 inline constexpr std::uint64_t kPipelinedPatch = std::uint64_t{128} << 10;
+// A writer thread pays for its start from new files of about 1 to 2 MiB on, and only while the patch is at least
+// 1 / kWriteBehindRatio of the new file. A sparser patch is mostly long copies, which leave the decoder too little to
+// do for the writes to overlap, and its bytes cost more to write from another core than they save.
+inline constexpr std::uint64_t kWriteBehindOutput = std::uint64_t{2} << 20;
+inline constexpr std::uint64_t kWriteBehindRatio = 100;
 
-// Whether to decompress a patch of patch_size bytes on a second thread. Not on one hardware thread, where each side
-// would spin while the other cannot run.
-bool pipelines(std::uint64_t patch_size) noexcept;
+// The threads apply_buffered and apply_in_memory use besides the calling one.
+struct ApplyThreads {
+	// zstd decompression on a second thread that works ahead of the copies; the patch reader then runs there.
+	bool decompress = false;
+	// The new file's writes and hash on a further thread, for new files of write_from to write_up_to bytes; the writer
+	// then runs there.
+	std::optional<std::uint64_t> write_from = std::nullopt;
+	std::uint64_t write_up_to = std::numeric_limits<std::uint64_t>::max();
+};
+
+// The threads for a patch of patch_size bytes: none on one hardware thread, where each side would spin while the
+// other cannot run, and no more than there are hardware threads.
+ApplyThreads apply_threads(std::uint64_t patch_size) noexcept;
 
 // The sizes of the applier's buffers. back_window is at most old_window and output.
 struct BufferSizes {
@@ -69,21 +85,21 @@ struct BufferSizes {
 // Small enough that inputs of a few KB, in chunks of 1 KB, cross every boundary of the chunks, windows and slices.
 inline constexpr BufferSizes kSmallBuffers{.old_window = 4096, .back_window = 256, .output = 1024, .slice = 512};
 
-// apply with the given buffer sizes. Pipelined, zstd decompression runs on a second thread that works ahead of the
-// copies, and the patch reader runs on that thread, so it must not need the calling thread.
+// apply with the given threads and buffer sizes. The patch reader and the writer must not need the calling thread
+// when they run on others.
 std::expected<void, Error> apply_buffered(OldReader old_file, PatchReader patch, Writer out,
-					  const ApplyOptions &options, bool pipelined,
+					  const ApplyOptions &options, const ApplyThreads &threads,
 					  const BufferSizes &sizes = {}) noexcept;
 
 // Runs read(context) and returns false instead of ending the process when read touches a page of mapped, a mapped
 // file, that cannot be read.
 using ReadGuard = bool (*)(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept;
 
-// Applies with the whole old file in memory, which copies then read in place instead of through buffers, pipelined
-// like apply_buffered when asked. When old_data is a mapped file, guard runs every read of it.
+// Applies with the whole old file in memory, which copies then read in place instead of through buffers, on threads
+// like apply_buffered. When old_data is a mapped file, guard runs every read of it.
 std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
-					   const ApplyOptions &options, bool pipelined, ReadGuard guard = nullptr,
-					   const BufferSizes &sizes = {}) noexcept;
+					   const ApplyOptions &options, const ApplyThreads &threads,
+					   ReadGuard guard = nullptr, const BufferSizes &sizes = {}) noexcept;
 
 // How diff lays out and checks a patch.
 struct DiffLayout {

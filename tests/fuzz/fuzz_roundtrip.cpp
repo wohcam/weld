@@ -55,7 +55,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 		return true;
 	};
 	if (!weld::detail::apply_buffered(weld::detail::old_reader(old_file), weld::detail::patch_reader(source),
-					  weld::detail::writer(sink), {}, true, weld::detail::kSmallBuffers) ||
+					  weld::detail::writer(sink), {}, {.decompress = true, .write_from = 0},
+					  weld::detail::kSmallBuffers) ||
 	    !std::ranges::equal(piped, new_data)) {
 		__builtin_trap();
 	}

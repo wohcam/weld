@@ -23,6 +23,10 @@
   ahead of the copies when the patch is 128 KiB or more. The thread writes only into the buffers
   the memory figure already counts; the figure grows by 4 KiB for starting it. `apply` with
   callbacks still calls them all on the calling thread.
+- `apply_file`, and `apply` on spans, write the new file and take its hash on a further thread
+  when the new file is 2 MiB or more and the patch at least 1% of it, so that the writes overlap
+  the decoding. The output buffer is split into four slots that the decoder fills while the thread
+  writes the others, so the memory figure does not change.
 - On Linux the `weld` tool links libstdc++ and libgcc statically, which halves its start.
 - The XXH3-128 hashes of the old and new files run xxHash's AVX2 code where the CPU and the
   system support it, chosen at run time; the hashes are the same either way.

@@ -76,19 +76,20 @@ std::expected<void, Error> check_output(const std::filesystem::path &output, con
 	return {};
 }
 
-// Replaces a generic read or write failure with the system message of the file that failed.
+// Replaces a generic read or write failure with the system message of the file that failed. A failed write comes
+// first: written on another thread, the new file can fail first and the reads go on until the decoder notices.
 Error explain(Error error, const OldFile &old_file, const PatchFile &patch, const NewFile &out) noexcept
 {
 	if (error.code != ErrorCode::kIo) {
 		return error;
 	}
 	const std::uint64_t offset = error.offset;
-	if (old_file.failed) {
+	if (out.failed) {
+		error = out.file->error();
+	} else if (old_file.failed) {
 		error = old_file.file->error();
 	} else if (patch.failed) {
 		error = patch.file->error();
-	} else if (out.failed) {
-		error = out.file->error();
 	}
 	error.offset = offset;
 	return error;
@@ -97,15 +98,15 @@ Error explain(Error error, const OldFile &old_file, const PatchFile &patch, cons
 // Applies through the reader, or with old mapped into memory where that is asked for and supported. Any mapping is
 // gone when this returns, so before the output is renamed.
 std::expected<void, Error> apply_files([[maybe_unused]] InputFile &old_input, OldFile &old_source,
-				       PatchFile &patch_source, NewFile &sink, bool pipelined, const ApplyOptions &options,
-				       [[maybe_unused]] const FileOptions &file_options) noexcept
+				       PatchFile &patch_source, NewFile &sink, const ApplyThreads &threads,
+				       const ApplyOptions &options, [[maybe_unused]] const FileOptions &file_options) noexcept
 {
 #ifdef __linux__
 	if (file_options.map_old && old_input.size() != 0 && old_input.size() <= options.memory_limit &&
 	    install_read_guard()) {
 		if (const std::expected<MappedFile, Error> mapped = MappedFile::open(old_input); mapped) {
 			std::expected<void, Error> applied = apply_in_memory(mapped->bytes(), patch_reader(patch_source),
-									     writer(sink), options, pipelined, guard_mapped_read);
+									     writer(sink), options, threads, guard_mapped_read);
 			// A read of the mapping that fails goes through no file object: the file shrank under it, which a read
 			// through the file reports as an I/O error.
 			if (!applied && applied.error().code == ErrorCode::kIo && !patch_source.failed && !sink.failed) {
@@ -116,7 +117,7 @@ std::expected<void, Error> apply_files([[maybe_unused]] InputFile &old_input, Ol
 		}
 	}
 #endif
-	return apply_buffered(old_reader(old_source), patch_reader(patch_source), writer(sink), options, pipelined);
+	return apply_buffered(old_reader(old_source), patch_reader(patch_source), writer(sink), options, threads);
 }
 
 } // namespace
@@ -163,7 +164,7 @@ std::expected<void, Error> apply_file(const std::filesystem::path &old_file, con
 	detail::NewFile sink{&*output};
 	std::expected<void, Error> applied =
 		detail::apply_files(*old_input, old_source, patch_source, sink,
-				    detail::pipelines(patch_input->size()), options, file_options);
+				    detail::apply_threads(patch_input->size()), options, file_options);
 	if (!applied) {
 		return std::unexpected(detail::explain(std::move(applied.error()), old_source, patch_source, sink));
 	}

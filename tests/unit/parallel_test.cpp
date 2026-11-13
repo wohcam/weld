@@ -76,8 +76,9 @@ TEST(HardwareThreads, FollowTheAffinity)
 			cpu_set_t one{};
 			CPU_SET(static_cast<std::size_t>(cpu < 0 ? 0 : cpu), &one);
 			sched_setaffinity(0, sizeof(one), &one);
+			const weld::detail::ApplyThreads threads = weld::detail::apply_threads(std::uint64_t{1} << 30);
 			const bool confined = weld::detail::hardware_threads() == 1 && weld::detail::thread_count(0) == 1 &&
-					      !weld::detail::pipelines(std::uint64_t{1} << 30);
+					      !threads.decompress && !threads.write_from;
 			_exit(confined ? 0 : 1);
 		},
 		testing::ExitedWithCode(0), "");

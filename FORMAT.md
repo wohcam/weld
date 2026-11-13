@@ -129,9 +129,9 @@ file in old order before it writes the chunk, so it also holds the old bytes the
 `chunk_size`) and a 1 MiB window it reads old through, and a 36-byte record per possible control
 entry (one per 3 bytes of `control_size`). It adds `ZSTD_estimateDStreamSize(2^window_log)`,
 twice `chunk_size`, `control_size`, `runs_size`, `36 * (control_size / 3 + 1)`, a 64 KiB patch
-buffer, the 1 MiB window, a 1 MiB output buffer and 4 KiB for starting a thread that decompresses
-ahead of the copies, reports the total as the patch's memory need, and by default refuses a patch
-that needs more than 64 MiB.
+buffer, the 1 MiB window, a 1 MiB output buffer and 4 KiB for starting the threads that decompress
+ahead of the copies and write behind them, reports the total as the patch's memory need, and by
+default refuses a patch that needs more than 64 MiB.
 
 ## What weld writes
 

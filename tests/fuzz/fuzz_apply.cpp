@@ -81,7 +81,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 		    (!in_memory && in_memory.error().code != result.error().code)) {
 			__builtin_trap();
 		}
-		const auto buffered = [&](bool pipelined, const weld::detail::BufferSizes &sizes) {
+		const auto buffered = [&](const weld::detail::ApplyThreads &threads, const weld::detail::BufferSizes &sizes) {
 			Old old_file{old_data};
 			std::span<const std::byte> again = patch;
 			auto read = reader(again);
@@ -92,15 +92,17 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 			};
 			const auto applied = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
 									  weld::detail::patch_reader(read),
-									  weld::detail::writer(sink), options, pipelined, sizes);
+									  weld::detail::writer(sink), options, threads, sizes);
 			if (applied.has_value() != result.has_value() || (applied && output != streamed) ||
 			    (!applied && applied.error().code != result.error().code)) {
 				__builtin_trap();
 			}
 		};
-		buffered(true, {});
-		buffered(false, weld::detail::kSmallBuffers);
-		buffered(true, weld::detail::kSmallBuffers);
+		buffered({.decompress = true, .write_from = std::nullopt}, {});
+		buffered({.decompress = false, .write_from = std::nullopt}, weld::detail::kSmallBuffers);
+		buffered({.decompress = true, .write_from = std::nullopt}, weld::detail::kSmallBuffers);
+		buffered({.decompress = true, .write_from = 0}, weld::detail::kSmallBuffers);
+		buffered({.decompress = false, .write_from = 0}, {});
 #ifdef __linux__
 		// apply_file's mapped old file: old in a mapping of a memory file, every read of it under the guard.
 		static const int file = memfd_create("fuzz_apply_old", 0);
@@ -120,7 +122,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 			};
 			const auto mapped = weld::detail::apply_in_memory(
 				{static_cast<const std::byte *>(view), old_data.size()}, weld::detail::patch_reader(mapped_read),
-				weld::detail::writer(mapped_sink), options, patch.size() >= weld::detail::kPipelinedPatch,
+				weld::detail::writer(mapped_sink), options,
+				{.decompress = patch.size() >= weld::detail::kPipelinedPatch, .write_from = 0},
 				weld::detail::guard_mapped_read);
 			munmap(view, old_data.size());
 			if (mapped.has_value() != result.has_value() || (mapped && mapped_out != streamed) ||

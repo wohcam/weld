@@ -3,6 +3,7 @@
 #ifdef __linux__
 #include "file_system.hpp"
 #include "memory_io.hpp"
+#include "test_threads.hpp"
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -139,12 +140,12 @@ TEST_F(Files, TruncatedMappedOldFile)
 	ASSERT_TRUE(mapped.has_value());
 	fs::resize_file(folder_ / "big.bin", 1000);
 	for (const bool verify_old : {true, false}) {
-		for (const bool pipelined : {false, true}) {
+		for (const ApplyThreads &threads : weld_test::kEveryThreading) {
 			SpanSource source{*patch};
 			auto discard = [](std::span<const std::byte>) noexcept { return true; };
 			const std::expected<void, weld::Error> applied =
 				apply_in_memory(mapped->bytes(), patch_reader(source), writer(discard),
-						{.verify_old = verify_old}, pipelined, guard_mapped_read);
+						{.verify_old = verify_old}, threads, guard_mapped_read);
 			ASSERT_FALSE(applied.has_value());
 			EXPECT_EQ(applied.error().code, ErrorCode::kIo);
 		}

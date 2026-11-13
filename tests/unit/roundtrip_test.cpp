@@ -2,6 +2,7 @@
 #include "matcher.hpp"
 #include "memory_io.hpp"
 #include "test_data.hpp"
+#include "test_threads.hpp"
 
 #include <weld/weld.hpp>
 
@@ -21,10 +22,11 @@ namespace {
 using weld_test::Bytes;
 using weld_test::random_bytes;
 
-// Applies through a reader, so that the old file is read through the applier's buffers rather than in place;
-// pipelined, zstd decompression runs on a second thread.
+// Applies through a reader, so that the old file is read through the applier's buffers rather than in place, on the
+// threads given.
 std::expected<Bytes, weld::Error> apply_through_reader(const Bytes &old_data, const Bytes &patch,
-						       const weld::ApplyOptions &options = {}, bool pipelined = false,
+						       const weld::ApplyOptions &options = {},
+						       const weld::detail::ApplyThreads &threads = {},
 						       const weld::detail::BufferSizes &sizes = {})
 {
 	struct Old {
@@ -51,7 +53,7 @@ std::expected<Bytes, weld::Error> apply_through_reader(const Bytes &old_data, co
 	};
 	const auto applied = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
 							  weld::detail::patch_reader(read), weld::detail::writer(write),
-							  options, pipelined, sizes);
+							  options, threads, sizes);
 	if (!applied) {
 		return std::unexpected(applied.error());
 	}
@@ -72,8 +74,8 @@ void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::
 	const auto rebuilt = weld::apply(old_data, *patch);
 	ASSERT_TRUE(rebuilt.has_value()) << what << ": " << rebuilt.error().detail;
 	EXPECT_EQ(*rebuilt, new_data) << what;
-	for (const bool pipelined : {false, true}) {
-		const auto read = apply_through_reader(old_data, *patch, {}, pipelined);
+	for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+		const auto read = apply_through_reader(old_data, *patch, {}, threads);
 		ASSERT_TRUE(read.has_value()) << what << ": " << read.error().detail;
 		EXPECT_EQ(*read, new_data) << what;
 	}
@@ -82,8 +84,8 @@ void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::
 	const auto chunked = weld::detail::diff(old_data, new_data, {.level = level},
 						{.chunk_size = 1024, .check_buffers = weld::detail::kSmallBuffers});
 	ASSERT_TRUE(chunked.has_value()) << what << ": " << chunked.error().detail;
-	for (const bool pipelined : {false, true}) {
-		const auto read = apply_through_reader(old_data, *chunked, {}, pipelined, weld::detail::kSmallBuffers);
+	for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+		const auto read = apply_through_reader(old_data, *chunked, {}, threads, weld::detail::kSmallBuffers);
 		ASSERT_TRUE(read.has_value()) << what << ": " << read.error().detail;
 		EXPECT_EQ(*read, new_data) << what;
 	}
@@ -234,8 +236,8 @@ TEST(RoundTrip, BackWindowInEveryChunk)
 	const auto patch = weld::detail::encode(old_data, new_data, copies, {.level = 1, .chunk_size = 64 << 10});
 	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
 	for (const bool verify : {true, false}) {
-		for (const bool pipelined : {false, true}) {
-			const auto rebuilt = apply_through_reader(old_data, *patch, {.verify_old = verify}, pipelined);
+		for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+			const auto rebuilt = apply_through_reader(old_data, *patch, {.verify_old = verify}, threads);
 			ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
 			EXPECT_EQ(*rebuilt, new_data);
 		}
@@ -284,8 +286,8 @@ TEST(RoundTrip, CopiesAwayFromTheWindow)
 	const auto patch = weld::diff(old_data, new_data, {.level = 1});
 	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
 	for (const bool verify : {true, false}) {
-		for (const bool pipelined : {false, true}) {
-			const auto rebuilt = apply_through_reader(old_data, *patch, {.verify_old = verify}, pipelined);
+		for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+			const auto rebuilt = apply_through_reader(old_data, *patch, {.verify_old = verify}, threads);
 			ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
 			EXPECT_EQ(*rebuilt, new_data);
 		}
@@ -296,7 +298,9 @@ TEST(RoundTrip, CopiesAwayFromTheWindow)
 	Bytes changed = old_data;
 	changed[9'500'000] ^= std::byte{1};
 	EXPECT_EQ(apply_through_reader(changed, *patch).error().code, weld::ErrorCode::kOldMismatch);
-	EXPECT_EQ(apply_through_reader(changed, *patch, {}, true).error().code, weld::ErrorCode::kOldMismatch);
+	for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+		EXPECT_EQ(apply_through_reader(changed, *patch, {}, threads).error().code, weld::ErrorCode::kOldMismatch);
+	}
 	EXPECT_EQ(weld::apply(changed, *patch).error().code, weld::ErrorCode::kOldMismatch);
 }
 
