@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -72,7 +73,10 @@ protected:
 	void SetUp() override
 	{
 		const testing::TestInfo *info = testing::UnitTest::GetInstance()->current_test_info();
-		folder_ = fs::path(testing::TempDir()) / (std::string("weld-") + info->name());
+		// ctest runs each test twice, the second time with WELD_TEST_ZSTD_BUILD set, and may run both at once.
+		const char *build = std::getenv("WELD_TEST_ZSTD_BUILD");
+		folder_ = fs::path(testing::TempDir()) /
+			  (std::string("weld-") + info->name() + (build != nullptr ? std::string("-") + build : ""));
 		fs::remove_all(folder_);
 		fs::create_directories(folder_);
 		old_data_ = weld_test::random_bytes(40000, 1, 64);

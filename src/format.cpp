@@ -1,6 +1,5 @@
-#include <zstd.h>
-
 #include "format.hpp"
+#include "zstd_decoder.hpp"
 
 #include <weld/error.hpp>
 #include <weld/patch.hpp>
@@ -202,7 +201,7 @@ std::uint64_t memory_needed(const Header &header) noexcept
 {
 	constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
 	const std::uint64_t jobs = (header.control_size / kMinControlEntry) + 1;
-	std::uint64_t total = ZSTD_estimateDStreamSize(std::size_t{1} << header.window_log);
+	std::uint64_t total = zstd_stream_size(std::size_t{1} << header.window_log);
 	total = saturating_add(total, header.chunk_size);
 	total = saturating_add(total, header.control_size);
 	total = saturating_add(total, header.runs_size);

@@ -1,4 +1,5 @@
 #include "memory_io.hpp"
+#include "zstd_decoder.hpp"
 
 #ifdef __linux__
 #include "file_system.hpp"
@@ -73,8 +74,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 		__builtin_trap();
 	}
 	// The in-memory apply reads old in place instead of through buffers, it and the pipelined apply decompress on a
-	// second thread, and small buffers make small inputs cross the boundaries of the windows and slices; all must come
-	// to the same result.
+	// second thread, small buffers make small inputs cross the boundaries of the windows and slices, and zstd's
+	// decoder has a portable build and a BMI2 one; all must come to the same result.
 	if (compare) {
 		const auto in_memory = weld::apply(old_data, patch, options);
 		if (in_memory.has_value() != result.has_value() || (in_memory && *in_memory != streamed) ||
@@ -103,6 +104,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 		buffered({.decompress = true, .write_from = std::nullopt}, weld::detail::kSmallBuffers);
 		buffered({.decompress = true, .write_from = 0}, weld::detail::kSmallBuffers);
 		buffered({.decompress = false, .write_from = 0}, {});
+		for (const auto build : {weld::detail::ZstdBuild::kPortable, weld::detail::ZstdBuild::kBmi2}) {
+			if (weld::detail::use_zstd_build(build)) {
+				buffered({.decompress = true, .write_from = std::nullopt}, {});
+				buffered({.decompress = false, .write_from = std::nullopt}, weld::detail::kSmallBuffers);
+			}
+		}
+		weld::detail::use_zstd_build(std::nullopt);
 #ifdef __linux__
 		// apply_file's mapped old file: old in a mapping of a memory file, every read of it under the guard.
 		static const int file = memfd_create("fuzz_apply_old", 0);

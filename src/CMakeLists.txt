@@ -4,16 +4,30 @@ find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-add_library(weld STATIC apply.cpp blocks.cpp diff.cpp encoder.cpp file.cpp format.cpp hash.cpp matcher.cpp
-	parallel.cpp suffix_array.cpp version.cpp $<IF:$<PLATFORM_ID:Windows>,file_win.cpp,file_posix.cpp>)
+add_library(weld STATIC apply.cpp blocks.cpp cpu.cpp diff.cpp encoder.cpp file.cpp format.cpp hash.cpp matcher.cpp
+	parallel.cpp suffix_array.cpp version.cpp zstd_decoder.cpp
+	$<IF:$<PLATFORM_ID:Windows>,file_win.cpp,file_posix.cpp>)
 add_library(weld::weld ALIAS weld)
 set_property(SOURCE hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
-	target_sources(weld PRIVATE hash_avx2.cpp)
+	target_sources(weld PRIVATE hash_avx2.cpp zstd_bmi2.cpp)
+	set_property(SOURCE cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_CPU_X86_64=1)
 	set_property(SOURCE hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_HASH_AVX2=1)
 	set_property(SOURCE hash_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
 	set_property(SOURCE hash_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS
 		$<IF:$<STREQUAL:${CMAKE_CXX_COMPILER_FRONTEND_VARIANT},MSVC>,/arch:AVX2,-mavx2>)
+	# MSVC emits BMI2 instructions only under /arch:AVX2, so its build of zstd also needs AVX2 and FMA. On Linux
+	# vcpkg's zstd has its own working BMI2 dispatch, so the second build is there only for tests that choose it.
+	set_property(SOURCE zstd_decoder.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_ZSTD_BMI2=1
+		WELD_ZSTD_BMI2_DEFAULT=$<BOOL:${WIN32}>)
+	if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+		set_property(SOURCE zstd_decoder.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_ZSTD_BMI2_AVX2=1)
+		set_property(SOURCE zstd_bmi2.cpp APPEND PROPERTY COMPILE_OPTIONS /arch:AVX2)
+	else()
+		set_property(SOURCE zstd_bmi2.cpp APPEND PROPERTY COMPILE_OPTIONS -mbmi -mbmi2 -mlzcnt
+			$<IF:$<STREQUAL:${CMAKE_CXX_COMPILER_FRONTEND_VARIANT},MSVC>,/w,-w>)
+	endif()
+	set_source_files_properties(zstd_bmi2.cpp PROPERTIES SKIP_LINTING ON)
 endif()
 target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" FILES
 	"${PROJECT_SOURCE_DIR}/include/weld/config.hpp"

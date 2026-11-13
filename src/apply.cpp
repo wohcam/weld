@@ -7,6 +7,7 @@
 #include "memory_io.hpp"
 #include "hash.hpp"
 #include "parallel.hpp"
+#include "zstd_decoder.hpp"
 
 #include <weld/error.hpp>
 #include <weld/io.hpp>
@@ -86,7 +87,10 @@ using Buffer = Array<std::byte>;
 // The decompressed body, read through a zstd stream from the patch input.
 class Body {
 public:
-	Body(PatchInput &input, ZSTD_DStream *stream) noexcept : input_(input), stream_(stream) {}
+	Body(PatchInput &input, const ZstdDecoder &decoder, ZSTD_DStream *stream) noexcept
+		: input_(input), decoder_(decoder), stream_(stream)
+	{
+	}
 
 	std::expected<void, Error> read(std::span<std::byte> out) noexcept
 	{
@@ -146,7 +150,7 @@ private:
 		const std::span<const std::byte> pending = input_.pending();
 		ZSTD_inBuffer in{pending.data(), pending.size(), 0};
 		const std::size_t before = output.pos;
-		const std::size_t result = ZSTD_decompressStream(stream_, &output, &in);
+		const std::size_t result = decoder_.decompress(stream_, &output, &in);
 		input_.consume(in.pos);
 		if (ZSTD_isError(result) != 0) {
 			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
@@ -163,6 +167,7 @@ private:
 	}
 
 	PatchInput &input_;
+	const ZstdDecoder &decoder_;
 	ZSTD_DStream *stream_;
 	bool done_ = false;
 	std::optional<Error> error_;
@@ -1331,7 +1336,7 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 			make_error(ErrorCode::kLimits, input.offset(), "the patch needs more memory than allowed"));
 	}
 
-	const std::size_t workspace_size = ZSTD_estimateDStreamSize(std::size_t{1} << header->window_log);
+	const std::size_t workspace_size = zstd_stream_size(std::size_t{1} << header->window_log);
 	Buffer workspace;
 	Buffer patch_buffer;
 	Buffer chunk;
@@ -1353,15 +1358,16 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	}
 	input.rebind(patch_buffer.span());
 
-	ZSTD_DStream *stream = ZSTD_initStaticDStream(workspace.span().data(), workspace_size);
-	if (stream == nullptr || ZSTD_isError(ZSTD_DCtx_setParameter(stream, ZSTD_d_windowLogMax,
-								     static_cast<int>(header->window_log))) != 0) {
+	const ZstdDecoder &zstd = zstd_decoder();
+	ZSTD_DStream *stream = zstd.init_static(workspace.span().data(), workspace_size);
+	if (stream == nullptr || ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_windowLogMax,
+								 static_cast<int>(header->window_log))) != 0) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "zstd could not start"));
 	}
 	if (std::expected<void, Error> result = check_frame(input, *header); !result) {
 		return result;
 	}
-	Body body(input, stream);
+	Body body(input, zstd, stream);
 	BodyStream body_stream(body, input, control.span(), runs.span(), sizes.slice);
 	if (threads.decompress) {
 		body_stream.start();

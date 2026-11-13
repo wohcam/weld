@@ -16,5 +16,6 @@
 !/include/
 !/src/
 !/tests/
+!/third_party/
 !/tools/
 !/vcpkg.json

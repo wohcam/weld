@@ -1,5 +1,8 @@
 add_executable(weld_unit_tests apply_test.cpp blocks_test.cpp data_test.cpp encoder_test.cpp file_test.cpp hash_test.cpp
-	matcher_test.cpp parallel_test.cpp roundtrip_test.cpp smoke_test.cpp suffix_array_test.cpp)
+	matcher_test.cpp parallel_test.cpp roundtrip_test.cpp smoke_test.cpp suffix_array_test.cpp zstd_decoder_test.cpp)
+set_property(SOURCE zstd_decoder_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS _CRT_SECURE_NO_WARNINGS
+	ZSTD_STATIC_LINKING_ONLY)
+set_property(SOURCE file_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS _CRT_SECURE_NO_WARNINGS)
 target_include_directories(weld_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(weld_unit_tests PRIVATE weld::weld zstd::libzstd GTest::gmock GTest::gtest_main)
 target_compile_definitions(weld_unit_tests PRIVATE WELD_TEST_VERSION="${PROJECT_VERSION}"
@@ -7,6 +10,14 @@ target_compile_definitions(weld_unit_tests PRIVATE WELD_TEST_VERSION="${PROJECT_
 set_target_properties(weld_unit_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 weld_target_defaults(weld_unit_tests)
 gtest_discover_tests(weld_unit_tests DISCOVERY_MODE PRE_TEST PROPERTIES ${weld_test_properties})
+# The tests that apply patches, again through the build of zstd's decoder that this system does not pick by default.
+set(other_zstd bmi2)
+if(WIN32)
+	set(other_zstd portable)
+endif()
+gtest_discover_tests(weld_unit_tests DISCOVERY_MODE PRE_TEST TEST_SUFFIX ".other_zstd"
+	TEST_FILTER "Apply*:RoundTrip.*:*DataPairs.*:Files.*:ZstdDecoder.*"
+	PROPERTIES ${weld_test_properties} ENVIRONMENT_MODIFICATION "WELD_TEST_ZSTD_BUILD=set:${other_zstd}")
 
 # Replaces the global allocation functions to count what apply allocates, which sanitizer runtimes also replace.
 if(NOT (WELD_SANITIZERS OR WELD_FUZZ))
