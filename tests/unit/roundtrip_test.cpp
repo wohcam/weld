@@ -74,20 +74,27 @@ void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::
 	const auto rebuilt = weld::apply(old_data, *patch);
 	ASSERT_TRUE(rebuilt.has_value()) << what << ": " << rebuilt.error().detail;
 	EXPECT_EQ(*rebuilt, new_data) << what;
-	for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
-		const auto read = apply_through_reader(old_data, *patch, {}, threads);
-		ASSERT_TRUE(read.has_value()) << what << ": " << read.error().detail;
-		EXPECT_EQ(*read, new_data) << what;
+	for (const std::uint64_t stream_percent : {std::uint64_t{0}, weld::detail::BufferSizes{}.stream_percent,
+						   weld::detail::kSmallStreamed.stream_percent}) {
+		for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+			const auto read =
+				apply_through_reader(old_data, *patch, {}, threads, {.stream_percent = stream_percent});
+			ASSERT_TRUE(read.has_value()) << what << ": " << read.error().detail;
+			EXPECT_EQ(*read, new_data) << what;
+		}
 	}
 
 	// Small chunks and buffers, checked through them, so that the input crosses their boundaries many times.
 	const auto chunked = weld::detail::diff(old_data, new_data, {.level = level},
 						{.chunk_size = 1024, .check_buffers = weld::detail::kSmallBuffers});
 	ASSERT_TRUE(chunked.has_value()) << what << ": " << chunked.error().detail;
-	for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
-		const auto read = apply_through_reader(old_data, *chunked, {}, threads, weld::detail::kSmallBuffers);
-		ASSERT_TRUE(read.has_value()) << what << ": " << read.error().detail;
-		EXPECT_EQ(*read, new_data) << what;
+	for (const weld::detail::BufferSizes &sizes :
+	     {weld::detail::kSmallBuffers, weld::detail::kSmallGathered, weld::detail::kSmallStreamed}) {
+		for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+			const auto read = apply_through_reader(old_data, *chunked, {}, threads, sizes);
+			ASSERT_TRUE(read.has_value()) << what << ": " << read.error().detail;
+			EXPECT_EQ(*read, new_data) << what;
+		}
 	}
 	const auto in_memory = weld::apply(old_data, *chunked);
 	ASSERT_TRUE(in_memory.has_value()) << what << ": " << in_memory.error().detail;
@@ -256,9 +263,49 @@ TEST(RoundTrip, BackWindowInEveryChunk)
 	}
 	const auto patch = weld::detail::encode(old_data, new_data, copies, {.level = 1, .chunk_size = 64 << 10});
 	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
-	for (const bool verify : {true, false}) {
+	for (const std::uint64_t stream_percent : {std::uint64_t{0}, weld::detail::kSmallStreamed.stream_percent}) {
+		for (const bool verify : {true, false}) {
+			for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+				const auto rebuilt = apply_through_reader(old_data, *patch, {.verify_old = verify},
+									  threads, {.stream_percent = stream_percent});
+				ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
+				EXPECT_EQ(*rebuilt, new_data);
+			}
+		}
+	}
+}
+
+// Chunks whose copies keep to old order, which stream, between chunks of short copies in reverse old order, which
+// gather: the back window moves between the output and source buffers and must be reloaded each time.
+TEST(RoundTrip, StreamedAndGatheredChunks)
+{
+	constexpr std::size_t kChunk = 64 << 10;
+	const Bytes old_data = random_bytes(3'000'000, 73);
+	Bytes new_data;
+	std::vector<weld::detail::Copy> copies;
+	const auto take = [&](std::size_t at, std::size_t length) {
+		copies.push_back({.new_pos = new_data.size(), .old_pos = at, .length = length});
+		new_data.insert(new_data.end(), old_data.begin() + static_cast<std::ptrdiff_t>(at),
+				old_data.begin() + static_cast<std::ptrdiff_t>(at + length));
+	};
+	for (std::size_t chunk = 0; chunk < 24; ++chunk) {
+		if (chunk % 2 == 0) {
+			for (std::size_t piece = 0; piece < 4; ++piece) {
+				take(1'000'000 + (chunk * kChunk) + (piece * (kChunk / 4)), kChunk / 4);
+			}
+		} else {
+			for (std::size_t piece = 64; piece > 0; --piece) {
+				take((piece * 40'000) + (chunk * 7), kChunk / 64);
+			}
+		}
+	}
+	const auto patch = weld::detail::encode(old_data, new_data, copies, {.level = 1, .chunk_size = kChunk});
+	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+	for (const std::uint64_t stream_percent : {std::uint64_t{0}, weld::detail::BufferSizes{}.stream_percent,
+						   weld::detail::kSmallStreamed.stream_percent}) {
 		for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
-			const auto rebuilt = apply_through_reader(old_data, *patch, {.verify_old = verify}, threads);
+			const auto rebuilt =
+				apply_through_reader(old_data, *patch, {}, threads, {.stream_percent = stream_percent});
 			ASSERT_TRUE(rebuilt.has_value()) << rebuilt.error().detail;
 			EXPECT_EQ(*rebuilt, new_data);
 		}

@@ -454,10 +454,11 @@ struct Outcome {
 	Bytes output;
 };
 
-enum class Path : std::uint8_t { kReader, kInMemory, kPipelined, kWriteBehind };
+enum class Path : std::uint8_t { kReader, kInMemory, kPipelined, kWriteBehind, kStreamed };
 
-// Applies through a reader, with old in memory, through a reader with decompression on a second thread, and through a
-// reader and small buffers with the writes on a further thread, which must agree.
+// Applies through a reader, with old in memory, through a reader with decompression on a second thread, through a
+// reader and small buffers with the writes on a further thread, and through a reader and small buffers that stream
+// the copies, which must agree.
 Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 {
 	const std::uint64_t new_size = weld::inspect(patch) ? weld::inspect(patch)->new_size : 0;
@@ -482,12 +483,13 @@ Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 								  weld::detail::writer(write), options,
 								  {.decompress = true, .write_from = std::nullopt})
 					     .has_value();
-		} else if (path == Path::kWriteBehind) {
+		} else if (path == Path::kWriteBehind || path == Path::kStreamed) {
 			outcome.ok = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
 								  weld::detail::patch_reader(source),
 								  weld::detail::writer(write), options,
 								  {.decompress = true, .write_from = 0},
-								  weld::detail::kSmallBuffers)
+								  path == Path::kStreamed ? weld::detail::kSmallStreamed
+											  : weld::detail::kSmallBuffers)
 					     .has_value();
 		} else {
 			outcome.ok = weld::apply(old_file, source, write, options).has_value();
@@ -495,7 +497,7 @@ Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 		return outcome;
 	};
 	const Outcome read = run(Path::kReader);
-	for (const Path path : {Path::kInMemory, Path::kPipelined, Path::kWriteBehind}) {
+	for (const Path path : {Path::kInMemory, Path::kPipelined, Path::kWriteBehind, Path::kStreamed}) {
 		const Outcome other = run(path);
 		EXPECT_EQ(read.ok, other.ok);
 		if (read.ok && other.ok) {

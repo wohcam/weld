@@ -124,7 +124,7 @@ wrote is to be discarded.
 An applier can know everything it must hold from the header alone, and refuse a patch before it
 allocates: the zstd decoder for a `2^window_log` window; one chunk's `others` and `literals`, at
 most `chunk_size` bytes; one `control` area of `control_size` bytes and one `runs` area of
-`runs_size` bytes; plus whatever it needs of its own. weld reads a chunk's copies from the old
+`runs_size` bytes; plus whatever it needs of its own. weld may read a chunk's copies from the old
 file in old order before it writes the chunk, so it also holds the old bytes they cover (at most
 `chunk_size`) and a 1 MiB window it reads old through, and a 36-byte record per possible control
 entry (one per 3 bytes of `control_size`). It adds `ZSTD_estimateDStreamSize(2^window_log)`,

@@ -23,6 +23,10 @@
   patch, read the old file in place instead.
 - `apply` hashes the new file a buffer at a time as it goes out, rather than copy by copy and
   literal by literal.
+- `apply_file`, and `apply` with an old-file reader, read a chunk's copies from the old file as
+  they are applied instead of gathering them first, when that reads at most a quarter more of the
+  old file: the buffer the copies are gathered in then stays untouched but for its first 64 KiB,
+  and short copies are not copied through it.
 - `apply_file`, and `apply` on spans, decompress the patch body on a second thread that works
   ahead of the copies when the patch is 128 KiB or more. The thread writes only into the buffers
   the memory figure already counts; the figure grows by 4 KiB for starting it. `apply` with

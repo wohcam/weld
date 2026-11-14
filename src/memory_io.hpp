@@ -83,10 +83,24 @@ struct BufferSizes {
 	// On Linux, byte buffers of this size or more are mapped on their own with transparent huge pages: a fresh
 	// 4 KiB page can cost more to fault in than the copies through it.
 	std::size_t map_from = std::size_t{2} << 20;
+	// A chunk's copies are read as they are applied, in the order they come, when that reads at most this percentage
+	// of the old bytes that gathering them in old order first would read; 0 always gathers.
+	std::uint64_t stream_percent = 125;
 };
 
 // Small enough that inputs of a few KB, in chunks of 1 KB, cross every boundary of the chunks, windows and slices.
 inline constexpr BufferSizes kSmallBuffers{.old_window = 4096, .back_window = 256, .output = 1024, .slice = 512};
+// kSmallBuffers that gather every chunk, and that stream every chunk short of reading ten thousand times as much.
+inline constexpr BufferSizes kSmallGathered{.old_window = 4096,
+					    .back_window = 256,
+					    .output = 1024,
+					    .slice = 512,
+					    .stream_percent = 0};
+inline constexpr BufferSizes kSmallStreamed{.old_window = 4096,
+					    .back_window = 256,
+					    .output = 1024,
+					    .slice = 512,
+					    .stream_percent = 1'000'000};
 
 // apply with the given threads and buffer sizes. The patch reader and the writer must not need the calling thread
 // when they run on others.

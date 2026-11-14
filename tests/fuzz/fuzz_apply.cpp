@@ -74,8 +74,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 		__builtin_trap();
 	}
 	// The in-memory apply reads old in place instead of through buffers, it and the pipelined apply decompress on a
-	// second thread, small buffers make small inputs cross the boundaries of the windows and slices, and zstd's
-	// decoder has a portable build and a BMI2 one; all must come to the same result.
+	// second thread, small buffers make small inputs cross the boundaries of the windows and slices, a chunk's copies
+	// are gathered or streamed, and zstd's decoder has a portable build and a BMI2 one; all must come to the same
+	// result.
 	if (compare) {
 		const auto in_memory = weld::apply(old_data, patch, options);
 		if (in_memory.has_value() != result.has_value() || (in_memory && *in_memory != streamed) ||
@@ -104,6 +105,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 		buffered({.decompress = true, .write_from = std::nullopt}, weld::detail::kSmallBuffers);
 		buffered({.decompress = true, .write_from = 0}, weld::detail::kSmallBuffers);
 		buffered({.decompress = false, .write_from = 0}, {});
+		buffered({.decompress = false, .write_from = std::nullopt}, weld::detail::kSmallGathered);
+		buffered({.decompress = true, .write_from = 0}, weld::detail::kSmallStreamed);
+		buffered({.decompress = false, .write_from = std::nullopt},
+			 {.stream_percent = weld::detail::kSmallStreamed.stream_percent});
 		for (const auto build : {weld::detail::ZstdBuild::kPortable, weld::detail::ZstdBuild::kBmi2}) {
 			if (weld::detail::use_zstd_build(build)) {
 				buffered({.decompress = true, .write_from = std::nullopt}, {});

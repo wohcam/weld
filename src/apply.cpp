@@ -23,10 +23,12 @@
 #include <cstring>
 #include <exception>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <thread>
 #include <utility>
@@ -913,15 +915,26 @@ private:
 		if (!runs.check(copied, others_length)) {
 			return invalid("a chunk's zero runs do not match its copies");
 		}
-		if (std::expected<void, Error> result = gather(count); !result) {
-			return result;
+		if (memory_ == nullptr) {
+			// The back window lies in a buffer the previous chunk wrote over.
+			back_begin_ = 0;
+			back_end_ = 0;
+			const std::span<const std::uint32_t> order = old_order(count);
+			streaming_ = streams(count, order);
+			if (!streaming_) {
+				if (std::expected<void, Error> result = gather(order); !result) {
+					return result;
+				}
+			}
 		}
 
 		const std::span<const std::byte> others = data.first(static_cast<std::size_t>(others_length));
 		std::size_t other_at = 0;
 		auto literal_at = static_cast<std::size_t>(others_length);
 		for (const Job &job : buffers_.jobs.first(count)) {
-			if (std::expected<void, Error> result = copy(job, runs, others, other_at); !result) {
+			if (std::expected<void, Error> result = streaming_ ? stream(job, runs, others, other_at)
+									   : copy(job, runs, others, other_at);
+			    !result) {
 				return result;
 			}
 			for (auto left = static_cast<std::size_t>(job.literal); left > 0;) {
@@ -987,9 +1000,13 @@ private:
 		return {};
 	}
 
-	// The output buffer is empty while a chunk's copies are gathered, so its start serves as a second, short window
-	// for copies that lie away from the frontier.
-	std::span<std::byte> back_window() const noexcept { return buffers_.out.first(sizes_.back_window); }
+	// The output buffer is empty while a chunk's copies are gathered, and the source buffer unused while they are
+	// streamed, so the start of the one not in use serves as a second, short window for copies that lie away from the
+	// frontier.
+	std::span<std::byte> back_window() const noexcept
+	{
+		return (streaming_ ? buffers_.source : buffers_.out).first(sizes_.back_window);
+	}
 
 	std::expected<void, Error> load_back_window(std::uint64_t position) noexcept
 	{
@@ -1012,25 +1029,102 @@ private:
 		       job.copy >= sizes_.old_window;
 	}
 
-	// Reads the old bytes of the chunk's copies in old order. A window moves forward through old, feeding the old
-	// hash in order, so old is read once as long as the chunks' copies keep to old order. A copy as long as the
-	// back window or longer is read straight into the source buffer, a shorter one is taken from the window, and a
-	// copy that lies away from the window, behind it or far ahead, is served from the back window so that the few
-	// references a chunk makes elsewhere do not drag the window and the hash about.
-	std::expected<void, Error> gather(std::size_t count) noexcept
+	std::span<const std::uint32_t> old_order(std::size_t count) const noexcept
 	{
-		const std::uint64_t direct_read = sizes_.back_window;
-		if (memory_ != nullptr) {
-			return {};
-		}
-		// The back window is the start of the output buffer, which the previous chunk wrote over.
-		back_begin_ = 0;
-		back_end_ = 0;
 		const std::span<std::uint32_t> order = buffers_.order.first(count);
 		for (std::size_t i = 0; i < count; ++i) {
 			order[i] = static_cast<std::uint32_t>(i);
 		}
 		std::ranges::sort(order, {}, [&](std::uint32_t i) { return buffers_.jobs[i].old_pos; });
+		return order;
+	}
+
+	// Streaming reads each copy as it is applied, which leaves most of the source buffer, whose pages can cost more
+	// to touch the first time than the copies through them, untouched; in the order the copies come it may read more
+	// of old. Its back window takes the start of the source buffer, clear of the window.
+	bool streams(std::size_t count, std::span<const std::uint32_t> order) const noexcept
+	{
+		if (sizes_.stream_percent == 0 || header_.chunk_size < sizes_.back_window) {
+			return false;
+		}
+		constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+		const std::uint64_t gathered = old_bytes_read(order, kMax);
+		const std::uint64_t percent = sizes_.stream_percent;
+		const std::uint64_t limit = percent != 0 && gathered > kMax / percent ? kMax : gathered * percent / 100;
+		return old_bytes_read(std::views::iota(std::uint32_t{0}, static_cast<std::uint32_t>(count)), limit) <=
+		       limit;
+	}
+
+	// The bytes of old that gather() or stream() would read for the copies in this order; it stops past limit.
+	template<class Order> std::uint64_t old_bytes_read(const Order &order, std::uint64_t limit) const noexcept
+	{
+		std::uint64_t window_begin = window_begin_;
+		std::uint64_t window_end = window_end_;
+		std::uint64_t frontier = frontier_;
+		std::uint64_t hashed_to = hashed_to_;
+		std::uint64_t back_begin = 0;
+		std::uint64_t back_end = 0;
+		bool started = started_;
+		std::uint64_t total = 0;
+		const auto load_window = [&](std::uint64_t position, std::uint64_t cap) {
+			const std::uint64_t length = std::min<std::uint64_t>(sizes_.old_window, cap - position);
+			total += length;
+			window_begin = position;
+			window_end = position + length;
+			frontier = std::max(frontier, window_end);
+			if (verify_old_ && hashed_to >= window_begin && hashed_to < window_end) {
+				hashed_to = window_end;
+			}
+		};
+		for (const std::uint32_t index : order) {
+			const Job &job = buffers_.jobs[index];
+			if (total > limit) {
+				break;
+			}
+			if (job.copy == 0) {
+				continue;
+			}
+			const std::uint64_t end = job.old_pos + job.copy;
+			const bool near =
+				!started ||
+				(job.old_pos >= window_begin && job.old_pos <= frontier + sizes_.old_window) ||
+				job.copy >= sizes_.old_window;
+			const bool direct = job.copy >= sizes_.back_window;
+			started = true;
+			while (near && verify_old_ && hashed_to < job.old_pos) {
+				load_window(hashed_to, direct ? job.old_pos : header_.old_size);
+			}
+			if (direct) {
+				const bool overlaps = job.old_pos >= window_begin && job.old_pos < window_end;
+				total += job.copy - (overlaps ? std::min(window_end - job.old_pos, job.copy) : 0);
+				if (near) {
+					frontier = std::max(frontier, end);
+				}
+				if (verify_old_ && hashed_to >= job.old_pos && hashed_to < end) {
+					hashed_to = end;
+				}
+			} else if (job.old_pos < window_begin || end > window_end) {
+				if (near) {
+					load_window(job.old_pos, header_.old_size);
+				} else if (job.old_pos < back_begin || end > back_end) {
+					back_begin = job.old_pos;
+					back_end =
+						job.old_pos + std::min<std::uint64_t>(sizes_.back_window,
+										      header_.old_size - job.old_pos);
+					total += back_end - back_begin;
+				}
+			}
+		}
+		return total;
+	}
+
+	// Reads the old bytes of the chunk's copies in old order. A window moves forward through old, feeding the old
+	// hash in order, so old is read once as long as the chunks' copies keep to old order. A copy as long as the
+	// back window or longer is read straight into the source buffer, a shorter one is taken from the window, and a
+	// copy that lies away from the window, behind it or far ahead, is served from the back window so that the few
+	// references a chunk makes elsewhere do not drag the window and the hash about.
+	std::expected<void, Error> gather(std::span<const std::uint32_t> order) noexcept
+	{
 		std::size_t base = 0;
 		for (const std::uint32_t index : order) {
 			Job &job = buffers_.jobs[index];
@@ -1038,58 +1132,135 @@ private:
 				continue;
 			}
 			job.source = base;
-			const std::uint64_t end = job.old_pos + job.copy;
 			const auto length = static_cast<std::size_t>(job.copy);
-			const bool near = in_line(job);
-			started_ = true;
-			if (near) {
-				const std::uint64_t cap = job.copy >= direct_read ? job.old_pos : header_.old_size;
-				if (std::expected<void, Error> result = hash_through(job.old_pos, cap); !result) {
-					return result;
-				}
+			std::expected<bool, Error> near = approach(job);
+			if (!near) {
+				return std::unexpected(std::move(near.error()));
 			}
-			if (job.copy >= direct_read) {
-				const std::span<std::byte> into = buffers_.source.subspan(base, length);
-				std::size_t have = 0;
-				if (job.old_pos >= window_begin_ && job.old_pos < window_end_) {
-					have = static_cast<std::size_t>(
-						std::min<std::uint64_t>(window_end_ - job.old_pos, job.copy));
-					std::memcpy(into.data(), &window()[static_cast<std::size_t>(job.old_pos - window_begin_)],
-						    have);
-				}
-				if (have < length) {
-					if (std::expected<void, Error> result =
-						    read_old(job.old_pos + have, into.subspan(have));
-					    !result) {
-						return result;
-					}
-				}
-				if (near) {
-					frontier_ = std::max(frontier_, end);
-				}
-				if (verify_old_ && hashed_to_ >= job.old_pos && hashed_to_ < end) {
-					old_hasher_.update(into.subspan(static_cast<std::size_t>(hashed_to_ - job.old_pos)));
-					hashed_to_ = end;
-				}
-			} else if (job.old_pos >= window_begin_ && end <= window_end_) {
-				std::memcpy(&buffers_.source[base],
-					    &window()[static_cast<std::size_t>(job.old_pos - window_begin_)], length);
-			} else if (near) {
-				if (std::expected<void, Error> result = load_window(job.old_pos, header_.old_size); !result) {
+			if (job.copy >= sizes_.back_window) {
+				if (std::expected<void, Error> result =
+					    read_direct(job.old_pos, buffers_.source.subspan(base, length));
+				    !result) {
 					return result;
 				}
-				std::memcpy(&buffers_.source[base],
-					    &window()[static_cast<std::size_t>(job.old_pos - window_begin_)], length);
-			} else {
-				if (job.old_pos < back_begin_ || end > back_end_) {
-					if (std::expected<void, Error> result = load_back_window(job.old_pos); !result) {
-						return result;
-					}
+				if (*near) {
+					frontier_ = std::max(frontier_, job.old_pos + job.copy);
 				}
-				std::memcpy(&buffers_.source[base],
-					    &back_window()[static_cast<std::size_t>(job.old_pos - back_begin_)], length);
+			} else {
+				std::expected<const std::byte *, Error> from = place(job, *near);
+				if (!from) {
+					return std::unexpected(std::move(from.error()));
+				}
+				std::memcpy(&buffers_.source[base], *from, length);
 			}
 			base += length;
+		}
+		return {};
+	}
+
+	std::expected<void, Error> stream(const Job &job, Runs &runs, std::span<const std::byte> others,
+					  std::size_t &other_at) noexcept
+	{
+		if (job.copy == 0) {
+			return {};
+		}
+		std::expected<bool, Error> near = approach(job);
+		if (!near) {
+			return std::unexpected(std::move(near.error()));
+		}
+		const bool direct = job.copy >= sizes_.back_window;
+		const std::byte *from = nullptr;
+		if (!direct) {
+			std::expected<const std::byte *, Error> placed = place(job, *near);
+			if (!placed) {
+				return std::unexpected(std::move(placed.error()));
+			}
+			from = *placed;
+		}
+		for (std::uint64_t done = 0; done < job.copy;) {
+			if (out_fill_ == slot_size_) {
+				if (std::expected<void, Error> result = flush(); !result) {
+					return result;
+				}
+			}
+			const auto piece = static_cast<std::size_t>(
+				std::min<std::uint64_t>(job.copy - done, slot_size_ - out_fill_));
+			const std::span<std::byte> target = slot().subspan(out_fill_, piece);
+			if (direct) {
+				if (std::expected<void, Error> result = read_direct(job.old_pos + done, target);
+				    !result) {
+					return result;
+				}
+			} else {
+				std::memcpy(target.data(), from + done, piece);
+			}
+			if (std::expected<void, Error> result = body_.data(std::min(others.size(), other_at + piece));
+			    !result) {
+				return result;
+			}
+			runs.apply(target, others, other_at);
+			out_fill_ += piece;
+			done += piece;
+		}
+		if (direct && *near) {
+			frontier_ = std::max(frontier_, job.old_pos + job.copy);
+		}
+		return {};
+	}
+
+	// Whether a copy is read in line with the window, which first feeds the old hash every byte before it.
+	std::expected<bool, Error> approach(const Job &job) noexcept
+	{
+		const bool near = in_line(job);
+		started_ = true;
+		if (near) {
+			const std::uint64_t cap = job.copy >= sizes_.back_window ? job.old_pos : header_.old_size;
+			if (std::expected<void, Error> result = hash_through(job.old_pos, cap); !result) {
+				return std::unexpected(std::move(result.error()));
+			}
+		}
+		return near;
+	}
+
+	std::expected<const std::byte *, Error> place(const Job &job, bool near) noexcept
+	{
+		const std::uint64_t end = job.old_pos + job.copy;
+		if (job.old_pos < window_begin_ || end > window_end_) {
+			if (near) {
+				if (std::expected<void, Error> result = load_window(job.old_pos, header_.old_size);
+				    !result) {
+					return std::unexpected(std::move(result.error()));
+				}
+			} else {
+				if (job.old_pos < back_begin_ || end > back_end_) {
+					if (std::expected<void, Error> result = load_back_window(job.old_pos);
+					    !result) {
+						return std::unexpected(std::move(result.error()));
+					}
+				}
+				return &back_window()[static_cast<std::size_t>(job.old_pos - back_begin_)];
+			}
+		}
+		return &window()[static_cast<std::size_t>(job.old_pos - window_begin_)];
+	}
+
+	std::expected<void, Error> read_direct(std::uint64_t position, std::span<std::byte> into) noexcept
+	{
+		std::size_t have = 0;
+		if (position >= window_begin_ && position < window_end_) {
+			have = static_cast<std::size_t>(std::min<std::uint64_t>(window_end_ - position, into.size()));
+			std::memcpy(into.data(), &window()[static_cast<std::size_t>(position - window_begin_)], have);
+		}
+		if (have < into.size()) {
+			if (std::expected<void, Error> result = read_old(position + have, into.subspan(have));
+			    !result) {
+				return result;
+			}
+		}
+		const std::uint64_t end = position + into.size();
+		if (verify_old_ && hashed_to_ >= position && hashed_to_ < end) {
+			old_hasher_.update(into.subspan(static_cast<std::size_t>(hashed_to_ - position)));
+			hashed_to_ = end;
 		}
 		return {};
 	}
@@ -1275,6 +1446,7 @@ private:
 	std::uint64_t back_begin_ = 0;
 	std::uint64_t back_end_ = 0;
 	bool started_ = false;
+	bool streaming_ = false;
 	std::uint64_t produced_ = 0;
 	std::uint64_t old_pos_ = 0;
 	std::size_t out_fill_ = 0;
