@@ -176,4 +176,48 @@ TEST(Pack, LinksCollinearCopiesAcrossACheapGap)
 	EXPECT_EQ(copies.size(), 2U);
 }
 
+TEST(Pack, OverlappingOldCopiesRestartAtTheirOwnSegment)
+{
+	const Bytes old_data = random_bytes(1024, 37);
+	Bytes new_data = random_bytes(256, 38);
+	weld::detail::Packed packed;
+	packed.old_segments = {{0, 0, 64}, {64, 256, 64}};
+	// The first old range spans two segments; the next starts back in the first segment.
+	const std::vector<Copy> expected{{0, 16, 48}, {48, 256, 48}, {192, 32, 16}};
+	for (const Copy &copy : expected) {
+		std::ranges::copy(std::span(old_data).subspan(copy.old_pos, copy.length),
+				 new_data.begin() + static_cast<std::ptrdiff_t>(copy.new_pos));
+	}
+	const std::vector<Copy> actual =
+		weld::detail::unpack({{0, 16, 96}, {192, 32, 16}}, packed, {}, old_data, new_data);
+	EXPECT_EQ(actual, expected);
+	check_copies(old_data, new_data, actual);
+}
+
+TEST(Pack, EqualOldStartsDoNotDependOnSortOrder)
+{
+	const Bytes old_data = random_bytes(1024, 39);
+	Bytes new_data = random_bytes(256, 40);
+	weld::detail::Packed packed;
+	packed.old_segments = {{0, 0, 64}, {64, 256, 64}};
+	const std::vector<Copy> expected{{0, 16, 48}, {48, 256, 48}, {192, 16, 16}};
+	for (const Copy &copy : expected) {
+		std::ranges::copy(std::span(old_data).subspan(copy.old_pos, copy.length),
+				 new_data.begin() + static_cast<std::ptrdiff_t>(copy.new_pos));
+	}
+	std::vector<Copy> input{{0, 16, 96}, {192, 16, 16}};
+	EXPECT_EQ(weld::detail::unpack(input, packed, {}, old_data, new_data), expected);
+	std::ranges::reverse(input);
+	EXPECT_EQ(weld::detail::unpack(input, packed, {}, old_data, new_data), expected);
+}
+
+TEST(Pack, EmptyCopyAtTheEndDoesNotAccessASegment)
+{
+	const Bytes old_data = random_bytes(1024, 41);
+	const Bytes new_data = random_bytes(256, 42);
+	weld::detail::Packed packed;
+	packed.old_segments = {{0, 0, 64}, {64, 256, 64}};
+	EXPECT_TRUE(weld::detail::unpack({{0, 128, 0}}, packed, {}, old_data, new_data).empty());
+}
+
 } // namespace

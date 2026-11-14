@@ -181,12 +181,22 @@ template<bool IsNew> std::vector<Copy> map_segments(const std::vector<Copy> &cop
 	out.reserve(copies.size());
 	std::size_t s = 0;
 	for (Copy copy : copies) {
+		if (copy.length == 0) {
+			continue;
+		}
+		const std::uint64_t begin = IsNew ? copy.new_pos : copy.old_pos;
+		while (begin >= segments[s].packed + segments[s].length) {
+			++s;
+		}
+		// Starts are sorted, but old ranges can overlap. Crossing a segment in this copy must not move the
+		// next copy's starting cursor past the segment that contains its first byte.
+		std::size_t current = s;
 		while (copy.length > 0) {
 			const std::uint64_t pos = IsNew ? copy.new_pos : copy.old_pos;
-			while (pos >= segments[s].packed + segments[s].length) {
-				++s;
+			while (pos >= segments[current].packed + segments[current].length) {
+				++current;
 			}
-			const Segment &segment = segments[s];
+			const Segment &segment = segments[current];
 			const std::uint64_t take = std::min(segment.packed + segment.length - pos, copy.length);
 			Copy piece = copy;
 			piece.length = take;

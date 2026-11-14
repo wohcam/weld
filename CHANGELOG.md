@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Map overlapping matches in packed old data from each match's own starting segment. This keeps patch generation
+  independent of equal-key sort ordering across platforms and avoids unnecessary difference bytes.
+
 - On Windows, `apply` decompresses the patch body with a second build of zstd 1.5.7's decoder,
   compiled for BMI2 from the sources in `third_party/zstd`, on CPUs with BMI1, BMI2 and LZCNT
   (with MSVC, also AVX2 and FMA), chosen at run time. Other CPUs, and Linux, where the zstd
