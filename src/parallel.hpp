@@ -46,7 +46,7 @@ inline unsigned thread_count(int requested) noexcept
 	return hardware_threads();
 }
 
-// A fixed set of threads that run one job at a time: run() hands out the indices of a job to the workers and the
+// A group of threads that run one job at a time: run() hands out the indices of a job to the workers and the
 // caller, returns when every index is done, and rethrows the first exception. Results must go to storage that no
 // two indices share. When the system cannot start all the threads asked for, it runs on those that started.
 class Workers {
@@ -71,6 +71,19 @@ public:
 	}
 
 	unsigned count() const noexcept { return static_cast<unsigned>(workers_.size() + 1); }
+
+	// Called between jobs, while every worker is idle. It may throw on allocation failure, as construction does;
+	// a failed thread start keeps the workers that did start.
+	void grow(unsigned threads)
+	{
+		if (threads <= count()) {
+			return;
+		}
+		failures_.resize(threads);
+		workers_.reserve(threads - 1);
+		for (std::size_t slot = count(); slot < threads && start(slot); ++slot) {
+		}
+	}
 
 	template<class Work> void run(std::size_t count, Work &&work)
 	{
@@ -106,7 +119,9 @@ private:
 	bool start(std::size_t slot) noexcept
 	{
 		try {
-			workers_.emplace_back([this, slot] { serve(slot); });
+			// A worker added after earlier jobs must begin at the current generation. Starting it at zero
+			// could make it take an already completed job while the next job is being published.
+			workers_.emplace_back([this, slot, generation = generation_] { serve(slot, generation); });
 			return true;
 		} catch (const std::exception &) {
 			return false;
@@ -125,9 +140,8 @@ private:
 		}
 	}
 
-	void serve(std::size_t slot)
+	void serve(std::size_t slot, unsigned seen)
 	{
-		unsigned seen = 0;
 		for (;;) {
 			{
 				std::unique_lock lock(mutex_);

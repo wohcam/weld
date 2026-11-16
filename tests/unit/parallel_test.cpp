@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <stdexcept>
 
 namespace {
 
@@ -31,36 +32,87 @@ TEST(Workers, DestroyedRightAfterAJob)
 	}
 }
 
+TEST(Workers, GrowBetweenJobsAndReuseEverySlot)
+{
+	for (unsigned round = 0; round < 200; ++round) {
+		weld::detail::Workers workers(1);
+		std::atomic<int> done{0};
+		workers.run(17, [&](std::size_t) { ++done; });
+		EXPECT_EQ(done.load(), 17);
+		for (unsigned count : {4U, 2U, 8U}) {
+			workers.grow(count);
+			EXPECT_GE(workers.count(), 1U);
+			EXPECT_LE(workers.count(), 8U);
+			done = 0;
+			workers.run(1024, [&](std::size_t) { ++done; });
+			EXPECT_EQ(done.load(), 1024);
+		}
+	}
+}
+
+// clang-cl's AddressSanitizer with -fsanitize=fuzzer-no-link stops the process at a breakpoint when a
+// std::runtime_error is thrown, even in a program that only throws and catches one.
+constexpr bool kThrowingStopsTheProcess =
+#if defined(_WIN32) && defined(__clang__) && defined(__SANITIZE_ADDRESS__)
+	__has_feature(coverage_sanitizer);
+#else
+	false;
+#endif
+
+TEST(Workers, GrowAfterAThrowingJob)
+{
+	if (kThrowingStopsTheProcess) {
+		GTEST_SKIP() << "an exception stops the process in this build";
+	}
+	weld::detail::Workers workers(4);
+	EXPECT_THROW(
+		workers.run(64, [](std::size_t index) {
+			if (index == 0) {
+				throw std::runtime_error("worker failed");
+			}
+		}),
+		std::runtime_error);
+	workers.grow(8);
+	std::atomic<unsigned> completed{0};
+	workers.run(1024, [&](std::size_t) { ++completed; });
+	EXPECT_EQ(completed.load(), 1024U);
+}
+
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 // An address space limit that leaves room for about two thread stacks makes thread creation fail partway.
 TEST(Workers, RunOnTheThreadsThatStart)
 {
 	GTEST_FLAG_SET(death_test_style, "threadsafe");
-	EXPECT_EXIT(
-		{
-			pthread_attr_t attributes{};
-			std::size_t stack = 0;
-			pthread_getattr_default_np(&attributes);
-			pthread_attr_getstacksize(&attributes, &stack);
-			std::uint64_t mapped = 0;
+	for (const bool grow : {false, true}) {
+		EXPECT_EXIT(
 			{
-				std::ifstream status("/proc/self/status");
-				for (std::string line; std::getline(status, line);) {
-					if (line.starts_with("VmSize:")) {
-						mapped = std::stoull(line.substr(7)) << 10;
+				pthread_attr_t attributes{};
+				std::size_t stack = 0;
+				pthread_getattr_default_np(&attributes);
+				pthread_attr_getstacksize(&attributes, &stack);
+				std::uint64_t mapped = 0;
+				{
+					std::ifstream status("/proc/self/status");
+					for (std::string line; std::getline(status, line);) {
+						if (line.starts_with("VmSize:")) {
+							mapped = std::stoull(line.substr(7)) << 10;
+						}
 					}
 				}
-			}
-			rlimit limit{};
-			getrlimit(RLIMIT_AS, &limit);
-			limit.rlim_cur = mapped + (stack * 5 / 2);
-			setrlimit(RLIMIT_AS, &limit);
-			weld::detail::Workers workers(16);
-			std::atomic<int> done{0};
-			workers.run(100, [&](std::size_t) { ++done; });
-			_exit(workers.count() > 1 && workers.count() < 16 && done == 100 ? 0 : 1);
-		},
-		testing::ExitedWithCode(0), "");
+				rlimit limit{};
+				getrlimit(RLIMIT_AS, &limit);
+				limit.rlim_cur = mapped + (stack * 5 / 2);
+				setrlimit(RLIMIT_AS, &limit);
+				weld::detail::Workers workers(grow ? 1U : 16U);
+				if (grow) {
+					workers.grow(16);
+				}
+				std::atomic<int> done{0};
+				workers.run(100, [&](std::size_t) { ++done; });
+				_exit(workers.count() > 1 && workers.count() < 16 && done == 100 ? 0 : 1);
+			},
+			testing::ExitedWithCode(0), "");
+	}
 }
 #endif
 
