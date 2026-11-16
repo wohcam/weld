@@ -4,6 +4,9 @@
 
 - Map overlapping matches in packed old data from each match's own starting segment. This keeps patch generation
   independent of equal-key sort ordering across platforms and avoids unnecessary difference bytes.
+- `diff` on old and new files of 1 MiB or less starts its search on one thread and adds the others only when block
+  matching leaves more than 64 KiB unmatched, which cuts the fixed cost of diffing small files. The patch does not
+  change.
 
 - On Windows, `apply` decompresses the patch body with a second build of zstd 1.5.7's decoder,
   compiled for BMI2 from the sources in `third_party/zstd`, on CPUs with BMI1, BMI2 and LZCNT

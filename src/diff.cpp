@@ -35,6 +35,11 @@ constexpr std::size_t kSearchBlock = std::size_t{256} << 10;
 // Below this much old text the suffix array's threads cost more than they save.
 constexpr std::size_t kParallelIndex = std::size_t{1} << 20;
 
+// At most one old hash group and one new scan chunk fit in this input. Defer the pool until block matching
+// shows enough unmatched bytes to benefit from it. Tiny unmatched views also build their prefix table serially.
+constexpr std::size_t kDeferWorkers = std::size_t{1} << 20;
+constexpr std::size_t kSerialUnmatched = std::size_t{64} << 10;
+
 // Each search thread holds two byte-pair tables of 768 KiB and the covers of its block.
 constexpr std::uint64_t kSearchThreadMemory = std::uint64_t{2} << 20;
 
@@ -89,7 +94,7 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 }
 
 std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-			      Workers &workers, const DiffOptions &options)
+			      Workers &workers, const DiffOptions &options, unsigned restore_workers)
 {
 	const std::vector<Copy> blocks = match_blocks(old_data, new_data, workers);
 	if (options.stop.stop_requested()) {
@@ -100,6 +105,10 @@ std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<con
 		(packed.old_bytes ? packed.old_view.size() : 0) + (packed.new_bytes ? packed.new_view.size() : 0);
 	std::vector<Copy> copies;
 	if (!packed.old_view.empty() && !packed.new_view.empty()) {
+		if (restore_workers > 1 &&
+		    std::max(packed.old_view.size(), packed.new_view.size()) > kSerialUnmatched) {
+			workers.grow(restore_workers);
+		}
 		copies = std::cmp_less_equal(packed.old_view.size(), std::numeric_limits<std::int32_t>::max())
 				 ? search_copies<std::uint32_t>(packed, held, workers, options)
 				 : search_copies<std::uint64_t>(packed, held, workers, options);
@@ -137,8 +146,11 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	Workers workers(thread_count(options.threads));
-	const std::vector<Copy> copies = find_copies(old_data, new_data, workers, options);
+	const bool defer_workers = old_data.size() <= kDeferWorkers && new_data.size() <= kDeferWorkers;
+	const unsigned requested_workers = thread_count(options.threads);
+	Workers workers(defer_workers ? 1U : requested_workers);
+	const std::vector<Copy> copies =
+		find_copies(old_data, new_data, workers, options, defer_workers ? requested_workers : 1U);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
