@@ -25,7 +25,7 @@ WELD_EXPORT struct FileOptions {
 	// than the memory limit. The first such call installs a SIGBUS handler for the process, which turns an old file
 	// truncated during apply into an error and hands every other SIGBUS to the handler that was in place before;
 	// a handler installed after it replaces it.
-	bool map_old = false;
+	bool map_old = true;
 };
 
 WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> inspect_file(const std::filesystem::path &patch) noexcept;

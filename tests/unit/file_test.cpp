@@ -104,28 +104,36 @@ TEST_F(Files, RoundTrip)
 	EXPECT_EQ(entries(folder_), 4U);
 }
 
-// Linux maps the old file when asked, and other systems ignore the option; either way the output is the same. The
-// unrelated new file makes a patch large enough to decompress on a second thread.
+// Linux maps the old file unless asked not to, and other systems ignore the option; either way the output is the
+// same, and a changed or truncated old file fails the apply and leaves no output. The unrelated new file makes a
+// patch large enough to decompress on a second thread.
 TEST_F(Files, MapOldFile)
 {
 	write_file(folder_ / "unrelated.bin", weld_test::random_bytes(300'000, 3));
 	for (const char *name : {"new.bin", "unrelated.bin"}) {
 		ASSERT_TRUE(weld::diff_file(folder_ / "old.bin", folder_ / name, folder_ / "p.weld", {}, {.overwrite = true})
 				    .has_value());
-		for (const bool verify_old : {true, false}) {
-			const auto applied = weld::apply_file(folder_ / "old.bin", folder_ / "p.weld", folder_ / "out.bin",
-							      {.verify_old = verify_old}, {.overwrite = true, .map_old = true});
-			ASSERT_TRUE(applied.has_value()) << applied.error().detail;
-			EXPECT_EQ(read_file(folder_ / "out.bin"), read_file(folder_ / name));
+		for (const bool map_old : {true, false}) {
+			for (const bool verify_old : {true, false}) {
+				const auto applied = weld::apply_file(folder_ / "old.bin", folder_ / "p.weld",
+								      folder_ / "out.bin", {.verify_old = verify_old},
+								      {.overwrite = true, .map_old = map_old});
+				ASSERT_TRUE(applied.has_value()) << applied.error().detail;
+				EXPECT_EQ(read_file(folder_ / "out.bin"), read_file(folder_ / name));
+			}
 		}
 	}
+	fs::remove(folder_ / "out.bin");
 	Bytes changed = old_data_;
 	changed[123] ^= std::byte{1};
-	write_file(folder_ / "old.bin", changed);
-	const auto applied = weld::apply_file(folder_ / "old.bin", folder_ / "p.weld", folder_ / "out.bin", {},
-					      {.overwrite = true, .map_old = true});
-	ASSERT_FALSE(applied.has_value());
-	EXPECT_EQ(applied.error().code, ErrorCode::kOldMismatch);
+	const Bytes truncated(old_data_.begin(), old_data_.end() - 1000);
+	for (const Bytes &old : {changed, truncated}) {
+		write_file(folder_ / "old.bin", old);
+		const auto applied = weld::apply_file(folder_ / "old.bin", folder_ / "p.weld", folder_ / "out.bin");
+		ASSERT_FALSE(applied.has_value());
+		EXPECT_EQ(applied.error().code, ErrorCode::kOldMismatch);
+		EXPECT_EQ(entries(folder_), 4U);
+	}
 }
 
 #ifdef __linux__

@@ -31,7 +31,7 @@ Options:
   --window-log N    zstd window log for diff, 10 to 31 (default 23)
   --threads N       threads for diff, 0 for every core (default 0)
   --memory MIB      memory budget for diff in MiB, 0 for none (default 0)
-  --map-old         apply reads old through a memory mapping (Linux only)
+  --no-map-old      apply reads old without a memory mapping (Linux only)
   --version         print the version
   --help            print this help
 )";
@@ -102,8 +102,8 @@ int run(std::span<char *> argv)
 		}
 		if (argument == "--force") {
 			arguments.file.overwrite = true;
-		} else if (argument == "--map-old") {
-			arguments.file.map_old = true;
+		} else if (argument == "--no-map-old") {
+			arguments.file.map_old = false;
 		} else if (argument == "--level" || argument == "--window-log" || argument == "--threads") {
 			int *value = &arguments.diff.threads;
 			if (argument == "--level") {

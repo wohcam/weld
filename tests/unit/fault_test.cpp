@@ -154,7 +154,8 @@ TEST_F(Faults, FailedFstatKeepsItsError)
 		<< info.error().detail;
 }
 
-// An old file that shrinks under its mapping fails the apply with the old file's path and a system message.
+// An old file that shrinks under the mapping apply_file makes by default fails the apply with the old file's path
+// and a system message, and leaves no output.
 TEST_F(Faults, ShrunkMappedOldFileNamesTheFile)
 {
 	const weld_test::Bytes old_data = weld_test::random_bytes(1'000'000, 7, 16);
@@ -162,8 +163,7 @@ TEST_F(Faults, ShrunkMappedOldFileNamesTheFile)
 	write_file(folder_ / "big-new.bin", weld_test::mutate(old_data, 3));
 	ASSERT_TRUE(weld::diff_file(folder_ / "big.bin", folder_ / "big-new.bin", folder_ / "big.weld").has_value());
 	shrink_after_mapping = folder_ / "big.bin";
-	const auto applied = weld::apply_file(folder_ / "big.bin", folder_ / "big.weld", folder_ / "out.bin", {},
-					      {.map_old = true});
+	const auto applied = weld::apply_file(folder_ / "big.bin", folder_ / "big.weld", folder_ / "out.bin");
 	shrink_after_mapping.clear();
 	ASSERT_FALSE(applied.has_value());
 	EXPECT_EQ(applied.error().code, weld::ErrorCode::kIo);
@@ -171,6 +171,7 @@ TEST_F(Faults, ShrunkMappedOldFileNamesTheFile)
 		<< applied.error().detail;
 	EXPECT_NE(applied.error().detail.find(std::make_error_code(std::errc::io_error).message()), std::string::npos)
 		<< applied.error().detail;
+	EXPECT_EQ(std::distance(fs::directory_iterator(folder_), fs::directory_iterator()), 6);
 }
 
 } // namespace
