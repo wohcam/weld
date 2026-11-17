@@ -69,6 +69,10 @@ bool same_file(const std::filesystem::path &a, const std::filesystem::path &b) n
 std::expected<void, Error> check_output(const std::filesystem::path &output, const std::filesystem::path &first,
 					const std::filesystem::path &second) noexcept
 {
+	std::error_code error;
+	if (!std::filesystem::exists(output, error)) {
+		return {};
+	}
 	if (same_file(output, first) || same_file(output, second)) {
 		return std::unexpected(
 			make_error(ErrorCode::kInvalidArgument, 0, "the output is one of the input files"));
