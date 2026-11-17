@@ -106,8 +106,7 @@ std::expected<void, Error> apply_files([[maybe_unused]] InputFile &old_input, Ol
 				       const ApplyOptions &options, [[maybe_unused]] const FileOptions &file_options) noexcept
 {
 #ifdef __linux__
-	if (file_options.map_old && old_input.size() != 0 && old_input.size() <= options.memory_limit &&
-	    install_read_guard()) {
+	if (file_options.map_old && old_input.size() != 0 && install_read_guard()) {
 		if (const std::expected<MappedFile, Error> mapped = MappedFile::open(old_input); mapped) {
 			std::expected<void, Error> applied = apply_in_memory(mapped->bytes(), patch_reader(patch_source),
 									     writer(sink), options, threads, guard_mapped_read);

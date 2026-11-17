@@ -72,11 +72,11 @@ extern "C" int __wrap_fstat(int handle, struct stat *status)
 	return __real_fstat(handle, status);
 }
 
-// Truncates the file once it is mapped, so that reading the mapping faults.
+// Truncates the file once a file is mapped, so that reading the mapping faults.
 extern "C" void *__wrap_mmap(void *address, std::size_t length, int protection, int flags, int handle, off_t offset)
 {
 	void *view = __real_mmap(address, length, protection, flags, handle, offset);
-	if (!shrink_after_mapping.empty()) {
+	if (!shrink_after_mapping.empty() && handle >= 0) {
 		fs::resize_file(shrink_after_mapping, 100);
 	}
 	return view;
@@ -172,6 +172,29 @@ TEST_F(Faults, ShrunkMappedOldFileNamesTheFile)
 	EXPECT_NE(applied.error().detail.find(std::make_error_code(std::errc::io_error).message()), std::string::npos)
 		<< applied.error().detail;
 	EXPECT_EQ(std::distance(fs::directory_iterator(folder_), fs::directory_iterator()), 6);
+}
+
+// An old file larger than the memory limit is mapped too: shrinking it under the mapping fails the apply.
+TEST_F(Faults, MapsAnOldFileLargerThanTheMemoryLimit)
+{
+	const weld_test::Bytes old_data = weld_test::random_bytes(4'000'000, 7, 16);
+	write_file(folder_ / "big.bin", old_data);
+	write_file(folder_ / "small-new.bin",
+		   weld_test::mutate(weld_test::Bytes(old_data.begin(), old_data.begin() + 4000), 3));
+	ASSERT_TRUE(
+		weld::diff_file(folder_ / "big.bin", folder_ / "small-new.bin", folder_ / "small.weld").has_value());
+	const auto info = weld::inspect_file(folder_ / "small.weld");
+	ASSERT_TRUE(info.has_value());
+	ASSERT_LT(info->memory, old_data.size());
+	const weld::ApplyOptions options{.memory_limit = info->memory};
+	ASSERT_TRUE(
+		weld::apply_file(folder_ / "big.bin", folder_ / "small.weld", folder_ / "out.bin", options).has_value());
+	shrink_after_mapping = folder_ / "big.bin";
+	const auto applied = weld::apply_file(folder_ / "big.bin", folder_ / "small.weld", folder_ / "out.bin", options,
+					      {.overwrite = true});
+	shrink_after_mapping.clear();
+	ASSERT_FALSE(applied.has_value());
+	EXPECT_EQ(applied.error().code, weld::ErrorCode::kIo);
 }
 
 } // namespace

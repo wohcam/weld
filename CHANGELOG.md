@@ -15,8 +15,8 @@
   compiled for BMI2 from the sources in `third_party/zstd`, on CPUs with BMI1, BMI2 and LZCNT
   (with MSVC, also AVX2 and FMA), chosen at run time. Other CPUs, and Linux, where the zstd
   library chooses its BMI2 code itself, use the zstd library as before.
-- On Linux, `apply_file` reads the old file through a memory mapping when it fits the memory
-  limit, with a `SIGBUS` handler that turns a truncated old file into an error.
+- On Linux, `apply_file` reads the old file through a memory mapping, with a `SIGBUS` handler
+  that turns a truncated old file into an error.
   `FileOptions::map_old = false` and `apply --no-map-old` read it without the mapping.
 - `DiffOptions::memory_budget` and `--memory MIB`: `diff` runs fewer search threads and zstd
   workers to stay within a memory budget; the patch does not depend on it. Off by default.
