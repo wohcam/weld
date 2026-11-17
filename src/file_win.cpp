@@ -1,5 +1,7 @@
 #include <windows.h>
 
+#include <cstddef>
+
 #include "file_system.hpp"
 #include "format.hpp"
 
@@ -7,8 +9,8 @@
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
-#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <expected>
 #include <filesystem>
@@ -17,6 +19,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 #endif
 
 namespace weld::detail {
@@ -51,6 +54,18 @@ std::wstring long_path(const std::filesystem::path &path)
 Error out_of_memory() noexcept
 {
 	return make_error(ErrorCode::kOutOfMemory, 0, "out of memory");
+}
+
+// Renaming through the handle saves MoveFileExW's second open of the file by name.
+bool rename_open_file(HANDLE file, const std::wstring &destination, bool replace)
+{
+	const std::size_t name_bytes = destination.size() * sizeof(wchar_t);
+	std::vector<std::byte> buffer(offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t));
+	auto *info = new (buffer.data()) FILE_RENAME_INFO{};
+	info->ReplaceIfExists = replace ? TRUE : FALSE;
+	info->FileNameLength = static_cast<DWORD>(name_bytes);
+	std::memcpy(static_cast<void *>(info->FileName), destination.c_str(), name_bytes + sizeof(wchar_t));
+	return SetFileInformationByHandle(file, FileRenameInfo, info, static_cast<DWORD>(buffer.size())) != FALSE;
 }
 
 } // namespace
@@ -234,8 +249,8 @@ std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path 
 		for (int attempt = 0; attempt < 100; ++attempt) {
 			std::filesystem::path temporary =
 				destination.parent_path() / (stem + L"-" + std::to_wstring(attempt) + L".tmp");
-			HANDLE file = CreateFileW(long_path(temporary).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-						  FILE_ATTRIBUTE_NORMAL, nullptr);
+			HANDLE file = CreateFileW(long_path(temporary).c_str(), GENERIC_WRITE | DELETE, 0, nullptr,
+						  CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
 			if (file != INVALID_HANDLE_VALUE) {
 				return OutputFile(reinterpret_cast<std::intptr_t>(file), std::move(temporary),
 						  destination, overwrite, flush);
@@ -271,9 +286,7 @@ std::expected<void, Error> OutputFile::commit() noexcept
 		if (flush_ && FlushFileBuffers(native(handle_)) == FALSE) {
 			return std::unexpected(system_error("cannot write", temporary_, last_error()));
 		}
-		CloseHandle(native(std::exchange(handle_, kInvalid)));
-		const DWORD flags = overwrite_ ? MOVEFILE_REPLACE_EXISTING : 0;
-		if (MoveFileExW(long_path(temporary_).c_str(), long_path(destination_).c_str(), flags) == FALSE) {
+		if (!rename_open_file(native(handle_), long_path(destination_), overwrite_)) {
 			if (GetLastError() == ERROR_ALREADY_EXISTS) {
 				return std::unexpected(
 					make_error(ErrorCode::kExists, 0, destination_.string() + " already exists"));
@@ -281,6 +294,7 @@ std::expected<void, Error> OutputFile::commit() noexcept
 			return std::unexpected(system_error("cannot rename to", destination_, last_error()));
 		}
 		temporary_.clear();
+		CloseHandle(native(std::exchange(handle_, kInvalid)));
 		return {};
 	} catch (const std::exception &) {
 		return std::unexpected(out_of_memory());

@@ -7,6 +7,9 @@
 - `diff` on old and new files of 1 MiB or less starts its search on one thread and adds the others only when block
   matching leaves more than 64 KiB unmatched, which cuts the fixed cost of diffing small files. The patch does not
   change.
+- `apply_file` and `diff_file` check whether the output is one of the inputs only when the output already exists,
+  and on Windows rename the finished output into place through its open handle rather than opening it again by
+  name. Applying a 0.3 MB file in process takes about 0.1 ms less on Windows.
 
 - On Windows, `apply` decompresses the patch body with a second build of zstd 1.5.7's decoder,
   compiled for BMI2 from the sources in `third_party/zstd`, on CPUs with BMI1, BMI2 and LZCNT

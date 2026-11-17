@@ -1,7 +1,7 @@
+#include "file_system.hpp"
 #include "test_data.hpp"
 
 #ifdef __linux__
-#include "file_system.hpp"
 #include "memory_io.hpp"
 #include "test_threads.hpp"
 
@@ -291,6 +291,26 @@ TEST_F(Files, RefusesAnExistingOutputUnlessAsked)
 	EXPECT_TRUE(
 		weld::diff_file(folder_ / "old.bin", folder_ / "new.bin", folder_ / "p.weld", {}, {.overwrite = true})
 			.has_value());
+}
+
+TEST_F(Files, CommitKeepsAnOutputThatAppearedUnlessAsked)
+{
+	for (const bool overwrite : {false, true}) {
+		auto output = weld::detail::OutputFile::create(folder_ / "out.bin", overwrite, false);
+		ASSERT_TRUE(output.has_value()) << output.error().detail;
+		ASSERT_TRUE(output->write(new_data_));
+		write_file(folder_ / "out.bin", {std::byte{1}});
+		const auto committed = output->commit();
+		if (overwrite) {
+			ASSERT_TRUE(committed.has_value()) << committed.error().detail;
+			EXPECT_EQ(read_file(folder_ / "out.bin"), new_data_);
+		} else {
+			ASSERT_FALSE(committed.has_value());
+			EXPECT_EQ(committed.error().code, ErrorCode::kExists);
+			EXPECT_EQ(read_file(folder_ / "out.bin"), Bytes{std::byte{1}});
+		}
+	}
+	EXPECT_EQ(entries(folder_), 3U);
 }
 
 TEST_F(Files, OutputCannotBeAnInput)
