@@ -45,9 +45,20 @@ function(weld_target_defaults target)
 				"/WHOLEARCHIVE:${WELD_CLANG_RUNTIME_DIR}/clang_rt.asan_${crt}_runtime_thunk-x86_64.lib")
 			get_target_property(type ${target} TYPE)
 			if(type STREQUAL "EXECUTABLE")
-				# MSVC's own ASan runtime has the same file name and is on PATH in a developer shell.
-				add_custom_command(TARGET ${target} POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-					"${WELD_CLANG_RUNTIME_DIR}/clang_rt.asan_dynamic-x86_64.dll" "$<TARGET_FILE_DIR:${target}>")
+				# MSVC's own ASan runtime has the same file name and is on PATH in a developer shell. One rule per
+				# folder makes the copy, so executables linked in parallel never write the same file at once.
+				get_directory_property(runtime_target weld_asan_runtime_target)
+				if(NOT runtime_target)
+					file(RELATIVE_PATH folder "${PROJECT_BINARY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
+					string(MAKE_C_IDENTIFIER "weld_asan_runtime_${folder}" runtime_target)
+					set(runtime "${WELD_CLANG_RUNTIME_DIR}/clang_rt.asan_dynamic-x86_64.dll")
+					set(runtime_copy "${CMAKE_CURRENT_BINARY_DIR}/clang_rt.asan_dynamic-x86_64.dll")
+					add_custom_command(OUTPUT "${runtime_copy}" DEPENDS "${runtime}"
+						COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${runtime}" "${runtime_copy}")
+					add_custom_target(${runtime_target} DEPENDS "${runtime_copy}")
+					set_directory_properties(PROPERTIES weld_asan_runtime_target ${runtime_target})
+				endif()
+				add_dependencies(${target} ${runtime_target})
 			endif()
 		else()
 			target_compile_options(${target} PRIVATE -fsanitize=${sanitize} -fno-sanitize-recover=all
