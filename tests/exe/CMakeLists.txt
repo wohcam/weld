@@ -1,4 +1,4 @@
-foreach(tool IN ITEMS decode_check)
+foreach(tool IN ITEMS decode_check refs_count)
 	add_executable(weld_${tool} ${tool}.cpp)
 	target_include_directories(weld_${tool} PRIVATE "${PROJECT_SOURCE_DIR}/src")
 	target_link_libraries(weld_${tool} PRIVATE weld::weld)

@@ -1,13 +1,13 @@
-add_executable(weld_unit_tests apply_test.cpp blocks_test.cpp data_test.cpp encoder_test.cpp file_test.cpp hash_test.cpp
-	matcher_test.cpp parallel_test.cpp roundtrip_test.cpp smoke_test.cpp suffix_array_test.cpp x86_decode_test.cpp
-	zstd_decoder_test.cpp)
+add_executable(weld_unit_tests apply_test.cpp blocks_test.cpp data_test.cpp encoder_test.cpp exe_image_test.cpp
+	file_test.cpp hash_test.cpp matcher_test.cpp parallel_test.cpp roundtrip_test.cpp smoke_test.cpp
+	suffix_array_test.cpp x86_decode_test.cpp zstd_decoder_test.cpp)
 set_property(SOURCE zstd_decoder_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS _CRT_SECURE_NO_WARNINGS
 	ZSTD_STATIC_LINKING_ONLY)
 set_property(SOURCE file_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS _CRT_SECURE_NO_WARNINGS)
 target_include_directories(weld_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(weld_unit_tests PRIVATE weld::weld zstd::libzstd GTest::gmock GTest::gtest_main)
 target_compile_definitions(weld_unit_tests PRIVATE WELD_TEST_VERSION="${PROJECT_VERSION}"
-	WELD_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data")
+	WELD_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data" WELD_TEST_EXE_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
 set_target_properties(weld_unit_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 weld_target_defaults(weld_unit_tests)
 gtest_discover_tests(weld_unit_tests DISCOVERY_MODE PRE_TEST PROPERTIES ${weld_test_properties})
