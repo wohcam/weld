@@ -1,0 +1,7 @@
+foreach(tool IN ITEMS decode_check)
+	add_executable(weld_${tool} ${tool}.cpp)
+	target_include_directories(weld_${tool} PRIVATE "${PROJECT_SOURCE_DIR}/src")
+	target_link_libraries(weld_${tool} PRIVATE weld::weld)
+	set_target_properties(weld_${tool} PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+	weld_target_defaults(weld_${tool})
+endforeach()

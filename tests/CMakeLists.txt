@@ -14,6 +14,7 @@ if(WELD_COVERAGE)
 endif()
 
 add_subdirectory(unit)
+add_subdirectory(exe)
 add_test(NAME tool COMMAND "${CMAKE_COMMAND}" "-DWELD=$<TARGET_FILE:weld_tool>" "-DDATA=${CMAKE_CURRENT_SOURCE_DIR}/data"
 	"-DWORK=${CMAKE_CURRENT_BINARY_DIR}/tool" -P "${CMAKE_CURRENT_SOURCE_DIR}/tool/run.cmake")
 if(weld_test_properties)

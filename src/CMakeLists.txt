@@ -5,7 +5,7 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 add_library(weld STATIC apply.cpp blocks.cpp cpu.cpp diff.cpp encoder.cpp file.cpp format.cpp hash.cpp matcher.cpp
-	parallel.cpp suffix_array.cpp version.cpp zstd_decoder.cpp
+	parallel.cpp suffix_array.cpp version.cpp x86_decode.cpp zstd_decoder.cpp
 	$<IF:$<PLATFORM_ID:Windows>,file_win.cpp,file_posix.cpp>)
 add_library(weld::weld ALIAS weld)
 set_property(SOURCE hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
