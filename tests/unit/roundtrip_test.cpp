@@ -234,7 +234,8 @@ TEST(RoundTrip, SamePatchForAnyMemoryBudget)
 	for (const Bytes *target : {&new_data, &unrelated}) {
 		const auto none = weld::diff(old_data, *target, {.level = 1});
 		ASSERT_TRUE(none.has_value());
-		for (const std::uint64_t budget : {std::uint64_t{1}, std::uint64_t{40} << 20, std::uint64_t{90} << 20}) {
+		for (const std::uint64_t budget :
+		     {std::uint64_t{1}, std::uint64_t{40} << 20, std::uint64_t{90} << 20}) {
 			const auto within = weld::diff(old_data, *target, {.level = 1, .memory_budget = budget});
 			ASSERT_TRUE(within.has_value());
 			EXPECT_EQ(*within, *none) << budget;
@@ -367,7 +368,8 @@ TEST(RoundTrip, CopiesAwayFromTheWindow)
 	changed[9'500'000] ^= std::byte{1};
 	EXPECT_EQ(apply_through_reader(changed, *patch).error().code, weld::ErrorCode::kOldMismatch);
 	for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
-		EXPECT_EQ(apply_through_reader(changed, *patch, {}, threads).error().code, weld::ErrorCode::kOldMismatch);
+		EXPECT_EQ(apply_through_reader(changed, *patch, {}, threads).error().code,
+			  weld::ErrorCode::kOldMismatch);
 	}
 	EXPECT_EQ(weld::apply(changed, *patch).error().code, weld::ErrorCode::kOldMismatch);
 }

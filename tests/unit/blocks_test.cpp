@@ -186,7 +186,7 @@ TEST(Pack, OverlappingOldCopiesRestartAtTheirOwnSegment)
 	const std::vector<Copy> expected{{0, 16, 48}, {48, 256, 48}, {192, 32, 16}};
 	for (const Copy &copy : expected) {
 		std::ranges::copy(std::span(old_data).subspan(copy.old_pos, copy.length),
-				 new_data.begin() + static_cast<std::ptrdiff_t>(copy.new_pos));
+				  new_data.begin() + static_cast<std::ptrdiff_t>(copy.new_pos));
 	}
 	const std::vector<Copy> actual =
 		weld::detail::unpack({{0, 16, 96}, {192, 32, 16}}, packed, {}, old_data, new_data);
@@ -203,7 +203,7 @@ TEST(Pack, EqualOldStartsDoNotDependOnSortOrder)
 	const std::vector<Copy> expected{{0, 16, 48}, {48, 256, 48}, {192, 16, 16}};
 	for (const Copy &copy : expected) {
 		std::ranges::copy(std::span(old_data).subspan(copy.old_pos, copy.length),
-				 new_data.begin() + static_cast<std::ptrdiff_t>(copy.new_pos));
+				  new_data.begin() + static_cast<std::ptrdiff_t>(copy.new_pos));
 	}
 	std::vector<Copy> input{{0, 16, 96}, {192, 16, 16}};
 	EXPECT_EQ(weld::detail::unpack(input, packed, {}, old_data, new_data), expected);

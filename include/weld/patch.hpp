@@ -37,6 +37,7 @@ WELD_EXPORT struct PatchInfo {
 WELD_EXPORT struct ApplyOptions {
 	std::uint64_t memory_limit = std::uint64_t{64} << 20;
 	bool verify_old = true;
+	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};
 };
 
@@ -49,6 +50,7 @@ WELD_EXPORT struct DiffOptions {
 	// workers to fit, down to one each, so a budget below what one thread needs is exceeded. The patch does not
 	// depend on the budget.
 	std::uint64_t memory_budget = 0;
+	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};
 };
 
@@ -65,6 +67,7 @@ namespace detail {
 // Reads and checks the patch header only.
 WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> inspect(std::span<const std::byte> patch) noexcept;
 
+// NOLINTBEGIN(cppcoreguidelines-missing-std-forward): these keep only the callables' addresses, for the call.
 WELD_EXPORT template<PatchSource Patch> [[nodiscard]] std::expected<PatchInfo, Error> inspect(Patch &&patch) noexcept
 {
 	return detail::inspect(detail::patch_reader(patch));
@@ -89,6 +92,7 @@ WELD_EXPORT template<Sink Out>
 {
 	return detail::diff(old_data, new_data, detail::writer(out), options);
 }
+// NOLINTEND(cppcoreguidelines-missing-std-forward)
 
 WELD_EXPORT [[nodiscard]] std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old_data,
 									    std::span<const std::byte> new_data,

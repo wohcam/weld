@@ -304,8 +304,7 @@ std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte>
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}
 	std::vector<std::byte> frame(ZSTD_compressBound(body.size()));
-	std::size_t result =
-		configure(context.get(), options, zstd_workers(body.size(), options, held + frame.size()));
+	std::size_t result = configure(context.get(), options, zstd_workers(body.size(), options, held + frame.size()));
 	if (ZSTD_isError(result) == 0) {
 		result = ZSTD_compress2(context.get(), frame.data(), frame.size(), body.data(), body.size());
 	}
@@ -383,7 +382,8 @@ unsigned zstd_workers(std::size_t body, const EncodeOptions &options, std::uint6
 {
 	const std::uint64_t job = job_size(frame_parameters(body, options));
 	const std::uint64_t jobs = std::max<std::uint64_t>(1, (body + job - 1) / job);
-	auto workers = static_cast<unsigned>(std::min<std::uint64_t>({std::max(1U, options.threads), jobs, kMaxWorkers}));
+	auto workers =
+		static_cast<unsigned>(std::min<std::uint64_t>({std::max(1U, options.threads), jobs, kMaxWorkers}));
 	if (options.memory_budget != 0) {
 		while (workers > 1 && held + zstd_memory(body, options, workers) > options.memory_budget) {
 			--workers;

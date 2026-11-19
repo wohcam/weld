@@ -61,7 +61,8 @@
       "hidden": true,
       "inherits": "windows",
       "cacheVariables": {
-        "CMAKE_CXX_COMPILER": "clang-cl"
+        "CMAKE_CXX_COMPILER": "clang-cl",
+        "WELD_CLANG_TIDY": "ON"
       }
     },
     {
@@ -93,13 +94,6 @@
       "hidden": true,
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
-      }
-    },
-    {
-      "name": "tidy",
-      "hidden": true,
-      "cacheVariables": {
-        "WELD_CLANG_TIDY": "ON"
       }
     },
     {
@@ -144,13 +138,12 @@
       "displayName": "clang-cl, debug with clang-tidy",
       "inherits": [
         "clangcl",
-        "debug",
-        "tidy"
+        "debug"
       ]
     },
     {
       "name": "clangcl-release",
-      "displayName": "clang-cl, release",
+      "displayName": "clang-cl, release with clang-tidy",
       "inherits": [
         "clangcl",
         "release"
@@ -158,7 +151,7 @@
     },
     {
       "name": "clangcl-fuzz",
-      "displayName": "clang-cl, libFuzzer and AddressSanitizer",
+      "displayName": "clang-cl, libFuzzer and AddressSanitizer with clang-tidy",
       "inherits": [
         "clangcl",
         "fuzz"
@@ -185,9 +178,11 @@
       "displayName": "Clang, debug with clang-tidy",
       "inherits": [
         "clang",
-        "debug",
-        "tidy"
-      ]
+        "debug"
+      ],
+      "cacheVariables": {
+        "WELD_CLANG_TIDY": "ON"
+      }
     },
     {
       "name": "clang-release",
@@ -225,6 +220,22 @@
       ],
       "cacheVariables": {
         "WELD_COVERAGE": "ON"
+      }
+    },
+    {
+      "name": "tidy",
+      "displayName": "clang-cl compile database for a whole-tree clang-tidy sweep",
+      "description": "Single-config clang-cl debug configuration of every first-party target, for run-clang-tidy -p build/tidy",
+      "inherits": [
+        "clangcl",
+        "debug"
+      ],
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_DISABLE_PRECOMPILE_HEADERS": "ON",
+        "WELD_BUILD_MODULE": "OFF",
+        "WELD_IMPORT_STD": "OFF",
+        "WELD_CLANG_TIDY": "OFF"
       }
     }
   ],
@@ -280,6 +291,10 @@
     {
       "name": "clang-coverage",
       "configurePreset": "clang-coverage"
+    },
+    {
+      "name": "tidy",
+      "configurePreset": "tidy"
     }
   ],
   "testPresets": [

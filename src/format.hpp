@@ -59,7 +59,7 @@ std::int64_t unzigzag(std::uint64_t value) noexcept;
 
 // Reads one LEB128 value with next, a callable returning std::optional<std::byte>. Returns no value for a missing
 // byte, a value over 64 bits or a redundant trailing zero byte, so each value has one encoding.
-template<class Next> std::optional<std::uint64_t> get_uleb(Next &&next) noexcept
+template<class Next> std::optional<std::uint64_t> get_uleb(const Next &next) noexcept
 {
 	std::uint64_t value = 0;
 	for (unsigned shift = 0; shift < 64; shift += 7) {

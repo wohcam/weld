@@ -36,10 +36,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 	}
 
 	// Chunks of 64 bytes to 8 KB, checked by the differ through small buffers, cross the applier's boundaries often.
-	const auto chunked = weld::detail::diff(
-		old_data, new_data, {.level = level},
-		{.chunk_size = std::uint64_t{64} << ((settings / kLevels.size()) % 8),
-		 .check_buffers = weld::detail::kSmallBuffers});
+	const auto chunked = weld::detail::diff(old_data, new_data, {.level = level},
+						{.chunk_size = std::uint64_t{64} << ((settings / kLevels.size()) % 8),
+						 .check_buffers = weld::detail::kSmallBuffers});
 	if (!chunked) {
 		__builtin_trap();
 	}

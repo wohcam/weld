@@ -111,7 +111,8 @@ TEST_F(Files, MapOldFile)
 {
 	write_file(folder_ / "unrelated.bin", weld_test::random_bytes(300'000, 3));
 	for (const char *name : {"new.bin", "unrelated.bin"}) {
-		ASSERT_TRUE(weld::diff_file(folder_ / "old.bin", folder_ / name, folder_ / "p.weld", {}, {.overwrite = true})
+		ASSERT_TRUE(weld::diff_file(folder_ / "old.bin", folder_ / name, folder_ / "p.weld", {},
+					    {.overwrite = true})
 				    .has_value());
 		for (const bool map_old : {true, false}) {
 			for (const bool verify_old : {true, false}) {
@@ -154,7 +155,9 @@ TEST_F(Files, TruncatedMappedOldFile)
 	for (const bool verify_old : {true, false}) {
 		for (const ApplyThreads &threads : weld_test::kEveryThreading) {
 			SpanSource source{*patch};
-			auto discard = [](std::span<const std::byte>) noexcept { return true; };
+			auto discard = [](std::span<const std::byte>) noexcept {
+				return true;
+			};
 			const std::expected<void, weld::Error> applied =
 				apply_in_memory(mapped->bytes(), patch_reader(source), writer(discard),
 						{.verify_old = verify_old}, threads, guard_mapped_read);
@@ -171,7 +174,9 @@ TEST(MappedOldFileGuard, PassesOtherSignalsOn)
 	EXPECT_EXIT(
 		{
 			struct sigaction action{};
-			action.sa_handler = [](int) { _exit(42); };
+			action.sa_handler = [](int) {
+				_exit(42);
+			};
 			sigaction(SIGBUS, &action, nullptr);
 			if (weld::detail::install_read_guard()) {
 				std::raise(SIGBUS);
@@ -189,7 +194,9 @@ TEST(MappedOldFileGuard, PassesOnSentSignalsDuringARead)
 	EXPECT_EXIT(
 		{
 			struct sigaction action{};
-			action.sa_handler = [](int) { _exit(42); };
+			action.sa_handler = [](int) {
+				_exit(42);
+			};
 			sigaction(SIGBUS, &action, nullptr);
 			if (weld::detail::install_read_guard()) {
 				weld::detail::guard_mapped_read(mapped, [](void *) { std::raise(SIGBUS); }, nullptr);

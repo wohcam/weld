@@ -65,13 +65,13 @@ TEST(Workers, GrowAfterAThrowingJob)
 		GTEST_SKIP() << "an exception stops the process in this build";
 	}
 	weld::detail::Workers workers(4);
-	EXPECT_THROW(
-		workers.run(64, [](std::size_t index) {
-			if (index == 0) {
-				throw std::runtime_error("worker failed");
-			}
-		}),
-		std::runtime_error);
+	EXPECT_THROW(workers.run(64,
+				 [](std::size_t index) {
+					 if (index == 0) {
+						 throw std::runtime_error("worker failed");
+					 }
+				 }),
+		     std::runtime_error);
 	workers.grow(8);
 	std::atomic<unsigned> completed{0};
 	workers.run(1024, [&](std::size_t) { ++completed; });
@@ -129,8 +129,9 @@ TEST(HardwareThreads, FollowTheAffinity)
 			CPU_SET(static_cast<std::size_t>(cpu < 0 ? 0 : cpu), &one);
 			sched_setaffinity(0, sizeof(one), &one);
 			const weld::detail::ApplyThreads threads = weld::detail::apply_threads(std::uint64_t{1} << 30);
-			const bool confined = weld::detail::hardware_threads() == 1 && weld::detail::thread_count(0) == 1 &&
-					      !threads.decompress && !threads.write_from;
+			const bool confined = weld::detail::hardware_threads() == 1 &&
+					      weld::detail::thread_count(0) == 1 && !threads.decompress &&
+					      !threads.write_from;
 			_exit(confined ? 0 : 1);
 		},
 		testing::ExitedWithCode(0), "");

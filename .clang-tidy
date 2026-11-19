@@ -1,5 +1,5 @@
 WarningsAsErrors: "*"
-HeaderFilterRegex: '.*[/\\]weld[/\\](include|src|tests|tools)[/\\].*'
+HeaderFilterRegex: '.*[/\\]weld[^/\\]*[/\\](include|src|tests|tools)[/\\].*'
 Checks: "-*,
   clang-diagnostic-*,
   bugprone-*,
@@ -13,13 +13,11 @@ Checks: "-*,
   -bugprone-easily-swappable-parameters,
   -cert-err33-c,
   -cert-err58-cpp,
-  -clang-analyzer-optin.core.EnumCastOutOfRange,
   -clang-analyzer-optin.performance.Padding,
   -cppcoreguidelines-avoid-c-arrays,
   -cppcoreguidelines-avoid-const-or-ref-data-members,
   -cppcoreguidelines-avoid-do-while,
   -cppcoreguidelines-avoid-magic-numbers,
-  -cppcoreguidelines-missing-std-forward,
   -cppcoreguidelines-non-private-member-variables-in-classes,
   -cppcoreguidelines-owning-memory,
   -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
@@ -42,12 +40,9 @@ Checks: "-*,
   -performance-noexcept-move-constructor,
   -readability-function-cognitive-complexity,
   -readability-identifier-length,
-  -readability-magic-numbers,
-  -readability-redundant-member-init
+  -readability-magic-numbers
   "
 CheckOptions:
-  - key: cppcoreguidelines-macro-usage.AllowedRegexp
-    value: '^WELD_(EXPORT|IMPORT_STD|MODULE)$'
   - key: misc-include-cleaner.IgnoreHeaders
     value: '.*\.h'
   - key: misc-const-correctness.AnalyzeValues

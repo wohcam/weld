@@ -10,7 +10,7 @@ add_library(weld STATIC apply.cpp blocks.cpp cpu.cpp diff.cpp encoder.cpp file.c
 add_library(weld::weld ALIAS weld)
 set_property(SOURCE hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
-	target_sources(weld PRIVATE hash_avx2.cpp zstd_bmi2.cpp)
+	target_sources(weld PRIVATE hash_avx2.cpp)
 	set_property(SOURCE cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_CPU_X86_64=1)
 	set_property(SOURCE hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_HASH_AVX2=1)
 	set_property(SOURCE hash_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
@@ -28,6 +28,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
 			$<IF:$<STREQUAL:${CMAKE_CXX_COMPILER_FRONTEND_VARIANT},MSVC>,/w,-w>)
 	endif()
 	set_source_files_properties(zstd_bmi2.cpp PROPERTIES SKIP_LINTING ON)
+	# zstd_bmi2.cpp compiles zstd's own sources, so it builds in a target that stays out of the compile database.
+	add_library(weld_zstd_bmi2 OBJECT zstd_bmi2.cpp)
+	target_compile_features(weld_zstd_bmi2 PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,cxx_std_23,cxx_std_26>)
+	target_compile_definitions(weld_zstd_bmi2 PRIVATE $<TARGET_PROPERTY:weld,COMPILE_DEFINITIONS>)
+	target_link_libraries(weld_zstd_bmi2 PRIVATE zstd::libzstd)
+	set_target_properties(weld_zstd_bmi2 PROPERTIES EXPORT_COMPILE_COMMANDS OFF CXX_SCAN_FOR_MODULES OFF)
+	weld_target_defaults(weld_zstd_bmi2)
+	target_sources(weld PRIVATE $<TARGET_OBJECTS:weld_zstd_bmi2>)
 endif()
 target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" FILES
 	"${PROJECT_SOURCE_DIR}/include/weld/config.hpp"

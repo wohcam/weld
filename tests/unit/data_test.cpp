@@ -51,7 +51,7 @@ TEST_P(DataPairs, PatchIsStableAndApplies)
 
 	for (const bool chunked : {false, true}) {
 		const auto patch = chunked ? weld::detail::diff(old_data, new_data, {},
-									 {.chunk_size = 1024, .check_buffers = std::nullopt})
+								{.chunk_size = 1024, .check_buffers = std::nullopt})
 					   : weld::diff(old_data, new_data);
 		ASSERT_TRUE(patch.has_value()) << patch.error().detail;
 		const std::filesystem::path committed = folder / (name + (chunked ? ".chunked.weld" : ".weld"));

@@ -347,16 +347,19 @@ TEST(ApplyErrors, PipelinedErrorOffsetIsFixed)
 	Bytes new_data = random_bytes(3 * kMiB, 82);
 	const auto shared = static_cast<std::ptrdiff_t>(kMiB + (kMiB / 2));
 	std::copy_n(old_data.begin() + shared, 200'000, new_data.begin() + shared);
-	const auto patch =
-		weld::detail::diff(old_data, new_data, {.level = 1}, {.chunk_size = kMiB, .check_buffers = std::nullopt});
+	const auto patch = weld::detail::diff(old_data, new_data, {.level = 1},
+					      {.chunk_size = kMiB, .check_buffers = std::nullopt});
 	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
 	const auto offset = [&](bool pipelined, int pause) -> std::uint64_t {
 		FailingOld old_file{&old_data, kMiB, std::chrono::milliseconds(pause)};
 		weld::detail::SpanSource source{*patch};
-		auto discard = [](std::span<const std::byte>) noexcept { return true; };
+		auto discard = [](std::span<const std::byte>) noexcept {
+			return true;
+		};
 		const auto applied = weld::detail::apply_buffered(
-			weld::detail::old_reader(old_file), weld::detail::patch_reader(source), weld::detail::writer(discard),
-			{.verify_old = false}, {.decompress = pipelined, .write_from = std::nullopt});
+			weld::detail::old_reader(old_file), weld::detail::patch_reader(source),
+			weld::detail::writer(discard), {.verify_old = false},
+			{.decompress = pipelined, .write_from = std::nullopt});
 		if (applied) {
 			ADD_FAILURE() << "applied";
 			return 0;
@@ -397,8 +400,8 @@ TEST(ApplyErrors, FailedWriteComesFirst)
 	const Bytes old_data = random_bytes(2 * kMiB, 83);
 	Bytes new_data = random_bytes(3 * kMiB, 84);
 	std::copy_n(old_data.begin(), kMiB + 200'000, new_data.begin());
-	const auto patch =
-		weld::detail::diff(old_data, new_data, {.level = 1}, {.chunk_size = kMiB, .check_buffers = std::nullopt});
+	const auto patch = weld::detail::diff(old_data, new_data, {.level = 1},
+					      {.chunk_size = kMiB, .check_buffers = std::nullopt});
 	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
 	for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
 		std::optional<std::uint64_t> first;
@@ -408,7 +411,8 @@ TEST(ApplyErrors, FailedWriteComesFirst)
 			FailingNew sink{kMiB - 1, std::chrono::milliseconds(pause)};
 			const auto applied = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
 									  weld::detail::patch_reader(source),
-									  weld::detail::writer(sink), {.verify_old = false}, threads);
+									  weld::detail::writer(sink),
+									  {.verify_old = false}, threads);
 			ASSERT_FALSE(applied.has_value());
 			EXPECT_EQ(applied.error().code, ErrorCode::kIo);
 			EXPECT_EQ(applied.error().detail, "writing the new file failed");
@@ -440,9 +444,11 @@ TEST(ApplyWriteBehind, SlowWriterRebuildsTheFile)
 			output.insert(output.end(), data.begin(), data.end());
 			return true;
 		};
-		const auto applied = weld::detail::apply_buffered(
-			weld::detail::old_reader(old_file), weld::detail::patch_reader(source), weld::detail::writer(sink), {},
-			{.decompress = decompress, .write_from = 0}, weld::detail::kSmallBuffers);
+		const auto applied = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
+								  weld::detail::patch_reader(source),
+								  weld::detail::writer(sink), {},
+								  {.decompress = decompress, .write_from = 0},
+								  weld::detail::kSmallBuffers);
 		ASSERT_TRUE(applied.has_value()) << applied.error().detail;
 		EXPECT_EQ(output, new_data);
 		EXPECT_GT(calls, 64U);

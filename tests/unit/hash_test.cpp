@@ -16,8 +16,8 @@ TEST(Hash, EveryBuildGivesTheSameHash)
 {
 	RecordProperty("avx2", weld::detail::hash_uses_avx2() ? "yes" : "no");
 	const weld_test::Bytes data = weld_test::random_bytes(3'000'000, 9);
-	for (const std::size_t size : {0U, 1U, 16U, 17U, 128U, 129U, 240U, 241U, 1023U, 1024U, 1025U, 4096U, 65536U,
-				       1'000'003U, 3'000'000U}) {
+	for (const std::size_t size :
+	     {0U, 1U, 16U, 17U, 128U, 129U, 240U, 241U, 1023U, 1024U, 1025U, 4096U, 65536U, 1'000'003U, 3'000'000U}) {
 		const std::span<const std::byte> part(data.data(), size);
 		const weld::Hash expected = weld::detail::hash_of_portable(part);
 		EXPECT_EQ(weld::detail::hash_of(part), expected) << size;

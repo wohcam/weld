@@ -83,7 +83,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 		    (!in_memory && in_memory.error().code != result.error().code)) {
 			__builtin_trap();
 		}
-		const auto buffered = [&](const weld::detail::ApplyThreads &threads, const weld::detail::BufferSizes &sizes) {
+		const auto buffered = [&](const weld::detail::ApplyThreads &threads,
+					  const weld::detail::BufferSizes &sizes) {
 			Old old_file{old_data};
 			std::span<const std::byte> again = patch;
 			auto read = reader(again);
@@ -94,7 +95,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 			};
 			const auto applied = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
 									  weld::detail::patch_reader(read),
-									  weld::detail::writer(sink), options, threads, sizes);
+									  weld::detail::writer(sink), options, threads,
+									  sizes);
 			if (applied.has_value() != result.has_value() || (applied && output != streamed) ||
 			    (!applied && applied.error().code != result.error().code)) {
 				__builtin_trap();
@@ -112,17 +114,18 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 		for (const auto build : {weld::detail::ZstdBuild::kPortable, weld::detail::ZstdBuild::kBmi2}) {
 			if (weld::detail::use_zstd_build(build)) {
 				buffered({.decompress = true, .write_from = std::nullopt}, {});
-				buffered({.decompress = false, .write_from = std::nullopt}, weld::detail::kSmallBuffers);
+				buffered({.decompress = false, .write_from = std::nullopt},
+					 weld::detail::kSmallBuffers);
 			}
 		}
 		weld::detail::use_zstd_build(std::nullopt);
 #ifdef __linux__
 		// apply_file's mapped old file: old in a mapping of a memory file, every read of it under the guard.
-		static const int file = memfd_create("fuzz_apply_old", 0);
-		if (!old_data.empty() && file >= 0 && weld::detail::install_read_guard() &&
-		    ftruncate(file, static_cast<off_t>(old_data.size())) == 0 &&
-		    pwrite(file, old_data.data(), old_data.size(), 0) == static_cast<ssize_t>(old_data.size())) {
-			void *view = mmap(nullptr, old_data.size(), PROT_READ, MAP_PRIVATE, file, 0);
+		static const int kOldFile = memfd_create("fuzz_apply_old", 0);
+		if (!old_data.empty() && kOldFile >= 0 && weld::detail::install_read_guard() &&
+		    ftruncate(kOldFile, static_cast<off_t>(old_data.size())) == 0 &&
+		    pwrite(kOldFile, old_data.data(), old_data.size(), 0) == static_cast<ssize_t>(old_data.size())) {
+			void *view = mmap(nullptr, old_data.size(), PROT_READ, MAP_PRIVATE, kOldFile, 0);
 			if (view == MAP_FAILED) {
 				__builtin_trap();
 			}
@@ -134,8 +137,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 				return mapped_out.size() <= new_size;
 			};
 			const auto mapped = weld::detail::apply_in_memory(
-				{static_cast<const std::byte *>(view), old_data.size()}, weld::detail::patch_reader(mapped_read),
-				weld::detail::writer(mapped_sink), options,
+				{static_cast<const std::byte *>(view), old_data.size()},
+				weld::detail::patch_reader(mapped_read), weld::detail::writer(mapped_sink), options,
 				{.decompress = patch.size() >= weld::detail::kPipelinedPatch, .write_from = 0},
 				weld::detail::guard_mapped_read);
 			munmap(view, old_data.size());

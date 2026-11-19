@@ -103,16 +103,19 @@ Error explain(Error error, const OldFile &old_file, const PatchFile &patch, cons
 // gone when this returns, so before the output is renamed.
 std::expected<void, Error> apply_files([[maybe_unused]] InputFile &old_input, OldFile &old_source,
 				       PatchFile &patch_source, NewFile &sink, const ApplyThreads &threads,
-				       const ApplyOptions &options, [[maybe_unused]] const FileOptions &file_options) noexcept
+				       const ApplyOptions &options,
+				       [[maybe_unused]] const FileOptions &file_options) noexcept
 {
 #ifdef __linux__
 	if (file_options.map_old && old_input.size() != 0 && install_read_guard()) {
 		if (const std::expected<MappedFile, Error> mapped = MappedFile::open(old_input); mapped) {
-			std::expected<void, Error> applied = apply_in_memory(mapped->bytes(), patch_reader(patch_source),
-									     writer(sink), options, threads, guard_mapped_read);
+			std::expected<void, Error> applied = apply_in_memory(mapped->bytes(),
+									     patch_reader(patch_source), writer(sink),
+									     options, threads, guard_mapped_read);
 			// A read of the mapping that fails goes through no file object: the file shrank under it, which a read
 			// through the file reports as an I/O error.
-			if (!applied && applied.error().code == ErrorCode::kIo && !patch_source.failed && !sink.failed) {
+			if (!applied && applied.error().code == ErrorCode::kIo && !patch_source.failed &&
+			    !sink.failed) {
 				old_input.fail(std::make_error_code(std::errc::io_error));
 				old_source.failed = true;
 			}
@@ -165,9 +168,9 @@ std::expected<void, Error> apply_file(const std::filesystem::path &old_file, con
 	detail::OldFile old_source{&*old_input};
 	detail::PatchFile patch_source{&*patch_input};
 	detail::NewFile sink{&*output};
-	std::expected<void, Error> applied =
-		detail::apply_files(*old_input, old_source, patch_source, sink,
-				    detail::apply_threads(patch_input->size()), options, file_options);
+	std::expected<void, Error> applied = detail::apply_files(*old_input, old_source, patch_source, sink,
+								 detail::apply_threads(patch_input->size()), options,
+								 file_options);
 	if (!applied) {
 		return std::unexpected(detail::explain(std::move(applied.error()), old_source, patch_source, sink));
 	}

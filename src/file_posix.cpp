@@ -221,7 +221,8 @@ void pass_on(int signal, siginfo_t *info, void *context) noexcept
 	// The kernel raises a fault itself (si_code above 0); kill, raise and sigqueue do not.
 	const bool fault = info->si_code > 0;
 	const struct sigaction previous = previous_bus;
-	if ((previous.sa_flags & SA_SIGINFO) == 0 && (previous.sa_handler == SIG_DFL || previous.sa_handler == SIG_IGN)) {
+	if ((previous.sa_flags & SA_SIGINFO) == 0 &&
+	    (previous.sa_handler == SIG_DFL || previous.sa_handler == SIG_IGN)) {
 		if (previous.sa_handler == SIG_IGN && !fault) {
 			return;
 		}

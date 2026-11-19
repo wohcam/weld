@@ -117,7 +117,8 @@ TEST(ZstdDecoder, EveryBuildDecodesTheSame)
 	const Bytes frame = compress(data);
 	for (const ZstdBuild build : supported_builds()) {
 		for (const std::size_t piece : {std::size_t{7}, std::size_t{4096}, frame.size() + data.size()}) {
-			EXPECT_EQ(decode(build, frame, data.size(), piece), data) << static_cast<int>(build) << " " << piece;
+			EXPECT_EQ(decode(build, frame, data.size(), piece), data)
+				<< static_cast<int>(build) << " " << piece;
 		}
 	}
 }
@@ -132,7 +133,8 @@ TEST(ZstdDecoder, EveryBuildRejectsTheSameCorruptFrames)
 		corrupt[bit / 8] ^= static_cast<std::byte>(1U << (bit % 8));
 		const std::optional<Bytes> expected = decode(builds.front(), corrupt, data.size() * 2, 64);
 		for (const ZstdBuild build : std::span(builds).subspan(1)) {
-			EXPECT_EQ(decode(build, corrupt, data.size() * 2, 64), expected) << static_cast<int>(build) << " " << bit;
+			EXPECT_EQ(decode(build, corrupt, data.size() * 2, 64), expected)
+				<< static_cast<int>(build) << " " << bit;
 		}
 	}
 	for (std::size_t size = 0; size < frame.size(); ++size) {
@@ -149,7 +151,8 @@ TEST(ZstdDecoder, StreamSizeFitsEveryBuild)
 			const std::size_t size = weld::detail::zstd_stream_size(std::size_t{1} << log);
 			EXPECT_GE(size, ZSTD_estimateDStreamSize(std::size_t{1} << log));
 			Bytes workspace(size);
-			EXPECT_NE(weld::detail::zstd_decoder(build).init_static(workspace.data(), workspace.size()), nullptr)
+			EXPECT_NE(weld::detail::zstd_decoder(build).init_static(workspace.data(), workspace.size()),
+				  nullptr)
 				<< static_cast<int>(build) << " " << log;
 		}
 	}

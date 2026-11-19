@@ -33,8 +33,8 @@ cmake --workflow --preset gcc-debug
 |---|---|---|
 | `msvc-debug`, `msvc-release` | MSVC | Debug, Release |
 | `msvc-asan` | MSVC | Debug with AddressSanitizer |
-| `clangcl-debug`, `clangcl-release` | clang-cl | Debug with clang-tidy, Release |
-| `clangcl-fuzz` | clang-cl | libFuzzer instrumentation with AddressSanitizer |
+| `clangcl-debug`, `clangcl-release` | clang-cl | Debug, Release, both with clang-tidy |
+| `clangcl-fuzz` | clang-cl | libFuzzer instrumentation with AddressSanitizer, and clang-tidy |
 | `gcc-debug`, `gcc-release` | GCC | Debug, Release |
 | `clang-debug`, `clang-release` | Clang | Debug with clang-tidy, Release |
 | `clang-asan` | Clang | Debug with AddressSanitizer and UndefinedBehaviorSanitizer |
@@ -42,6 +42,9 @@ cmake --workflow --preset gcc-debug
 | `clang-coverage` | Clang | Debug with source-based coverage |
 
 Each name is a configure, build, test and workflow preset; build folders are `build/<preset>`.
+`tidy` is only a configure and build preset: a clang-cl debug configuration without the module,
+whose `build/tidy/compile_commands.json` is for a whole-tree
+`run-clang-tidy -p build/tidy -extra-arg=/EHsc`.
 Warnings are errors. Debug and fuzz builds turn on the standard library's precondition checks
 (`_MSVC_STL_HARDENING` or `_GLIBCXX_ASSERTIONS`). Windows builds link the static CRT, as the
 `x64-windows-static` triplet does.
@@ -78,7 +81,7 @@ cd build/clang-fuzz/tests/fuzz
 | `WELD_BUILD_TESTS` | on when weld is the top-level project | Build the tests |
 | `WELD_BUILD_TOOL` | on when weld is the top-level project | Build the `weld` tool (the tests build it too) |
 | `WELD_BUILD_MODULE` | on with a Ninja generator and MSVC 19.51, Clang 22 or GCC 16 | Build `weld::module` |
-| `WELD_IMPORT_STD` | on where `WELD_BUILD_MODULE` is, with CMake 4.5, except Windows sanitiser and fuzz builds and clang-cl with clang-tidy | weld's own sources use `import std;` |
+| `WELD_IMPORT_STD` | on where `WELD_BUILD_MODULE` is, with CMake 4.5, except Windows sanitiser and fuzz builds | weld's own sources use `import std;` |
 | `WELD_CLANG_TIDY` | off | Run clang-tidy on weld's sources |
 | `WELD_HARDENED_STDLIB` | off | Standard library precondition checks |
 | `WELD_SANITIZERS` | empty | `address`, `undefined` |

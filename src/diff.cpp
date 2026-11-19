@@ -59,8 +59,7 @@ unsigned threads_within(std::uint64_t budget, std::uint64_t held, std::uint64_t 
 }
 
 template<class Index>
-std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Workers &workers,
-				const DiffOptions &options)
+std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Workers &workers, const DiffOptions &options)
 {
 	std::vector<Index> sa(packed.old_view.size());
 	if (packed.old_view.size() >= kParallelIndex) {
@@ -73,19 +72,17 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 	std::vector<std::vector<Copy>> found(blocks);
 	held += (sa.size() + ranges.size()) * sizeof(Index);
 	std::atomic<std::size_t> next{0};
-	workers.run(threads_within(options.memory_budget, held, kSearchThreadMemory, workers.count()),
-		    [&](std::size_t) {
-			    for (std::size_t block = next++; block < blocks && !options.stop.stop_requested();
-				 block = next++) {
-				    const std::size_t begin = block * kSearchBlock;
-				    const auto part = packed.new_view.subspan(
-					    begin, std::min(kSearchBlock, packed.new_view.size() - begin));
-				    found[block] = match<Index>(packed.old_view, sa, ranges, part, nullptr, LiteralPricing::kPlain);
-				    for (Copy &copy : found[block]) {
-					    copy.new_pos += begin;
-				    }
-			    }
-		    });
+	workers.run(threads_within(options.memory_budget, held, kSearchThreadMemory, workers.count()), [&](std::size_t) {
+		for (std::size_t block = next++; block < blocks && !options.stop.stop_requested(); block = next++) {
+			const std::size_t begin = block * kSearchBlock;
+			const auto part =
+				packed.new_view.subspan(begin, std::min(kSearchBlock, packed.new_view.size() - begin));
+			found[block] = match<Index>(packed.old_view, sa, ranges, part, nullptr, LiteralPricing::kPlain);
+			for (Copy &copy : found[block]) {
+				copy.new_pos += begin;
+			}
+		}
+	});
 	std::vector<Copy> copies;
 	for (const std::vector<Copy> &part : found) {
 		copies.insert(copies.end(), part.begin(), part.end());
@@ -154,13 +151,12 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	std::expected<std::vector<std::byte>, Error> patch =
-		encode(old_data, new_data, copies,
-		       {.level = options.level,
-			.window_log = options.window_log,
-			.threads = workers.count(),
-			.memory_budget = options.memory_budget,
-			.chunk_size = layout.chunk_size});
+	std::expected<std::vector<std::byte>, Error> patch = encode(old_data, new_data, copies,
+								    {.level = options.level,
+								     .window_log = options.window_log,
+								     .threads = workers.count(),
+								     .memory_budget = options.memory_budget,
+								     .chunk_size = layout.chunk_size});
 	if (!patch) {
 		return patch;
 	}
@@ -174,8 +170,8 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	const ApplyThreads threads = apply_threads(patch->size());
 	SpanOld old_file{old_data};
 	std::expected<void, Error> applied =
-		layout.check_buffers ? apply_buffered(old_reader(old_file), patch_reader(source), writer(compare), check,
-						      threads, *layout.check_buffers)
+		layout.check_buffers ? apply_buffered(old_reader(old_file), patch_reader(source), writer(compare),
+						      check, threads, *layout.check_buffers)
 				     : apply_in_memory(old_data, patch_reader(source), writer(compare), check, threads);
 	if (!applied) {
 		if (applied.error().code == ErrorCode::kCancelled) {

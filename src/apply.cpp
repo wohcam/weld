@@ -424,10 +424,12 @@ private:
 			if (request.kind == Request::Kind::kChunk) {
 				header_ = read_chunk_header();
 				reached_ = input_.offset();
-				const bool fits = header_ && (*header_)[1] <= control_.size() && (*header_)[2] <= runs_.size();
+				const bool fits = header_ && (*header_)[1] <= control_.size() &&
+						  (*header_)[2] <= runs_.size();
 				publish(++delivered);
-				if (fits && (!decompress(control_.first(static_cast<std::size_t>((*header_)[1])), delivered) ||
-					     !decompress(runs_.first(static_cast<std::size_t>((*header_)[2])), delivered))) {
+				if (fits &&
+				    (!decompress(control_.first(static_cast<std::size_t>((*header_)[1])), delivered) ||
+				     !decompress(runs_.first(static_cast<std::size_t>((*header_)[2])), delivered))) {
 					return;
 				}
 			} else if (request.kind == Request::Kind::kData) {
@@ -942,7 +944,8 @@ private:
 				if (std::expected<void, Error> result = body_.data(literal_at + piece); !result) {
 					return result;
 				}
-				if (std::expected<void, Error> result = write(data.subspan(literal_at, piece)); !result) {
+				if (std::expected<void, Error> result = write(data.subspan(literal_at, piece));
+				    !result) {
 					return result;
 				}
 				literal_at += piece;
@@ -974,7 +977,8 @@ private:
 	// Loads the window at position, stopping at cap, and feeds the old hash the part of it not hashed yet.
 	std::expected<void, Error> load_window(std::uint64_t position, std::uint64_t cap) noexcept
 	{
-		const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(sizes_.old_window, cap - position));
+		const auto length =
+			static_cast<std::size_t>(std::min<std::uint64_t>(sizes_.old_window, cap - position));
 		if (std::expected<void, Error> result = read_old(position, window().first(length)); !result) {
 			return result;
 		}
@@ -1010,8 +1014,8 @@ private:
 
 	std::expected<void, Error> load_back_window(std::uint64_t position) noexcept
 	{
-		const auto length =
-			static_cast<std::size_t>(std::min<std::uint64_t>(sizes_.back_window, header_.old_size - position));
+		const auto length = static_cast<std::size_t>(
+			std::min<std::uint64_t>(sizes_.back_window, header_.old_size - position));
 		if (std::expected<void, Error> result = read_old(position, back_window().first(length)); !result) {
 			return result;
 		}
@@ -1276,10 +1280,11 @@ private:
 				if (std::expected<void, Error> result = flush(); !result) {
 					return result;
 				}
-				std::span<std::byte> rest = buffers_.source.subspan(job.source + static_cast<std::size_t>(done),
-										     static_cast<std::size_t>(left));
+				std::span<std::byte> rest = buffers_.source.subspan(
+					job.source + static_cast<std::size_t>(done), static_cast<std::size_t>(left));
 				while (!rest.empty()) {
-					const std::span<std::byte> target = rest.first(std::min(rest.size(), slot_size_));
+					const std::span<std::byte> target =
+						rest.first(std::min(rest.size(), slot_size_));
 					if (std::expected<void, Error> result =
 						    body_.data(std::min(others.size(), other_at + target.size()));
 					    !result) {
@@ -1298,12 +1303,14 @@ private:
 					return result;
 				}
 			}
-			const auto piece = static_cast<std::size_t>(std::min<std::uint64_t>(left, slot_size_ - out_fill_));
+			const auto piece =
+				static_cast<std::size_t>(std::min<std::uint64_t>(left, slot_size_ - out_fill_));
 			const std::span<std::byte> target = slot().subspan(out_fill_, piece);
 			if (!copy_from(target.data(), from + done, piece)) {
 				return memory_failed();
 			}
-			if (std::expected<void, Error> result = body_.data(std::min(others.size(), other_at + piece)); !result) {
+			if (std::expected<void, Error> result = body_.data(std::min(others.size(), other_at + piece));
+			    !result) {
 				return result;
 			}
 			runs.apply(target, others, other_at);
@@ -1357,7 +1364,8 @@ private:
 	std::expected<void, Error> written() const noexcept
 	{
 		if (behind_->failed()) {
-			return std::unexpected(make_error(ErrorCode::kIo, body_.offset(), "writing the new file failed"));
+			return std::unexpected(
+				make_error(ErrorCode::kIo, body_.offset(), "writing the new file failed"));
 		}
 		return {};
 	}
@@ -1532,8 +1540,8 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 
 	const ZstdDecoder &zstd = zstd_decoder();
 	ZSTD_DStream *stream = zstd.init_static(workspace.span().data(), workspace_size);
-	if (stream == nullptr || ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_windowLogMax,
-								 static_cast<int>(header->window_log))) != 0) {
+	if (stream == nullptr ||
+	    ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_windowLogMax, static_cast<int>(header->window_log))) != 0) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "zstd could not start"));
 	}
 	if (std::expected<void, Error> result = check_frame(input, *header); !result) {
@@ -1573,8 +1581,9 @@ ApplyThreads apply_threads(std::uint64_t patch_size) noexcept
 	ApplyThreads threads{.decompress = patch_size >= kPipelinedPatch && hardware > 1};
 	if (hardware > (threads.decompress ? 2U : 1U)) {
 		threads.write_from = kWriteBehindOutput;
-		threads.write_up_to = patch_size > threads.write_up_to / kWriteBehindRatio ? threads.write_up_to
-											   : patch_size * kWriteBehindRatio;
+		threads.write_up_to = patch_size > threads.write_up_to / kWriteBehindRatio
+					      ? threads.write_up_to
+					      : patch_size * kWriteBehindRatio;
 	}
 	return threads;
 }
@@ -1612,8 +1621,8 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 	// inputs, which the caller holds already, whatever size a patch states.
 	if (const std::expected<PatchInfo, Error> info = inspect(patch); info) {
 		try {
-			result.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(info->new_size,
-											 old_data.size() + patch.size())));
+			result.reserve(static_cast<std::size_t>(
+				std::min<std::uint64_t>(info->new_size, old_data.size() + patch.size())));
 		} catch (const std::exception &) {
 			return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 		}
@@ -1629,9 +1638,9 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 		}
 	};
 	detail::SpanSource source{patch};
-	std::expected<void, Error> applied =
-		detail::apply_in_memory(old_data, detail::patch_reader(source), detail::writer(sink), options,
-					detail::apply_threads(patch.size()));
+	std::expected<void, Error> applied = detail::apply_in_memory(old_data, detail::patch_reader(source),
+								     detail::writer(sink), options,
+								     detail::apply_threads(patch.size()));
 	if (!applied) {
 		if (out_of_memory) {
 			return std::unexpected(

@@ -13,7 +13,6 @@ import std;
 #include <functional>
 #include <mutex>
 #include <thread>
-#include <type_traits>
 #include <vector>
 #endif
 
@@ -85,7 +84,7 @@ public:
 		}
 	}
 
-	template<class Work> void run(std::size_t count, Work &&work)
+	template<class Work> void run(std::size_t count, const Work &work)
 	{
 		if (workers_.empty() || count <= 1) {
 			for (std::size_t i = 0; i < count; ++i) {
@@ -95,7 +94,9 @@ public:
 		}
 		{
 			const std::scoped_lock lock(mutex_);
-			task_ = [&work](std::size_t i) { work(i); };
+			task_ = [&work](std::size_t i) {
+				work(i);
+			};
 			count_ = count;
 			next_.store(0);
 			std::ranges::fill(failures_, nullptr);
@@ -190,7 +191,9 @@ public:
 			return;
 		}
 		context_ = &step;
-		call_ = [](const void *context, unsigned member) { (*static_cast<const Step *>(context))(member); };
+		call_ = [](const void *context, unsigned member) {
+			(*static_cast<const Step *>(context))(member);
+		};
 		pending_.store(size_ - 1, std::memory_order_relaxed);
 		round_.fetch_add(1, std::memory_order_release);
 		round_.notify_all();
@@ -214,7 +217,7 @@ public:
 	}
 
 	// Runs body(team) on one thread of workers while up to size - 1 others serve as the team's members.
-	template<class Body> static void with(Workers &workers, unsigned size, Body &&body)
+	template<class Body> static void with(Workers &workers, unsigned size, const Body &body)
 	{
 		Team team(std::max(1U, std::min(size, workers.count())));
 		workers.run(team.size_, [&](std::size_t member) {

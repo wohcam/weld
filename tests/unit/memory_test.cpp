@@ -16,15 +16,31 @@
 
 namespace {
 
-std::atomic<bool> counting{false};
-std::atomic<std::uint64_t> allocated{0};
+std::atomic<bool> &counting() noexcept
+{
+	static std::atomic<bool> flag{false};
+	return flag;
+}
+
+std::atomic<std::uint64_t> &allocated() noexcept
+{
+	static std::atomic<std::uint64_t> total{0};
+	return total;
+}
 
 void *allocate(std::size_t size) noexcept
 {
-	if (counting) {
-		allocated += size;
+	if (counting()) {
+		allocated() += size;
 	}
+	// NOLINTNEXTLINE(cppcoreguidelines-no-malloc): a replaced operator new cannot allocate with new.
 	return std::malloc(size == 0 ? 1 : size);
+}
+
+void release(void *block) noexcept
+{
+	// NOLINTNEXTLINE(cppcoreguidelines-no-malloc): frees what allocate took from malloc.
+	std::free(block);
 }
 
 } // namespace
@@ -43,44 +59,44 @@ void *operator new[](std::size_t size)
 	return operator new(size);
 }
 
-void *operator new(std::size_t size, const std::nothrow_t &) noexcept
+void *operator new(std::size_t size, [[maybe_unused]] const std::nothrow_t &tag) noexcept
 {
 	return allocate(size);
 }
 
-void *operator new[](std::size_t size, const std::nothrow_t &) noexcept
+void *operator new[](std::size_t size, [[maybe_unused]] const std::nothrow_t &tag) noexcept
 {
 	return allocate(size);
 }
 
-void operator delete(void *memory) noexcept
+void operator delete(void *block) noexcept
 {
-	std::free(memory);
+	release(block);
 }
 
-void operator delete[](void *memory) noexcept
+void operator delete[](void *block) noexcept
 {
-	std::free(memory);
+	release(block);
 }
 
-void operator delete(void *memory, std::size_t) noexcept
+void operator delete(void *block, [[maybe_unused]] std::size_t size) noexcept
 {
-	std::free(memory);
+	release(block);
 }
 
-void operator delete[](void *memory, std::size_t) noexcept
+void operator delete[](void *block, [[maybe_unused]] std::size_t size) noexcept
 {
-	std::free(memory);
+	release(block);
 }
 
-void operator delete(void *memory, const std::nothrow_t &) noexcept
+void operator delete(void *block, [[maybe_unused]] const std::nothrow_t &tag) noexcept
 {
-	std::free(memory);
+	release(block);
 }
 
-void operator delete[](void *memory, const std::nothrow_t &) noexcept
+void operator delete[](void *block, [[maybe_unused]] const std::nothrow_t &tag) noexcept
 {
-	std::free(memory);
+	release(block);
 }
 
 namespace {
@@ -107,16 +123,16 @@ TEST(ApplyMemory, AllocationsStayWithinTheHeader)
 				written += data.size();
 				return true;
 			};
-			allocated = 0;
-			counting = true;
+			allocated() = 0;
+			counting() = true;
 			const auto result = weld::detail::apply_buffered(
 				weld::detail::old_reader(old_file), weld::detail::patch_reader(source),
 				weld::detail::writer(sink), {}, threads,
 				{.map_from = std::numeric_limits<std::size_t>::max()});
-			counting = false;
+			counting() = false;
 			ASSERT_TRUE(result.has_value()) << result.error().detail;
 			EXPECT_EQ(written, new_data.size());
-			EXPECT_LE(allocated.load(), info->memory)
+			EXPECT_LE(allocated().load(), info->memory)
 				<< size << (threads.decompress ? " decompressing ahead" : "")
 				<< (threads.write_from ? " writing behind" : "");
 		}
