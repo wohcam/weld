@@ -426,9 +426,12 @@ std::expected<Image, ImageError> parse_image(ExeFile &file, TableBudget &budget)
 	std::expected<Image, ImageError> image = file.fits(0, 4) && file.le(0, 2) == 0x5A4D ? parse_pe(file, budget)
 											    : parse_elf(file, budget);
 	if (image) {
-		std::ranges::sort(image->relocated);
-		const auto [first, last] = std::ranges::unique(image->relocated);
-		image->relocated.erase(first, last);
+		std::vector<std::uint64_t> &places = image->relocated;
+		if (!std::ranges::is_sorted(places)) {
+			std::ranges::sort(places);
+		}
+		const auto [first, last] = std::ranges::unique(places);
+		places.erase(first, last);
 	}
 	return image;
 }
