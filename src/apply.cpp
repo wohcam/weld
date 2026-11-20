@@ -1576,28 +1576,10 @@ std::expected<void, Error> read_map(Body &body, PatchInput &input, const Header 
 	return check_frame(input, header);
 }
 
-// Starts count workers into workers on a thread of its own, which it returns; that thread is not joinable when it
-// could not start, and failure holds what allocating the workers threw. A thread takes tens of microseconds to
-// start, so the finder's 16 take most of a millisecond.
-std::jthread start_workers(std::optional<Workers> &workers, unsigned count, std::exception_ptr &failure) noexcept
-{
-	try {
-		return std::jthread([&workers, &failure, count] {
-			try {
-				workers.emplace(count);
-			} catch (...) {
-				failure = std::current_exception();
-			}
-		});
-	} catch (const std::exception &) {
-		return {};
-	}
-}
-
 // Reads the map and finds where old as the map predicts it differs from old, before anything is written. scratch
-// stages the map, then holds the finder's taken-bytes bitmap. The finder's threads start while the map is read and
-// old parsed, and end before it returns, so that what starting them allocated is free again for the threads that
-// start after it.
+// stages the map, then holds the finder's taken-bytes bitmap. The finder's threads take tens of microseconds each to
+// start, so they start while the map is read, old parsed and the finder's first steps run; they end before it
+// returns, so that what starting them allocated is free again for the threads that start after it.
 std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Header &header, ExeFile &old,
 				       std::span<std::byte> scratch, unsigned threads, std::vector<Block> &map,
 				       std::vector<OverlayField> &overlay) noexcept
@@ -1608,9 +1590,7 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 	try {
 		const auto count = static_cast<unsigned>(
 			std::clamp<std::uint64_t>(old.size() / kFinderBytesPerThread, 1, threads));
-		std::optional<Workers> workers;
-		std::exception_ptr failure;
-		std::jthread starter = count > 1 ? start_workers(workers, count, failure) : std::jthread();
+		Workers workers(count, std::defer_lock);
 		map.reserve(static_cast<std::size_t>(header.exe.map_blocks));
 		if (std::expected<void, Error> result = read_map(body, input, header, scratch, map); !result) {
 			return result;
@@ -1629,17 +1609,8 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 		overlay.reserve(static_cast<std::size_t>(header.exe.overlay_fields));
 		const std::span<std::byte> taken = scratch.first(static_cast<std::size_t>(taken_bytes(old.size())));
 		std::ranges::fill(taken, std::byte{0});
-		if (starter.joinable()) {
-			starter.join();
-		}
-		if (failure) {
-			std::rethrow_exception(failure);
-		}
-		if (!workers) {
-			workers.emplace(count);
-		}
-		const bool found = predict(*image, old, map, taken, budget, header.exe.overlay_fields, overlay,
-					   &*workers, scratch);
+		const bool found =
+			predict(*image, old, map, taken, budget, header.exe.overlay_fields, overlay, &workers, scratch);
 		if (old.failed()) {
 			return failed(ErrorCode::kIo, "reading the old file failed");
 		}

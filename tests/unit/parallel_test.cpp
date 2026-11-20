@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <fstream>
+#include <optional>
 #include <string>
 #endif
 
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -165,12 +167,40 @@ TEST(Workers, RunAFirstJobOnTheCallingThread)
 	}
 }
 
+// Workers that start on a thread of their own count as asked for until a job of more than one index waits for them,
+// and run a job of one index on the caller before then. Half the pools are destroyed while they may still be starting.
+TEST(Workers, StartWhileTheCallerGoesOn)
+{
+	const std::thread::id caller = std::this_thread::get_id();
+	for (int round = 0; round < 200; ++round) {
+		weld::detail::Workers workers(8, std::defer_lock);
+		EXPECT_EQ(workers.count(), 8U);
+		if (round % 2 == 0) {
+			continue;
+		}
+		bool on_caller = false;
+		workers.run(1, [&](std::size_t) { on_caller = std::this_thread::get_id() == caller; });
+		EXPECT_TRUE(on_caller);
+		EXPECT_EQ(workers.count(), 8U);
+		std::atomic<int> done{0};
+		workers.run(64, [&](std::size_t) { ++done; });
+		EXPECT_EQ(done.load(), 64);
+		EXPECT_GE(workers.count(), 1U);
+		EXPECT_LE(workers.count(), 8U);
+	}
+	weld::detail::Workers one(1, std::defer_lock);
+	EXPECT_EQ(one.count(), 1U);
+	std::atomic<int> done{0};
+	one.run(5, [&](std::size_t) { ++done; });
+	EXPECT_EQ(done.load(), 5);
+}
+
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 // An address space limit that leaves room for about two thread stacks makes thread creation fail partway.
 TEST(Workers, RunOnTheThreadsThatStart)
 {
 	GTEST_FLAG_SET(death_test_style, "threadsafe");
-	for (const bool grow : {false, true}) {
+	for (const int how : {0, 1, 2}) {
 		EXPECT_EXIT(
 			{
 				pthread_attr_t attributes{};
@@ -190,13 +220,18 @@ TEST(Workers, RunOnTheThreadsThatStart)
 				getrlimit(RLIMIT_AS, &limit);
 				limit.rlim_cur = mapped + (stack * 5 / 2);
 				setrlimit(RLIMIT_AS, &limit);
-				weld::detail::Workers workers(grow ? 1U : 16U);
-				if (grow) {
-					workers.grow(16);
+				std::optional<weld::detail::Workers> workers;
+				if (how == 2) {
+					workers.emplace(16U, std::defer_lock);
+				} else {
+					workers.emplace(how == 1 ? 1U : 16U);
+				}
+				if (how == 1) {
+					workers->grow(16);
 				}
 				std::atomic<int> done{0};
-				workers.run(100, [&](std::size_t) { ++done; });
-				_exit(workers.count() > 1 && workers.count() < 16 && done == 100 ? 0 : 1);
+				workers->run(100, [&](std::size_t) { ++done; });
+				_exit(workers->count() > 1 && workers->count() < 16 && done == 100 ? 0 : 1);
 			},
 			testing::ExitedWithCode(0), "");
 	}

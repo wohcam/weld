@@ -61,11 +61,33 @@ public:
 		}
 	}
 
+	// As Workers(threads), but the threads start on a thread of their own while the caller goes on. Until the first
+	// run() of more than one index, which waits for them, count() is threads.
+	Workers(unsigned threads, std::defer_lock_t /*defer*/) : failures_(std::max(1U, threads))
+	{
+		workers_.reserve(threads - 1);
+		if (threads <= 1) {
+			return;
+		}
+		planned_ = threads;
+		try {
+			starter_ = std::jthread([this, threads] {
+				for (std::size_t slot = 1; slot < threads && start(slot); ++slot) {
+				}
+			});
+		} catch (const std::exception &) {
+			planned_ = 0;
+			for (std::size_t slot = 1; slot < threads && start(slot); ++slot) {
+			}
+		}
+	}
+
 	Workers(const Workers &) = delete;
 	Workers &operator=(const Workers &) = delete;
 
 	~Workers()
 	{
+		started();
 		{
 			const std::scoped_lock lock(mutex_);
 			stop_ = true;
@@ -73,12 +95,16 @@ public:
 		wake_.notify_all();
 	}
 
-	unsigned count() const noexcept { return static_cast<unsigned>(workers_.size() + 1); }
+	unsigned count() const noexcept
+	{
+		return planned_ != 0 ? planned_ : static_cast<unsigned>(workers_.size() + 1);
+	}
 
 	// Called between jobs, while every worker is idle. It may throw on allocation failure, as construction does;
 	// a failed thread start keeps the workers that did start.
 	void grow(unsigned threads)
 	{
+		started();
 		if (threads <= count()) {
 			return;
 		}
@@ -96,7 +122,10 @@ public:
 	// As run(count, work), with the calling thread doing first() before it takes indices. first must not throw.
 	template<class Work, class First> void run(std::size_t count, const Work &work, const First &first)
 	{
-		if (workers_.empty() || count <= 1) {
+		if (count > 1) {
+			started();
+		}
+		if (count <= 1 || workers_.empty()) {
 			first();
 			for (std::size_t i = 0; i < count; ++i) {
 				work(i);
@@ -129,6 +158,14 @@ public:
 	}
 
 private:
+	void started()
+	{
+		if (starter_.joinable()) {
+			starter_.join();
+			planned_ = 0;
+		}
+	}
+
 	bool start(std::size_t slot) noexcept
 	{
 		try {
@@ -184,6 +221,8 @@ private:
 	std::size_t active_ = 0;
 	unsigned generation_ = 0;
 	bool stop_ = false;
+	unsigned planned_ = 0;
+	std::jthread starter_;
 	// Last, so that the threads join before the members they use are destroyed.
 	std::vector<std::jthread> workers_;
 };
