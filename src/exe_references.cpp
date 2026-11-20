@@ -217,13 +217,11 @@ public:
 		const auto [first, last] = std::ranges::unique(unwinds);
 		unwinds.erase(first, last);
 		// The unwind infos in the rules' order, by RVA, as file offsets.
-		std::size_t kept = 0;
-		for (const std::uint64_t rva : unwinds) {
-			if (const std::optional<std::uint64_t> o = to_offset(image_, rva); o && fits(*o, 4)) {
-				unwinds[kept++] = *o;
-			}
-		}
-		unwinds.resize(kept);
+		for_all(unwinds.size(), [&](std::size_t i) {
+			const std::optional<std::uint64_t> o = to_offset(image_, unwinds[i]);
+			unwinds[i] = o && fits(*o, 4) ? *o : kNowhere;
+		});
+		std::erase(unwinds, kNowhere);
 		// A piece may begin at an unwind info at or past every field of those before it in the view.
 		const auto reach = [&](std::uint64_t o, const FileView &view) {
 			const std::uint64_t flags = view.le(o, 1) >> 3U;
@@ -500,6 +498,17 @@ private:
 		}
 	}
 
+	// Calls each(i) for i from 0 to count - 1, on the workers when there are many.
+	template<class Each> void for_all(std::size_t count, const Each &each)
+	{
+		const std::size_t pieces = std::min(pieces_wanted(), (count / kItemGrain) + 1);
+		run(pieces, [&](std::size_t k, Batch &) {
+			for (std::size_t i = k * count / pieces; i < (k + 1) * count / pieces; ++i) {
+				each(i);
+			}
+		});
+	}
+
 	// Finds the fields of items 0 to count - 1. Item i reads only the bytes from lo(i) to hi(i, view). A view holds
 	// a run of items whose bytes lie in it with lo not going down; it is cut into pieces that run at once, each
 	// beginning at an item for which split(i, view) holds, a fresh copy of split being called for each item after
@@ -666,20 +675,25 @@ private:
 		if (!reserve(starts, entries + fde_starts_.size(), TableBudget::kEntry)) {
 			return false;
 		}
-		for (std::uint64_t entry = image_.pdata.offset; entry < image_.pdata.offset + image_.pdata.size;
-		     entry += 12) {
-			if (const std::optional<std::uint64_t> o = to_offset(image_, file_.le(entry, 4))) {
-				starts.push_back(*o);
-			}
-		}
-		for (const std::uint64_t fde : fde_starts_) {
-			if (const std::optional<std::uint64_t> o = to_offset(image_, fde)) {
-				starts.push_back(*o);
-			}
-		}
+		const auto pdata_starts = static_cast<std::size_t>(entries);
+		starts.resize(pdata_starts + fde_starts_.size());
+		const std::uint64_t pdata = image_.pdata.offset;
+		each(
+			pdata_starts, [&](std::size_t e) { return pdata + (std::uint64_t{12} * e); },
+			[&](std::size_t e, const FileView &) { return pdata + (std::uint64_t{12} * e) + 4; }, kAnywhere,
+			[&](auto &src, std::size_t e, Batch &) {
+				starts[e] =
+					to_offset(image_, src.le(pdata + (std::uint64_t{12} * e), 4)).value_or(kNowhere);
+			});
+		for_all(fde_starts_.size(), [&](std::size_t i) {
+			starts[pdata_starts + i] = to_offset(image_, fde_starts_[i]).value_or(kNowhere);
+		});
 		sort_on(workers_, std::span(starts), [](std::uint64_t v) { return v; });
 		const auto [first, last] = std::ranges::unique(starts);
 		starts.erase(first, last);
+		if (!starts.empty() && starts.back() == kNowhere) {
+			starts.pop_back();
+		}
 		return true;
 	}
 
