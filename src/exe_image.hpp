@@ -158,7 +158,10 @@ public:
 	explicit ExeFile(std::span<const std::byte> file) noexcept : size_(file.size()), view_(file) {}
 	// window holds at least kMaxRead bytes.
 	ExeFile(OldReader reader, std::uint64_t size, std::span<std::byte> window) noexcept
-		: reader_(reader), size_(size), window_(window)
+		: reader_(reader),
+		  size_(size),
+		  window_(window),
+		  half_(window.size() >= 4 * kMaxRead ? std::min(window.size() / 2, kSharedView) : 0)
 	{
 	}
 
@@ -181,28 +184,39 @@ public:
 	// width bytes at offset, little-endian; the caller has checked that they lie inside the file.
 	std::uint64_t le(std::uint64_t offset, unsigned width) noexcept;
 	// As much of the file from offset on as one view holds, offset lying inside the file: the whole file in memory,
-	// or the window filled from offset. The view lasts until the next read.
-	FileView view(std::uint64_t offset) noexcept
-	{
-		if (window_.empty()) {
-			return {view_, 0};
-		}
-		load(offset, window_.size());
-		return {view_, begin_};
-	}
+	// or a part of the window filled from offset, or the read ahead when it began at most kMaxRead bytes before
+	// offset. The view lasts until the next read other than read_ahead().
+	FileView view(std::uint64_t offset) noexcept;
+	// Fills the part of the window that the current view does not use from offset, for a view() soon after, while
+	// the current view stays as it is. Nothing is read when the file is in memory or the window is too small to
+	// share.
+	void read_ahead(std::uint64_t offset) noexcept;
 
 private:
 	// A read of a few bytes fills only this much of the window: the parser's reads jump about the file, and
 	// refilling a window of many MiB for each would cost more than the reads.
 	static constexpr std::size_t kSmallLoad = std::size_t{64} << 10;
+	// A view of a window shared with a read ahead holds at most this much: the read of the next view overlaps the
+	// work on this one, and the first read of each run of views is not overlapped.
+	static constexpr std::size_t kSharedView = std::size_t{2} << 20;
 
+	std::span<std::byte> part(unsigned which) const noexcept
+	{
+		return half_ == 0 ? window_ : window_.subspan(which * half_, half_);
+	}
+	std::span<const std::byte> fill(std::span<std::byte> into, std::uint64_t offset, std::size_t most) noexcept;
 	void load(std::uint64_t offset, std::size_t most) noexcept;
 
 	OldReader reader_{};
 	std::uint64_t size_;
 	std::span<std::byte> window_;
+	// Bytes of each of the window's two parts when a read ahead shares it, else 0.
+	std::size_t half_ = 0;
+	unsigned current_ = 0;
 	std::span<const std::byte> view_;
 	std::uint64_t begin_ = 0;
+	std::span<const std::byte> ahead_;
+	std::uint64_t ahead_begin_ = 0;
 	bool failed_ = false;
 };
 

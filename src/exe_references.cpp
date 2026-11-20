@@ -159,6 +159,9 @@ struct Cut {
 	std::array<std::uint64_t, kMeet / 64> tail{};
 };
 
+// An offset past the end of every file.
+constexpr std::uint64_t kNowhere = ~std::uint64_t{0};
+
 // For items of which no two overlap: a piece may begin at any of them.
 constexpr auto kAnywhere = [](std::size_t, const FileView &) {
 	return true;
@@ -377,16 +380,19 @@ public:
 				}
 			}
 			cuts[++pieces] = r;
-			run(pieces, [&](std::size_t k, Batch &out) {
-				Gather starts(fde_starts_, mutex);
-				for (std::uint64_t at = cuts[k]; at < cuts[k + 1];) {
-					const std::uint64_t body = at + 4;
-					const std::uint64_t next = body + view.le(at, 4);
-					fde(view, cies, body, next, view.le(body, 4), out, starts);
-					at = next;
-				}
-				starts.flush();
-			});
+			run(
+				pieces,
+				[&](std::size_t k, Batch &out) {
+					Gather starts(fde_starts_, mutex);
+					for (std::uint64_t at = cuts[k]; at < cuts[k + 1];) {
+						const std::uint64_t body = at + 4;
+						const std::uint64_t next = body + view.le(at, 4);
+						fde(view, cies, body, next, view.le(body, 4), out, starts);
+						at = next;
+					}
+					starts.flush();
+				},
+				!done && r + 8 <= end ? r : kNowhere);
 			if (done) {
 				break;
 			}
@@ -401,13 +407,21 @@ public:
 		if (!function_starts(starts)) {
 			return false;
 		}
-		for (const Section &s : image_.sections) {
-			if (!s.code || s.size == 0) {
+		const std::span<const Section> sections = image_.sections;
+		const auto swept = [](const Section &s) {
+			return s.code && s.size != 0;
+		};
+		for (std::size_t i = 0; i < sections.size(); ++i) {
+			const Section &s = sections[i];
+			if (!swept(s)) {
 				continue;
 			}
+			const std::span<const Section> rest = sections.subspan(i + 1);
+			const auto later = std::ranges::find_if(rest, swept);
+			const std::uint64_t after = later != rest.end() ? later->offset : kNowhere;
 			for (std::uint64_t pos = s.offset; pos < s.offset + s.size;) {
 				const FileView view = file_.view(pos);
-				pos = sweep(view, s, starts, pos);
+				pos = sweep(view, s, starts, pos, after);
 			}
 		}
 		return true;
@@ -464,16 +478,21 @@ private:
 		return workers_ == nullptr ? 1 : std::min<std::size_t>(kMaxPieces, std::size_t{4} * workers_->count());
 	}
 
-	// Runs piece(k, batch) for k from 0 to count - 1, on the workers when there are any.
-	template<class Piece> void run(std::size_t count, const Piece &piece)
+	// Runs piece(k, batch) for k from 0 to count - 1, on the workers when there are any, while the calling thread
+	// reads the view at ahead.
+	template<class Piece> void run(std::size_t count, const Piece &piece, std::uint64_t ahead = kNowhere)
 	{
 		const auto one = [&](std::size_t k) {
 			Batch out(found_);
 			piece(k, out);
 			out.flush();
 		};
-		if (workers_ != nullptr && count > 1) {
-			workers_->run(count, one);
+		if (workers_ != nullptr) {
+			workers_->run(count, one, [&] {
+				if (ahead != kNowhere) {
+					file_.read_ahead(ahead);
+				}
+			});
 		} else {
 			for (std::size_t k = 0; k < count; ++k) {
 				one(k);
@@ -517,11 +536,14 @@ private:
 				}
 			}
 			cuts[++pieces] = last;
-			run(pieces, [&](std::size_t k, Batch &out) {
-				for (std::size_t i = cuts[k]; i < cuts[k + 1]; ++i) {
-					item(view, i, out);
-				}
-			});
+			run(
+				pieces,
+				[&](std::size_t k, Batch &out) {
+					for (std::size_t i = cuts[k]; i < cuts[k + 1]; ++i) {
+						item(view, i, out);
+					}
+				},
+				last < count ? lo(last) : kNowhere);
 			first = last;
 		}
 	}
@@ -662,10 +684,11 @@ private:
 	}
 
 	// Sweeps from pos to the earlier of the section's end and where an instruction could run past the view, and
-	// returns where it stopped. The sweep restarts at every function start, so the code between two of them is a
-	// piece of its own; a long run without one is cut at guesses.
+	// returns where it stopped, while the next view is read: within kMaxRead bytes of this one's end, or at after
+	// when this one reaches the section's end. The sweep restarts at every function start, so the code between two
+	// of them is a piece of its own; a long run without one is cut at guesses.
 	std::uint64_t sweep(const FileView &view, const Section &s, std::span<const std::uint64_t> starts,
-			    std::uint64_t pos)
+			    std::uint64_t pos, std::uint64_t after)
 	{
 		const std::uint64_t stop = std::min(s.offset + s.size, view.end());
 		const std::size_t want = pieces_wanted();
@@ -694,23 +717,26 @@ private:
 			meet(view, s, starts, std::span(cuts).first(pieces + 1));
 		}
 		std::uint64_t reached = pos;
-		run(pieces, [&](std::size_t k, Batch &out) {
-			if (!cuts[k].valid) {
-				return;
-			}
-			std::size_t next = k + 1;
-			while (next < pieces && !cuts[next].valid) {
-				++next;
-			}
-			const std::uint64_t until = next < pieces ? cuts[next].from : stop;
-			const std::uint64_t end = walk(view, s, starts, cuts[k].from, until,
-						       [&](std::uint64_t at, const Instruction &insn) {
-							       instruction(view, s, at, insn, out);
-						       });
-			if (next == pieces) {
-				reached = end;
-			}
-		});
+		run(
+			pieces,
+			[&](std::size_t k, Batch &out) {
+				if (!cuts[k].valid) {
+					return;
+				}
+				std::size_t next = k + 1;
+				while (next < pieces && !cuts[next].valid) {
+					++next;
+				}
+				const std::uint64_t until = next < pieces ? cuts[next].from : stop;
+				const std::uint64_t end = walk(view, s, starts, cuts[k].from, until,
+							       [&](std::uint64_t at, const Instruction &insn) {
+								       instruction(view, s, at, insn, out);
+							       });
+				if (next == pieces) {
+					reached = end;
+				}
+			},
+			stop < s.offset + s.size ? stop - ExeFile::kMaxRead : after);
 		return reached;
 	}
 

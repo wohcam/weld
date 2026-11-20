@@ -327,6 +327,50 @@ TEST(ExeImage, SmallReadsFillPartOfALargeWindow)
 	}
 }
 
+// A view that begins where a read ahead began, or up to kMaxRead bytes after, comes from it without another read,
+// and the read ahead leaves the view before it as it was.
+TEST(ExeImage, AViewComesFromTheReadAhead)
+{
+	struct CountingOld {
+		std::span<const std::byte> data;
+		int reads = 0;
+
+		std::uint64_t size() const noexcept { return data.size(); }
+		bool read(std::uint64_t offset, std::span<std::byte> buffer) noexcept
+		{
+			++reads;
+			std::ranges::copy(data.subspan(static_cast<std::size_t>(offset), buffer.size()),
+					  buffer.begin());
+			return true;
+		}
+	};
+	const Bytes file = weld_test::random_bytes(std::size_t{1} << 16, 3);
+	const auto holds_file = [&](const weld::detail::FileView &view) {
+		return std::ranges::equal(view.bytes(view.begin(), static_cast<std::size_t>(view.end() - view.begin())),
+					  std::span(file).subspan(static_cast<std::size_t>(view.begin()),
+								  static_cast<std::size_t>(view.end() - view.begin())));
+	};
+	CountingOld source{.data = file};
+	Bytes window(4096);
+	ExeFile old(weld::detail::old_reader(source), file.size(), window);
+	for (const std::uint64_t past : {std::uint64_t{0}, std::uint64_t{ExeFile::kMaxRead}}) {
+		const weld::detail::FileView first = old.view(100);
+		EXPECT_EQ(first.end() - first.begin(), 2048U);
+		const std::uint64_t ahead = first.end() - ExeFile::kMaxRead;
+		old.read_ahead(ahead);
+		EXPECT_TRUE(holds_file(first));
+		const int reads = source.reads;
+		const weld::detail::FileView next = old.view(ahead + past);
+		EXPECT_EQ(source.reads, reads) << past;
+		EXPECT_EQ(next.begin(), ahead + past);
+		EXPECT_TRUE(holds_file(next)) << past;
+	}
+	old.read_ahead(10000);
+	const int reads = source.reads;
+	EXPECT_TRUE(holds_file(old.view(10000 + ExeFile::kMaxRead + 1)));
+	EXPECT_EQ(source.reads, reads + 1);
+}
+
 TEST(ExeImage, AWindowOfAnySizeFindsWhatMemoryFinds)
 {
 	constexpr std::uint64_t kNoLimit = std::numeric_limits<std::uint64_t>::max();

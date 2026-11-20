@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -102,6 +103,32 @@ TEST(SortOn, SortsAsOneThreadDoes)
 		std::ranges::sort(expected);
 		weld::detail::sort_on(&workers, std::span(keys), [](std::uint64_t k) { return k; });
 		EXPECT_EQ(keys, expected) << shape;
+	}
+}
+
+// The calling thread does its own job once, before the indices, which all run.
+TEST(Workers, RunAFirstJobOnTheCallingThread)
+{
+	weld::detail::Workers workers(4);
+	for (const std::size_t count : {std::size_t{0}, std::size_t{1}, std::size_t{100}}) {
+		std::atomic<std::size_t> done{0};
+		std::size_t firsts = 0;
+		std::size_t done_before = 0;
+		const std::thread::id caller = std::this_thread::get_id();
+		bool on_caller = false;
+		workers.run(
+			count, [&](std::size_t) { ++done; },
+			[&] {
+				++firsts;
+				on_caller = std::this_thread::get_id() == caller;
+				done_before = done.load();
+			});
+		EXPECT_EQ(firsts, 1U);
+		EXPECT_TRUE(on_caller);
+		EXPECT_EQ(done.load(), count);
+		if (count <= 1) {
+			EXPECT_EQ(done_before, 0U);
+		}
 	}
 }
 

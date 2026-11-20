@@ -89,7 +89,14 @@ public:
 
 	template<class Work> void run(std::size_t count, const Work &work)
 	{
+		run(count, work, [] {});
+	}
+
+	// As run(count, work), with the calling thread doing first() before it takes indices. first must not throw.
+	template<class Work, class First> void run(std::size_t count, const Work &work, const First &first)
+	{
 		if (workers_.empty() || count <= 1) {
+			first();
 			for (std::size_t i = 0; i < count; ++i) {
 				work(i);
 			}
@@ -107,6 +114,7 @@ public:
 			++generation_;
 		}
 		wake_.notify_all();
+		first();
 		take(0);
 		{
 			std::unique_lock lock(mutex_);

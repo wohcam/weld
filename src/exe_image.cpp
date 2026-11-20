@@ -368,18 +368,48 @@ std::uint64_t ExeFile::le(std::uint64_t offset, unsigned width) noexcept
 	return v;
 }
 
-void ExeFile::load(std::uint64_t offset, std::size_t most) noexcept
+FileView ExeFile::view(std::uint64_t offset) noexcept
 {
-	const auto length = static_cast<std::size_t>(std::min<std::uint64_t>({window_.size(), most, size_ - offset}));
-	const std::span<std::byte> into = window_.first(length);
-	if (!failed_ && !reader_.read(reader_.context, offset, into)) {
+	if (window_.empty()) {
+		return {view_, 0};
+	}
+	if (offset >= ahead_begin_ && offset - ahead_begin_ <= kMaxRead && offset - ahead_begin_ < ahead_.size()) {
+		current_ ^= 1U;
+		view_ = ahead_.subspan(static_cast<std::size_t>(offset - ahead_begin_));
+		begin_ = offset;
+		ahead_ = {};
+		return {view_, begin_};
+	}
+	ahead_ = {};
+	load(offset, window_.size());
+	return {view_, begin_};
+}
+
+void ExeFile::read_ahead(std::uint64_t offset) noexcept
+{
+	if (half_ != 0 && offset < size_) {
+		ahead_ = fill(part(current_ ^ 1U), offset, half_);
+		ahead_begin_ = offset;
+	}
+}
+
+std::span<const std::byte> ExeFile::fill(std::span<std::byte> into, std::uint64_t offset, std::size_t most) noexcept
+{
+	const auto length = static_cast<std::size_t>(std::min<std::uint64_t>({into.size(), most, size_ - offset}));
+	const std::span<std::byte> bytes = into.first(length);
+	if (!failed_ && !reader_.read(reader_.context, offset, bytes)) {
 		failed_ = true;
 	}
 	if (failed_) {
-		std::ranges::fill(into, std::byte{0});
+		std::ranges::fill(bytes, std::byte{0});
 	}
+	return bytes;
+}
+
+void ExeFile::load(std::uint64_t offset, std::size_t most) noexcept
+{
+	view_ = fill(part(current_), offset, most);
 	begin_ = offset;
-	view_ = into;
 }
 
 std::uint64_t load_le(std::span<const std::byte> file, std::uint64_t offset, unsigned width) noexcept
