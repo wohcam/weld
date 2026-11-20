@@ -293,7 +293,20 @@ counted from (the field's own address for a pc-relative field, `.eh_frame_hdr` f
 the same offset as before; anchors of 0 and minus ImageBase stay as they are. A 4-byte field takes
 the low 4 bytes of its predicted value when the value fits: from -2^31 to 2^31 - 1 for pc-relative
 and `ehhdr` fields, up to 2^32 - 1 for the others; otherwise it keeps its bytes. old' is old with
-every kept field's predicted bytes, and `overlay_fields` counts the fields whose bytes change.
+every kept field's predicted bytes and, in a PE file, the rebuilt base relocation table below;
+`overlay_fields` counts the fields and the table's words whose bytes change.
+
+### The base relocation table
+
+In a PE file whose base relocation directory is used, the rules rebuild that directory. Each
+relocated place's offset maps back to an address `a`, and the values `project(a)` modulo 2^32 are
+sorted, repeated ones kept. Values in a row with the same page, the value with its low 12 bits
+cleared, form a block: the page (4 bytes), the block's size in bytes (4 bytes, 8 plus 2 per
+entry), a 2-byte entry `A000` plus the low 12 bits for each value, and a 2-byte entry of 0 when
+there is an odd number of them. The blocks follow each other from the directory's first byte. A
+4-byte word that starts a multiple of 4 bytes after the directory's first byte takes the blocks'
+bytes when it lies inside the directory and the blocks, and none of its bytes belongs to a kept
+field.
 
 ### Table entries
 
@@ -301,4 +314,5 @@ every kept field's predicted bytes, and `overlay_fields` counts the fields whose
 program header (2 for a PE file's target range), 1 per relocated place before repeated ones are
 dropped (every `DIR64` entry of a PE file; every place an ELF `SHT_RELR` entry relocates and every
 `R_X86_64_RELATIVE` entry), 2 per PE function entry, and for ELF 2 per CIE, 1 per FDE and 1 per
-`pc_begin` read as a function start.
+`pc_begin` read as a function start. A PE file whose base relocation directory is used adds 1 per
+relocated place after repeated ones are dropped, for the rebuilt table.

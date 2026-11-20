@@ -26,13 +26,24 @@ using weld::detail::OverlayField;
 using weld::detail::Reference;
 using weld_test::Bytes;
 
-Bytes read_seed(const char *name)
+Bytes read_file(const std::filesystem::path &path)
 {
-	std::ifstream file(std::filesystem::path(WELD_TEST_EXE_DIR) / name, std::ios::binary);
+	std::ifstream file(path, std::ios::binary);
 	const std::vector<char> chars{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 	Bytes bytes(chars.size());
 	std::ranges::transform(chars, bytes.begin(), [](char c) { return static_cast<std::byte>(c); });
 	return bytes;
+}
+
+Bytes read_seed(const char *name)
+{
+	return read_file(std::filesystem::path(WELD_TEST_EXE_DIR) / name);
+}
+
+bool in_table(const weld::detail::Image &image, const OverlayField &f)
+{
+	const weld::detail::Range table = image.base_relocations;
+	return f.location() >= table.offset && f.location() + f.width() <= table.offset + table.size;
 }
 
 void put32(Bytes &bytes, std::size_t at, std::uint32_t value)
@@ -137,14 +148,23 @@ TEST_F(Votes, IgnoresFieldsOutsideACopyAndInvalidTargets)
 	EXPECT_TRUE(weld::detail::vote_map(image_, new_file_, refs_, part).empty());
 }
 
-TEST(ExePredict, AnEmptyMapChangesNothing)
+// The PE seed's base relocation table is not in the form the rules rebuild it in: it has an entry of another type
+// than DIR64 and a block size that is not a multiple of 4. A linker's table is.
+TEST(ExePredict, AnEmptyMapChangesOnlyATableNotInTheRebuiltForm)
 {
 	for (const char *seed : {"pe/tables", "elf/pie", "elf/exec", "elf/nobits"}) {
 		const Bytes old = read_seed(seed);
 		const auto image = weld::detail::parse_image(old);
 		ASSERT_TRUE(image) << seed;
-		EXPECT_TRUE(weld::detail::predict(*image, old, {}).empty()) << seed;
+		for (const OverlayField &f : weld::detail::predict(*image, old, {})) {
+			EXPECT_TRUE(in_table(*image, f)) << seed << " " << f.location();
+		}
 	}
+	const Bytes linked = read_file(std::filesystem::path(WELD_TEST_DATA_DIR) / "exe" / "pe-base.exe");
+	const auto image = weld::detail::parse_image(linked);
+	ASSERT_TRUE(image);
+	EXPECT_GT(image->base_relocations.size, 0U);
+	EXPECT_TRUE(weld::detail::predict(*image, linked, {}).empty());
 }
 
 // When everything moves by the same amount, pc-relative fields keep their values and absolute ones move.
@@ -154,7 +174,9 @@ TEST(ExePredict, AUniformShiftMovesTheAbsoluteFields)
 	const auto image = weld::detail::parse_image(old);
 	ASSERT_TRUE(image);
 	const std::vector<Block> map = {{.old_address = 0, .new_address = 0x10}};
-	const std::vector<OverlayField> overlay = weld::detail::predict(*image, old, map);
+	std::vector<OverlayField> overlay = weld::detail::predict(*image, old, map);
+	const auto moved_entries = std::erase_if(overlay, [&](const OverlayField &f) { return in_table(*image, f); });
+	EXPECT_GT(moved_entries, 0U);
 	const std::vector<Reference> refs = weld::detail::find_references(*image, old);
 	std::vector<std::uint64_t> absolute;
 	for (const Reference &r : refs) {
@@ -168,7 +190,7 @@ TEST(ExePredict, AUniformShiftMovesTheAbsoluteFields)
 		EXPECT_EQ(overlay[i].value,
 			  weld::detail::load_le(old, overlay[i].location(), overlay[i].width()) + 0x10);
 	}
-	EXPECT_EQ(weld::detail::predict(*image, old, map).size(), overlay.size());
+	EXPECT_EQ(weld::detail::predict(*image, old, map).size(), overlay.size() + moved_entries);
 }
 
 TEST(ExePredict, StopsAtTheHeadersFieldCount)
@@ -186,6 +208,144 @@ TEST(ExePredict, StopsAtTheHeadersFieldCount)
 		std::vector<OverlayField> overlay;
 		EXPECT_EQ(weld::detail::predict(*image, view, map, taken, budget, limit, overlay), limit == fields);
 		EXPECT_LE(overlay.size(), limit);
+	}
+}
+
+// A PE image whose offsets are its addresses, with ImageBase 0, an 8-byte field naming 0x1800 at each of four
+// relocated places, and a map that moves the places from 0xF00 on by 0x10: 0xFF8 into the next page.
+class Relocations : public testing::Test {
+protected:
+	Relocations() : old_(0x3000)
+	{
+		image_.format = weld::detail::ExeFormat::kPe;
+		image_.image_size = 0x3000;
+		image_.address_ranges.push_back({.offset = 0, .size = 0x3000});
+		image_.sections.push_back(
+			{.offset = 0, .size = 0x3000, .address = 0, .memory_size = 0x3000, .allocated = true});
+		image_.relocated = {0x100, 0x108, 0xFF8, 0x1100};
+		for (const std::uint64_t place : image_.relocated) {
+			put32(old_, static_cast<std::size_t>(place), 0x1800);
+		}
+	}
+
+	std::vector<OverlayField> predict(std::uint64_t max_fields, bool &found, std::uint64_t &units)
+	{
+		weld::detail::ExeFile view(old_);
+		Bytes taken(static_cast<std::size_t>(weld::detail::taken_bytes(old_.size())));
+		weld::detail::TableBudget budget;
+		std::vector<OverlayField> overlay;
+		found = weld::detail::predict(image_, view, map_, taken, budget, max_fields, overlay);
+		units = budget.used();
+		return overlay;
+	}
+
+	std::vector<OverlayField> predict()
+	{
+		bool found = false;
+		std::uint64_t units = 0;
+		std::vector<OverlayField> overlay = predict(~std::uint64_t{0}, found, units);
+		EXPECT_TRUE(found);
+		return overlay;
+	}
+
+	static std::vector<OverlayField> moved_fields()
+	{
+		std::vector<OverlayField> fields;
+		for (const std::uint64_t place : {0x100U, 0x108U, 0xFF8U, 0x1100U}) {
+			fields.push_back({.place = (place << 1U) | 1U, .value = 0x1810});
+		}
+		return fields;
+	}
+
+	weld::detail::Image image_;
+	Bytes old_;
+	std::vector<Block> map_ = {{.old_address = 0, .new_address = 0}, {.old_address = 0xF00, .new_address = 0xF10}};
+};
+
+// The table as linked: pages 0 (entries 100, 108 and FF8, and a padding entry) and 1000 (entry 100 and padding). The
+// rebuilt one has pages 0 (100, 108) and 1000 (008, 110); the words that differ change.
+TEST_F(Relocations, RebuildTheTableAsTheMapMovesThePlaces)
+{
+	image_.base_relocations = {.offset = 0x2800, .size = 0x40};
+	const std::uint32_t linked[] = {0, 16, 0xA108A100, 0xAFF8, 0x1000, 12, 0xA100};
+	for (std::size_t i = 0; i < std::size(linked); ++i) {
+		put32(old_, 0x2800 + (4 * i), linked[i]);
+	}
+	std::vector<OverlayField> expected = moved_fields();
+	expected.push_back({.place = 0x2804 << 1U, .value = 12});
+	expected.push_back({.place = 0x280C << 1U, .value = 0x1000});
+	expected.push_back({.place = 0x2810 << 1U, .value = 12});
+	expected.push_back({.place = 0x2814 << 1U, .value = 0xA110A008});
+	EXPECT_EQ(predict(), expected);
+
+	bool found = false;
+	std::uint64_t units = 0;
+	predict(expected.size() - 1, found, units);
+	EXPECT_FALSE(found);
+	predict(expected.size(), found, units);
+	EXPECT_TRUE(found);
+	const std::uint64_t with_table = units;
+	image_.base_relocations = {};
+	EXPECT_EQ(predict(), moved_fields());
+	predict(~std::uint64_t{0}, found, units);
+	EXPECT_EQ(with_table - units, image_.relocated.size());
+}
+
+// Words that a kept field touches keep it, and so do the words past the directory's end.
+TEST_F(Relocations, RebuildOnlyTheWordsInsideTheDirectoryThatNoFieldTouches)
+{
+	image_.base_relocations = {.offset = 0xFF0, .size = 0x20};
+	std::vector<OverlayField> expected = moved_fields();
+	expected.insert(expected.begin() + 2, {.place = 0xFF4 << 1U, .value = 12});
+	expected.insert(expected.begin() + 4, {.place = 0x1000 << 1U, .value = 12});
+	expected.insert(expected.begin() + 5, {.place = 0x1004 << 1U, .value = 0xA110A008});
+	EXPECT_EQ(predict(), expected);
+
+	image_.base_relocations = {.offset = 0x2800, .size = 14};
+	expected = moved_fields();
+	expected.push_back({.place = 0x2804 << 1U, .value = 12});
+	expected.push_back({.place = 0x2808 << 1U, .value = 0xA108A100});
+	EXPECT_EQ(predict(), expected);
+}
+
+// Places that the map puts out of order come out sorted, a few out of place and all in reverse, far more moves than
+// sorting by insertion takes before it gives way to a full sort.
+TEST_F(Relocations, SortThePlacesHoweverTheMapOrdersThem)
+{
+	image_.base_relocations = {.offset = 0x2800, .size = 0x100};
+	for (const bool reverse : {false, true}) {
+		image_.relocated.clear();
+		map_.clear();
+		std::vector<std::uint64_t> expected;
+		for (std::uint64_t i = 0; i < 64; ++i) {
+			const std::uint64_t place = 0x100 + (8 * i);
+			const std::uint64_t moved = reverse ? 0x2000 - (8 * i)
+							    : place + (i % 8 == 7 ? 0x1000 - 0x20 : 0x1000);
+			image_.relocated.push_back(place);
+			map_.push_back({.old_address = place, .new_address = moved});
+			expected.push_back(moved);
+		}
+		std::ranges::sort(expected);
+		Bytes predicted = old_;
+		weld::detail::apply_overlay(predict(), 0, predicted);
+		std::vector<std::uint64_t> entries;
+		for (std::uint64_t at = 0x2800; at + 8 <= 0x2900;) {
+			const std::uint64_t page = weld::detail::load_le(predicted, at, 4);
+			const std::uint64_t size = weld::detail::load_le(predicted, at + 4, 4);
+			if (size < 8) {
+				break;
+			}
+			EXPECT_EQ(size % 4, 0U);
+			for (std::uint64_t e = at + 8; e < at + size; e += 2) {
+				const std::uint64_t entry = weld::detail::load_le(predicted, e, 2);
+				if (entry != 0) {
+					EXPECT_EQ(entry >> 12U, 0xAU);
+					entries.push_back(page + (entry & 0xFFFU));
+				}
+			}
+			at += size;
+		}
+		EXPECT_EQ(entries, expected) << reverse;
 	}
 }
 

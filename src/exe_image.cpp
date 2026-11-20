@@ -158,6 +158,7 @@ std::expected<Image, ImageError> parse_pe(ExeFile &file, TableBudget &budget)
 		return Range{*at, size};
 	};
 	if (const std::optional<Range> relocs = directory(kBaseRelocDirectory)) {
+		image.base_relocations = *relocs;
 		std::uint64_t count = 0;
 		for_each_reloc_block(file, *relocs, [&](std::uint64_t o, std::uint64_t size) {
 			for (std::uint64_t e = o + 8; e + 2 <= o + size; e += 2) {

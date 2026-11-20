@@ -81,6 +81,8 @@ struct Image {
 	std::vector<std::uint64_t> relocated;
 	// PE RUNTIME_FUNCTION entries, 12 bytes each.
 	Range pdata;
+	// The PE base relocation directory when it is used; size 0 otherwise.
+	Range base_relocations;
 	Range eh_frame;
 	Range eh_frame_hdr;
 	SectionIndex by_offset;

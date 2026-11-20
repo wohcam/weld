@@ -78,6 +78,8 @@ struct OverlayField {
 
 	std::uint64_t location() const noexcept { return place >> 1U; }
 	unsigned width() const noexcept { return (place & 1U) != 0 ? 8 : 4; }
+
+	friend bool operator==(const OverlayField &, const OverlayField &) = default;
 };
 
 // Rewrites each reference field of old to the value it takes when its target and its own address move as the map

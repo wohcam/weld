@@ -267,7 +267,8 @@ TEST(ExeApply, AnEmptyMapRoundTrips)
 	const Bytes new_data = weld_test::mutate(old_data, 4, 5);
 	const auto patch = weld::detail::diff_executable(old_data, new_data, {}, {.level = 3});
 	ASSERT_TRUE(patch);
-	EXPECT_EQ(header_of(*patch).exe.overlay_fields, 0U);
+	// Two words of the seed's base relocation table, which is not in the form the rules rebuild it in.
+	EXPECT_EQ(header_of(*patch).exe.overlay_fields, 2U);
 	EXPECT_EQ(apply_everywhere(old_data, *patch, new_data), std::nullopt);
 }
 
