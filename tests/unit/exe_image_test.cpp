@@ -220,6 +220,34 @@ bool same(const std::vector<Reference> &a, const std::vector<Reference> &b)
 	});
 }
 
+// The parser's reads of a few bytes each fill only part of a window of many MiB.
+TEST(ExeImage, SmallReadsFillPartOfALargeWindow)
+{
+	struct CountingOld {
+		std::span<const std::byte> data;
+		std::uint64_t read_bytes = 0;
+
+		std::uint64_t size() const noexcept { return data.size(); }
+		bool read(std::uint64_t offset, std::span<std::byte> buffer) noexcept
+		{
+			read_bytes += buffer.size();
+			std::ranges::copy(data.subspan(static_cast<std::size_t>(offset), buffer.size()),
+					  buffer.begin());
+			return true;
+		}
+	};
+	for (const Seed &seed : kSeeds) {
+		Bytes file = read_seed(seed.name);
+		file.resize(file.size() + (std::size_t{8} << 20));
+		CountingOld source{.data = file};
+		Bytes window(file.size());
+		ExeFile view(weld::detail::old_reader(source), file.size(), window);
+		TableBudget budget;
+		ASSERT_TRUE(weld::detail::parse_image(view, budget)) << seed.name;
+		EXPECT_LT(source.read_bytes, std::uint64_t{1} << 20) << seed.name;
+	}
+}
+
 TEST(ExeImage, AWindowOfAnySizeFindsWhatMemoryFinds)
 {
 	constexpr std::uint64_t kNoLimit = std::numeric_limits<std::uint64_t>::max();

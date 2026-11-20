@@ -149,7 +149,7 @@ public:
 	std::span<const std::byte> bytes(std::uint64_t offset, std::size_t count) noexcept
 	{
 		if (offset < begin_ || offset - begin_ > view_.size() || count > view_.size() - (offset - begin_)) {
-			load(offset);
+			load(offset, kSmallLoad);
 		}
 		return view_.subspan(static_cast<std::size_t>(offset - begin_), count);
 	}
@@ -158,7 +158,11 @@ public:
 	std::uint64_t le(std::uint64_t offset, unsigned width) noexcept;
 
 private:
-	void load(std::uint64_t offset) noexcept;
+	// A read of a few bytes fills only this much of the window: the parser's reads jump about the file, and
+	// refilling a window of many MiB for each would cost more than the reads.
+	static constexpr std::size_t kSmallLoad = std::size_t{64} << 10;
+
+	void load(std::uint64_t offset, std::size_t most) noexcept;
 
 	OldReader reader_{};
 	std::uint64_t size_;

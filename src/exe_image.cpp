@@ -363,9 +363,9 @@ std::uint64_t ExeFile::le(std::uint64_t offset, unsigned width) noexcept
 	return v;
 }
 
-void ExeFile::load(std::uint64_t offset) noexcept
+void ExeFile::load(std::uint64_t offset, std::size_t most) noexcept
 {
-	const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(window_.size(), size_ - offset));
+	const auto length = static_cast<std::size_t>(std::min<std::uint64_t>({window_.size(), most, size_ - offset}));
 	const std::span<std::byte> into = window_.first(length);
 	if (!failed_ && !reader_.read(reader_.context, offset, into)) {
 		failed_ = true;
