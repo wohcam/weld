@@ -12,6 +12,7 @@ import std;
 #include <cstddef>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -334,6 +335,82 @@ template<class T, class Key> void sort_on(Workers *workers, std::span<T> items, 
 		parts = halves;
 	}
 	workers->run(count, [&](std::size_t i) { std::ranges::sort(parts[i], {}, key); });
+}
+
+// As sort_on, through spare when it holds a copy of items and the counts of a split into ranges of keys: every pass
+// then runs on all the workers, where sort_on's first splits run on one or a few.
+template<class T, class Key>
+void sort_through(Workers *workers, std::span<T> items, std::span<std::byte> spare, const Key &key)
+{
+	static_assert(std::is_trivially_copyable_v<T>);
+	using K = std::remove_cvref_t<std::invoke_result_t<const Key &, const T &>>;
+	constexpr std::size_t kSerial = std::size_t{1} << 15;
+	constexpr std::size_t kMaxParts = 128;
+	constexpr std::size_t kOversample = 8;
+	const std::size_t chunks = workers == nullptr ? 1 : workers->count();
+	const std::size_t buckets = std::min<std::size_t>(kMaxParts, std::size_t{4} * chunks);
+	void *copy_at = spare.data();
+	std::size_t room = spare.size();
+	void *counts_at = nullptr;
+	if (chunks > 1 && items.size() >= 2 * kSerial &&
+	    std::align(alignof(T), items.size_bytes(), copy_at, room) != nullptr) {
+		counts_at = static_cast<std::byte *>(copy_at) + items.size_bytes();
+		room -= items.size_bytes();
+		counts_at = std::align(alignof(std::size_t), chunks * buckets * sizeof(std::size_t), counts_at, room);
+	}
+	if (counts_at == nullptr) {
+		sort_on(workers, items, key);
+		return;
+	}
+	T *const copy = static_cast<T *>(copy_at);
+	const std::span<std::size_t> counts(static_cast<std::size_t *>(counts_at), chunks * buckets);
+	std::ranges::uninitialized_fill(counts, std::size_t{0});
+	std::array<K, kMaxParts * kOversample> sample{};
+	const std::span<K> sampled = std::span(sample).first(buckets * kOversample);
+	for (std::size_t j = 0; j < sampled.size(); ++j) {
+		sampled[j] = std::invoke(key, items[j * (items.size() - 1) / (sampled.size() - 1)]);
+	}
+	std::ranges::sort(sampled);
+	std::array<K, kMaxParts> splitters{};
+	for (std::size_t b = 1; b < buckets; ++b) {
+		splitters[b - 1] = sampled[b * kOversample];
+	}
+	const std::span<const K> cuts = std::span(splitters).first(buckets - 1);
+	const auto bucket_of = [&](const T &x) {
+		return static_cast<std::size_t>(std::ranges::upper_bound(cuts, std::invoke(key, x)) - cuts.begin());
+	};
+	const auto chunk = [&](std::size_t c) {
+		const std::size_t begin = c * items.size() / chunks;
+		return items.subspan(begin, ((c + 1) * items.size() / chunks) - begin);
+	};
+	workers->run(chunks, [&](std::size_t c) {
+		const std::span<std::size_t> row = counts.subspan(c * buckets, buckets);
+		for (const T &x : chunk(c)) {
+			++row[bucket_of(x)];
+		}
+	});
+	std::array<std::size_t, kMaxParts + 1> starts{};
+	std::size_t total = 0;
+	for (std::size_t b = 0; b < buckets; ++b) {
+		starts[b] = total;
+		for (std::size_t c = 0; c < chunks; ++c) {
+			const std::size_t n = counts[(c * buckets) + b];
+			counts[(c * buckets) + b] = total;
+			total += n;
+		}
+	}
+	starts[buckets] = total;
+	workers->run(chunks, [&](std::size_t c) {
+		const std::span<std::size_t> row = counts.subspan(c * buckets, buckets);
+		for (const T &x : chunk(c)) {
+			std::construct_at(copy + row[bucket_of(x)]++, x);
+		}
+	});
+	workers->run(buckets, [&](std::size_t b) {
+		const std::span<T> part(copy + starts[b], starts[b + 1] - starts[b]);
+		std::ranges::sort(part, {}, key);
+		std::ranges::copy(part, items.begin() + static_cast<std::ptrdiff_t>(starts[b]));
+	});
 }
 
 } // namespace weld::detail

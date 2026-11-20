@@ -155,7 +155,8 @@ std::uint64_t project(std::span<const Block> map, std::uint64_t address) noexcep
 }
 
 bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
-	     TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay, Workers *workers)
+	     TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay, Workers *workers,
+	     std::span<std::byte> spare)
 {
 	std::mutex mutex;
 	bool full = false;
@@ -202,7 +203,7 @@ bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, s
 	if (!for_each_reference(old_image, old, taken, budget, ReferenceSink(rewrite), workers) || full) {
 		return false;
 	}
-	sort_on(workers, std::span(overlay), &OverlayField::place);
+	sort_through(workers, std::span(overlay), spare, &OverlayField::place);
 	return true;
 }
 

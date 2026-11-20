@@ -84,10 +84,11 @@ struct OverlayField {
 // says, and puts the fields whose bytes change in overlay, which starts empty, in location order. A field whose new
 // value does not fit its width keeps its bytes. The differ and the applier compute old' with this one function.
 // taken holds taken_bytes(old.size()) bytes. Returns false when the finder's tables need more than the budget or the
-// overlay would hold more than max_fields fields. The overlay does not depend on the workers.
+// overlay would hold more than max_fields fields. The overlay does not depend on the workers. spare, which may hold
+// taken and old's window, is free once the fields are found, and a large one sorts the overlay faster.
 bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
 	     TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay,
-	     Workers *workers = nullptr);
+	     Workers *workers = nullptr, std::span<std::byte> spare = {});
 std::vector<OverlayField> predict(const Image &old_image, std::span<const std::byte> old, std::span<const Block> map,
 				  Workers *workers = nullptr);
 

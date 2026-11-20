@@ -1607,7 +1607,7 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 		Workers workers(static_cast<unsigned>(
 			std::clamp<std::uint64_t>(old.size() / kFinderBytesPerThread, 1, threads)));
 		const bool found =
-			predict(*image, old, map, taken, budget, header.exe.overlay_fields, overlay, &workers);
+			predict(*image, old, map, taken, budget, header.exe.overlay_fields, overlay, &workers, scratch);
 		if (old.failed()) {
 			return failed(ErrorCode::kIo, "reading the old file failed");
 		}

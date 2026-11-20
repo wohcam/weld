@@ -106,6 +106,39 @@ TEST(SortOn, SortsAsOneThreadDoes)
 	}
 }
 
+// The same keys through a spare buffer that holds a copy of them and the split's counts, through one a byte too small,
+// which sorts in place, and through one that starts off the keys' alignment.
+TEST(SortThrough, SortsAsOneThreadDoes)
+{
+	constexpr std::uint64_t kCount = 300000;
+	constexpr std::uint64_t kStep = (kCount - 1) / 8;
+	weld::detail::Workers workers(6);
+	const std::size_t counts = workers.count() * std::min<std::size_t>(128, std::size_t{4} * workers.count());
+	const std::size_t fits = (kCount * sizeof(std::uint64_t)) + (counts * sizeof(std::size_t));
+	for (const int shape : {0, 1, 2}) {
+		std::vector<std::uint64_t> keys(kCount);
+		for (std::uint64_t i = 0; i < kCount; ++i) {
+			keys[i] = i * 7919 % kCount;
+			if (shape == 1) {
+				keys[i] = i * 0x9E3779B97F4A7C15ULL;
+			} else if (shape == 2 && i % kStep == 0) {
+				keys[i] = (kCount + i) << 20U;
+			}
+		}
+		std::vector<std::uint64_t> expected = keys;
+		std::ranges::sort(expected);
+		for (const std::size_t spare : {fits, fits - 1, fits + 7}) {
+			std::vector<std::uint64_t> sorted = keys;
+			std::vector<std::byte> buffer(spare + 1);
+			const std::span<std::byte> through =
+				std::span(buffer).subspan(spare == fits + 7 ? 1 : 0, spare);
+			weld::detail::sort_through(&workers, std::span(sorted), through,
+						   [](std::uint64_t k) { return k; });
+			EXPECT_EQ(sorted, expected) << shape << " " << spare;
+		}
+	}
+}
+
 // The calling thread does its own job once, before the indices, which all run.
 TEST(Workers, RunAFirstJobOnTheCallingThread)
 {
