@@ -1,4 +1,4 @@
-set(exe_tools decode_check exe_predict refs_count)
+set(exe_tools decode_check exe_cost exe_predict refs_count)
 # exe_patch replaces the global allocation functions to count what apply allocates, which sanitizer runtimes also
 # replace.
 if(NOT (WELD_SANITIZERS OR WELD_FUZZ))
