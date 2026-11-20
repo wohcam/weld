@@ -136,9 +136,11 @@ struct Predicted {
 	ExeEncoding encoding;
 };
 
+// Writes the patch and, when found is set, hands back the copies its chunks were coded from.
 std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byte> old_data,
 							std::span<const std::byte> new_data, const DiffOptions &options,
-							const DiffLayout &layout, const Predicted *predicted)
+							const DiffLayout &layout, const Predicted *predicted,
+							std::vector<Copy> *found)
 {
 	const std::span<const std::byte> source_data = predicted != nullptr ? predicted->old_prime : old_data;
 	if (options.level < 1 || options.level > ZSTD_maxCLevel()) {
@@ -157,7 +159,7 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	const bool defer_workers = old_data.size() <= kDeferWorkers && new_data.size() <= kDeferWorkers;
 	const unsigned requested_workers = thread_count(options.threads);
 	Workers workers(defer_workers ? 1U : requested_workers);
-	const std::vector<Copy> copies =
+	std::vector<Copy> copies =
 		find_copies(source_data, new_data, workers, options, defer_workers ? requested_workers : 1U);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
@@ -193,7 +195,77 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 		return std::unexpected(
 			make_error(ErrorCode::kNewMismatch, 0, "the patch does not rebuild the new file"));
 	}
+	if (found != nullptr) {
+		*found = std::move(copies);
+	}
 	return patch;
+}
+
+std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const std::byte> old_data,
+							      std::span<const std::byte> new_data,
+							      std::span<const Block> map, const DiffOptions &options,
+							      const DiffLayout &layout, std::vector<Copy> *found)
+{
+	ExeFile old_file(old_data);
+	TableBudget budget;
+	const std::expected<Image, ImageError> image = parse_image(old_file, budget);
+	if (!image) {
+		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the old file is not an executable"));
+	}
+	std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(old_data.size())));
+	std::vector<OverlayField> overlay;
+	if (!predict(*image, old_file, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay)) {
+		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	}
+	taken = {};
+	std::vector<std::byte> old_prime(old_data.begin(), old_data.end());
+	apply_overlay(overlay, 0, old_prime);
+	std::vector<std::byte> map_bytes;
+	encode_map(map, map_bytes);
+	const Predicted predicted{.old_prime = old_prime,
+				  .encoding = {.group = {.format = static_cast<std::uint64_t>(image->format),
+							 .map_blocks = map.size(),
+							 .overlay_fields = overlay.size(),
+							 .table_entries = budget.used()},
+					       .map = map_bytes,
+					       .old_hash = hash_of(old_data)}};
+	return make_patch(old_data, new_data, options, layout, &predicted, found);
+}
+
+// Keeps the smallest of the general patch and, for executables, the executable-aware candidates, the earlier on a
+// tie. Each candidate's map comes from votes over the copies of the patch before it. A general patch under a
+// thousandth of new leaves too little to gain for the candidates' diffs to pay off.
+std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byte> old_data,
+							std::span<const std::byte> new_data, const DiffOptions &options,
+							const DiffLayout &layout)
+{
+	constexpr int kCandidates = 2;
+	constexpr std::uint64_t kSkipBelow = 1000;
+	std::vector<Copy> copies;
+	std::expected<std::vector<std::byte>, Error> best =
+		make_patch(old_data, new_data, options, layout, nullptr, &copies);
+	if (!best || !options.executable_aware || best->size() * kSkipBelow < new_data.size()) {
+		return best;
+	}
+	const std::expected<Image, ImageError> old_image = parse_image(old_data);
+	const std::expected<Image, ImageError> new_image = parse_image(new_data);
+	if (!old_image || !new_image || old_image->format != new_image->format) {
+		return best;
+	}
+	const std::vector<Reference> old_refs = find_references(*old_image, old_data);
+	for (int candidate = 0; candidate < kCandidates; ++candidate) {
+		const std::vector<Block> map =
+			vote_map(*new_image, new_data, old_refs, entry_copies(copies, layout.chunk_size));
+		std::expected<std::vector<std::byte>, Error> patch =
+			executable_patch(old_data, new_data, map, options, layout, &copies);
+		if (!patch) {
+			return patch;
+		}
+		if (patch->size() < best->size()) {
+			best = std::move(patch);
+		}
+	}
+	return best;
 }
 
 } // namespace
@@ -203,7 +275,7 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 						  const DiffLayout &layout) noexcept
 {
 	try {
-		return make_patch(old_data, new_data, options, layout, nullptr);
+		return best_patch(old_data, new_data, options, layout);
 	} catch (const std::exception &) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}
@@ -215,32 +287,7 @@ std::expected<std::vector<std::byte>, Error> diff_executable(std::span<const std
 							     const DiffLayout &layout) noexcept
 {
 	try {
-		ExeFile old_file(old_data);
-		TableBudget budget;
-		const std::expected<Image, ImageError> image = parse_image(old_file, budget);
-		if (!image) {
-			return std::unexpected(
-				make_error(ErrorCode::kInvalidArgument, 0, "the old file is not an executable"));
-		}
-		std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(old_data.size())));
-		std::vector<OverlayField> overlay;
-		if (!predict(*image, old_file, map, taken, budget, std::numeric_limits<std::uint64_t>::max(),
-			     overlay)) {
-			return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
-		}
-		taken = {};
-		std::vector<std::byte> old_prime(old_data.begin(), old_data.end());
-		apply_overlay(overlay, 0, old_prime);
-		std::vector<std::byte> map_bytes;
-		encode_map(map, map_bytes);
-		const Predicted predicted{.old_prime = old_prime,
-					  .encoding = {.group = {.format = static_cast<std::uint64_t>(image->format),
-								 .map_blocks = map.size(),
-								 .overlay_fields = overlay.size(),
-								 .table_entries = budget.used()},
-						       .map = map_bytes,
-						       .old_hash = hash_of(old_data)}};
-		return make_patch(old_data, new_data, options, layout, &predicted);
+		return executable_patch(old_data, new_data, map, options, layout, nullptr);
 	} catch (const std::exception &) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}

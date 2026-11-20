@@ -372,4 +372,83 @@ TEST(ExeApply, EveryTruncationAndBitFlipFailsOrRebuilds)
 	}
 }
 
+// old as kMap predicts it, with a few edits.
+Bytes predicted_new(const Bytes &old_data, std::uint32_t seed)
+{
+	const auto image = weld::detail::parse_image(old_data);
+	EXPECT_TRUE(image);
+	Bytes new_data = old_data;
+	weld::detail::apply_overlay(weld::detail::predict(*image, old_data, kMap), 0, new_data);
+	return weld_test::mutate(new_data, seed, 3);
+}
+
+TEST(ExeDiff, KeepsTheSmallerPatch)
+{
+	bool executable_aware = false;
+	for (const std::string_view seed : kSeeds) {
+		const Bytes old_data = read_seed(seed);
+		const Bytes new_data = predicted_new(old_data, 5);
+		const auto patch = weld::diff(old_data, new_data, {.level = 3});
+		const auto general = weld::diff(old_data, new_data, {.level = 3, .executable_aware = false});
+		ASSERT_TRUE(patch && general) << seed;
+		EXPECT_FALSE(weld::inspect(*general)->executable_aware) << seed;
+		EXPECT_LE(patch->size(), general->size()) << seed;
+		EXPECT_EQ(weld::inspect(*patch)->executable_aware, patch->size() < general->size()) << seed;
+		executable_aware = executable_aware || weld::inspect(*patch)->executable_aware;
+		EXPECT_EQ(weld::apply(old_data, *patch), new_data) << seed;
+	}
+	EXPECT_TRUE(executable_aware);
+}
+
+TEST(ExeDiff, SamePatchForAnyThreadCount)
+{
+	for (const std::string_view seed : kSeeds) {
+		const Bytes old_data = read_seed(seed);
+		const Bytes new_data = predicted_new(old_data, 6);
+		const auto one = weld::diff(old_data, new_data, {.level = 3, .threads = 1});
+		ASSERT_TRUE(one) << seed;
+		for (const int threads : {2, 32}) {
+			const auto other = weld::diff(old_data, new_data, {.level = 3, .threads = threads});
+			ASSERT_TRUE(other) << seed;
+			EXPECT_EQ(*other, *one) << seed << " " << threads;
+		}
+	}
+}
+
+TEST(ExeDiff, OtherFilesGetTheGeneralPatch)
+{
+	const Bytes data = weld_test::random_bytes(20000, 8);
+	const Bytes edited = weld_test::mutate(data, 9, 10);
+	const Bytes elf = read_seed("elf/pie");
+	const Bytes pe = read_seed("pe/tables");
+	for (const auto &[old_data, new_data] : std::array<std::pair<Bytes, Bytes>, 3>{
+		     {{data, edited}, {pe, weld_test::mutate(data, 10, 3)}, {elf, predicted_new(pe, 11)}}}) {
+		const auto chosen = weld::diff(old_data, new_data, {.level = 3});
+		const auto general = weld::diff(old_data, new_data, {.level = 3, .executable_aware = false});
+		ASSERT_TRUE(chosen && general);
+		EXPECT_EQ(*chosen, *general);
+	}
+}
+
+// Under a thousandth of new, the general patch is kept without an executable-aware attempt.
+TEST(ExeDiff, ASmallGeneralPatchIsKept)
+{
+	Bytes old_data = read_seed("pe/tables");
+	old_data.resize(std::size_t{1} << 20);
+	const auto image = weld::detail::parse_image(old_data);
+	ASSERT_TRUE(image);
+	Bytes new_data = old_data;
+	weld::detail::apply_overlay(weld::detail::predict(*image, old_data, kMap), 0, new_data);
+	new_data.back() ^= std::byte{1};
+	const auto general = weld::diff(old_data, new_data, {.level = 3, .executable_aware = false});
+	ASSERT_TRUE(general);
+	ASSERT_LT(general->size() * 1000, new_data.size());
+	const auto aware = weld::detail::diff_executable(old_data, new_data, kMap, {.level = 3});
+	ASSERT_TRUE(aware);
+	EXPECT_LT(aware->size(), general->size());
+	const auto chosen = weld::diff(old_data, new_data, {.level = 3});
+	ASSERT_TRUE(chosen);
+	EXPECT_EQ(*chosen, *general);
+}
+
 } // namespace

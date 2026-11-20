@@ -23,6 +23,9 @@ namespace weld {
 // XXH3-128 in its canonical (big-endian) byte order.
 WELD_EXPORT using Hash = std::array<std::byte, 16>;
 
+// What an executable-aware patch reads old as.
+WELD_EXPORT enum class ExecutableFormat : std::uint8_t { kNone, kPe, kElf };
+
 WELD_EXPORT struct PatchInfo {
 	std::uint32_t version = 0;
 	std::uint64_t old_size = 0;
@@ -32,6 +35,11 @@ WELD_EXPORT struct PatchInfo {
 	// Heap bytes apply allocates for this patch.
 	std::uint64_t memory = 0;
 	bool executable_aware = false;
+	// For an executable-aware patch: old's format, the blocks of the address map, and how many of old's reference
+	// fields apply rewrites before the copies read them.
+	ExecutableFormat executable_format = ExecutableFormat::kNone;
+	std::uint64_t map_blocks = 0;
+	std::uint64_t changed_fields = 0;
 };
 
 WELD_EXPORT struct ApplyOptions {
@@ -50,6 +58,9 @@ WELD_EXPORT struct DiffOptions {
 	// workers to fit, down to one each, so a budget below what one thread needs is exceeded. The patch does not
 	// depend on the budget.
 	std::uint64_t memory_budget = 0;
+	// For a PE32+ or ELF64 x86-64 old and new, diff also codes new against old with its reference fields moved as
+	// new's moved, and keeps the smaller patch. Patches of other files are the same either way.
+	bool executable_aware = true;
 	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};
 };

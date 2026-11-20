@@ -278,6 +278,13 @@ PatchInfo patch_info(const Header &header) noexcept
 	info.new_hash = header.new_hash;
 	info.memory = memory_needed(header);
 	info.executable_aware = header.executable_aware();
+	if (info.executable_aware) {
+		info.executable_format = header.exe.format == static_cast<std::uint64_t>(ExeFormat::kPe)
+						 ? ExecutableFormat::kPe
+						 : ExecutableFormat::kElf;
+		info.map_blocks = header.exe.map_blocks;
+		info.changed_fields = header.exe.overlay_fields;
+	}
 	return info;
 }
 

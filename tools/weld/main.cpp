@@ -31,6 +31,7 @@ Options:
   --window-log N    zstd window log for diff, 10 to 31 (default 23)
   --threads N       threads for diff, 0 for every core (default 0)
   --memory MIB      memory budget for diff in MiB, 0 for none (default 0)
+  --no-exe          diff codes executables the general way only
   --no-map-old      apply reads old without a memory mapping (Linux only)
   --version         print the version
   --help            print this help
@@ -84,6 +85,12 @@ int info(const std::string &path)
 	std::println("new XXH3-128      {}", hex(info->new_hash));
 	std::println("apply memory      {}", info->memory);
 	std::println("executable-aware  {}", info->executable_aware ? "yes" : "no");
+	if (info->executable_aware) {
+		std::println("old format        {}",
+			     info->executable_format == weld::ExecutableFormat::kPe ? "PE" : "ELF");
+		std::println("map blocks        {}", info->map_blocks);
+		std::println("changed fields    {}", info->changed_fields);
+	}
 	return 0;
 }
 
@@ -104,6 +111,8 @@ int run(std::span<char *> argv)
 			arguments.file.overwrite = true;
 		} else if (argument == "--no-map-old") {
 			arguments.file.map_old = false;
+		} else if (argument == "--no-exe") {
+			arguments.diff.executable_aware = false;
 		} else if (argument == "--level" || argument == "--window-log" || argument == "--threads") {
 			int *value = &arguments.diff.threads;
 			if (argument == "--level") {
