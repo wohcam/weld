@@ -1,5 +1,5 @@
-add_executable(weld_unit_tests apply_test.cpp blocks_test.cpp data_test.cpp encoder_test.cpp exe_image_test.cpp
-	exe_predict_test.cpp file_test.cpp hash_test.cpp matcher_test.cpp parallel_test.cpp roundtrip_test.cpp
+add_executable(weld_unit_tests apply_test.cpp blocks_test.cpp data_test.cpp encoder_test.cpp exe_apply_test.cpp
+	exe_image_test.cpp exe_predict_test.cpp file_test.cpp hash_test.cpp matcher_test.cpp parallel_test.cpp roundtrip_test.cpp
 	smoke_test.cpp suffix_array_test.cpp x86_decode_test.cpp zstd_decoder_test.cpp)
 set_property(SOURCE zstd_decoder_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS _CRT_SECURE_NO_WARNINGS
 	ZSTD_STATIC_LINKING_ONLY)
@@ -17,7 +17,7 @@ if(WIN32)
 	set(other_zstd portable)
 endif()
 gtest_discover_tests(weld_unit_tests DISCOVERY_MODE PRE_TEST TEST_SUFFIX ".other_zstd"
-	TEST_FILTER "Apply*:RoundTrip.*:*DataPairs.*:Files.*:ZstdDecoder.*"
+	TEST_FILTER "Apply*:ExeApply.*:RoundTrip.*:*DataPairs.*:Files.*:ZstdDecoder.*"
 	PROPERTIES ${weld_test_properties} ENVIRONMENT_MODIFICATION "WELD_TEST_ZSTD_BUILD=set:${other_zstd}")
 
 # Replaces the global allocation functions to count what apply allocates, which sanitizer runtimes also replace.
@@ -25,6 +25,7 @@ if(NOT (WELD_SANITIZERS OR WELD_FUZZ))
 	add_executable(weld_memory_tests memory_test.cpp)
 	target_include_directories(weld_memory_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 	target_link_libraries(weld_memory_tests PRIVATE weld::weld GTest::gtest_main)
+	target_compile_definitions(weld_memory_tests PRIVATE WELD_TEST_EXE_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
 	set_target_properties(weld_memory_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 	weld_target_defaults(weld_memory_tests)
 	gtest_discover_tests(weld_memory_tests DISCOVERY_MODE PRE_TEST PROPERTIES ${weld_test_properties})

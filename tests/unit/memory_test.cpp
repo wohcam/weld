@@ -1,3 +1,4 @@
+#include "exe_predict.hpp"
 #include "memory_io.hpp"
 #include "test_data.hpp"
 #include "test_threads.hpp"
@@ -6,13 +7,19 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <iterator>
 #include <limits>
 #include <new>
 #include <span>
+#include <vector>
 
 namespace {
 
@@ -137,6 +144,56 @@ TEST(ApplyMemory, AllocationsStayWithinTheHeader)
 				<< (threads.write_from ? " writing behind" : "");
 		}
 		EXPECT_LE(info->memory, std::uint64_t{64} << 20) << size;
+	}
+}
+
+Bytes read_seed(const char *name)
+{
+	std::ifstream file(std::filesystem::path(WELD_TEST_EXE_DIR) / name, std::ios::binary);
+	const std::vector<char> chars{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+	Bytes bytes(chars.size());
+	std::ranges::transform(chars, bytes.begin(), [](char c) { return static_cast<std::byte>(c); });
+	return bytes;
+}
+
+// The finder's tables, the map and the overlay are allocated within the figure too, with old read through a window
+// or in memory.
+TEST(ApplyMemory, ExecutableAwareAllocationsStayWithinTheHeader)
+{
+	const std::vector<weld::detail::Block> map = {{.old_address = 0, .new_address = 0x10, .size = 0x2000},
+						      {.old_address = 0x400000, .new_address = 0x400030, .size = 0x10}};
+	for (const char *seed : {"pe/tables", "elf/pie", "elf/exec", "elf/nobits"}) {
+		const Bytes old_data = read_seed(seed);
+		const Bytes new_data = weld_test::mutate(old_data, 3, 4);
+		const auto patch = weld::detail::diff_executable(old_data, new_data, map, {.level = 3});
+		ASSERT_TRUE(patch.has_value()) << seed;
+		const auto info = weld::inspect(*patch);
+		ASSERT_TRUE(info.has_value() && info->executable_aware) << seed;
+		for (const bool in_memory : {false, true}) {
+			for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+				weld::detail::SpanOld old_file{old_data};
+				weld::detail::SpanSource source{*patch};
+				auto sink = [](std::span<const std::byte>) {
+					return true;
+				};
+				const weld::detail::BufferSizes sizes{.map_from =
+									      std::numeric_limits<std::size_t>::max()};
+				allocated() = 0;
+				counting() = true;
+				const auto result =
+					in_memory ? weld::detail::apply_in_memory(old_data,
+										  weld::detail::patch_reader(source),
+										  weld::detail::writer(sink), {},
+										  threads, nullptr, sizes)
+						  : weld::detail::apply_buffered(weld::detail::old_reader(old_file),
+										 weld::detail::patch_reader(source),
+										 weld::detail::writer(sink), {},
+										 threads, sizes);
+				counting() = false;
+				ASSERT_TRUE(result.has_value()) << seed << " " << result.error().detail;
+				EXPECT_LE(allocated().load(), info->memory) << seed << (in_memory ? " in memory" : "");
+			}
+		}
 	}
 }
 

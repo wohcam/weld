@@ -26,7 +26,8 @@ offsets; the new file is written strictly in order.
 ```
 patch  = header body
 header = magic version flags old_size new_size old_hash new_hash
-         window_log chunk_size control_size runs_size
+         window_log chunk_size control_size runs_size exe?
+exe    = exe_rules exe_format map_size map_blocks overlay_fields table_entries
 body   = one zstd frame
 ```
 
@@ -34,7 +35,7 @@ body   = one zstd frame
 |---|---|---|
 | `magic` | 4 bytes | `57 45 4C 44`, `WELD` in ASCII |
 | `version` | uleb | 0 |
-| `flags` | uleb | 0. Version 0 defines no flags |
+| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `runs_size`. Version 0 defines no other flag |
 | `old_size` | uleb | Size of the old file in bytes |
 | `new_size` | uleb | Size of the new file in bytes |
 | `old_hash` | hash | Hash of the old file |
@@ -43,10 +44,16 @@ body   = one zstd frame
 | `chunk_size` | uleb | No chunk produces more new bytes than this. 0 exactly when `new_size` is 0, and never more than `new_size` |
 | `control_size` | uleb | No chunk has more `control` bytes than this |
 | `runs_size` | uleb | No chunk has more `runs` bytes than this |
+| `exe_rules` | uleb | 1: the rules the new file is produced with (appendix "Executable rules 1") |
+| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: old is an ELF64 x86-64 file |
+| `map_size` | uleb | Bytes of `map` at the front of the body |
+| `map_blocks` | uleb | Blocks in `map`; at most `map_size / 3` |
+| `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size / 4` |
+| `table_entries` | uleb | 8-byte units of memory the rules hold for old's headers and tables, counted as the appendix says |
 
-An applier reads `magic`, `version` and `flags` first. A different `magic` makes the patch
-invalid; a `version` or `flags` value it does not know makes it unsupported. Either way it stops
-there.
+An applier reads `magic`, `version` and `flags` first, and `exe_rules` before the rest of `exe`.
+A different `magic` makes the patch invalid; a `version`, `flags` or `exe_rules` value it does not
+know makes it unsupported. Either way it stops there.
 
 The body is a single zstd frame ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)). Its frame
 header has the content checksum flag set and states a window of at most `2^window_log` bytes.
@@ -54,11 +61,14 @@ Skippable frames are not allowed. The patch ends where the frame ends.
 
 ## Body
 
-The frame decompresses to a sequence of chunks, and nothing after the last one. Together the
-chunks produce exactly `new_size` bytes of the new file, in order. When `new_size` is 0 there are
-no chunks and the frame's content is empty.
+The frame decompresses to the map when the patch is executable-aware, then a sequence of chunks,
+and nothing after the last one. Together the chunks produce exactly `new_size` bytes of the new
+file, in order. When `new_size` is 0 there are no chunks.
 
 ```
+content = map? chunk*
+map     = block*
+block   = gap size shift_change
 chunk   = new_length control_length runs_length others_length control runs others literals
 control = entry*
 entry   = old_delta copy_length literal_length
@@ -79,6 +89,13 @@ run     = zero_count other_count
 | `other_count` | uleb | Copied bytes whose difference is the next byte of `others` |
 | `others` | `others_length` bytes | Differences that are not covered by a `zero_count` |
 | `literals` | bytes | The rest of the chunk: `new_length` minus the sum of all `copy_length` |
+| `gap` | uleb | Old addresses from the end of the block before (from 0 before the first block) to this block's start |
+| `size` | uleb | Addresses the block covers; at least 1 |
+| `shift_change` | sleb | This block's shift minus the shift of the block before (minus 0 before the first block) |
+
+`map` holds exactly `map_blocks` blocks in exactly `map_size` bytes. The blocks are in address
+order and do not overlap; none ends past 2^64. A block moves old addresses from its start to its
+end by its shift, new address minus old address modulo 2^64.
 
 The rules for a chunk:
 
@@ -96,14 +113,24 @@ continue from one copy into the next.
 
 ### Producing the new file
 
+The copies read *old'*: the old file itself, or for an executable-aware patch the old file with
+some of its reference fields rewritten. The applier works old' out before the first chunk:
+
+1. Read `map`.
+2. Apply rules `exe_rules` (appendix "Executable rules 1") to the old file and the map: parse old
+   as an `exe_format` file, find its reference fields, and compute each field's bytes as the map
+   predicts them. old' is old with those bytes in place. If old does not parse as `exe_format`, if
+   the rules hold more than `table_entries` units, or if more than `overlay_fields` fields change,
+   the applier stops before it writes anything.
+
 An *old position* starts at 0 before the first chunk and carries over from chunk to chunk. Within
 a chunk, cursors start at the first run, the first byte of `others` and the first byte of
 `literals`. For each entry in order:
 
 1. Add `old_delta` to the old position. The result must be from 0 to `old_size`.
 2. The old position plus `copy_length` must not exceed `old_size`. Write `copy_length` bytes:
-   each is the old file's byte at the old position plus the next difference from the runs
-   (modulo 256). Advance the old position by `copy_length`.
+   each is the byte of old' at the old position plus the next difference from the runs (modulo
+   256). Advance the old position by `copy_length`.
 3. Write the next `literal_length` bytes of `literals`.
 
 After the last chunk the bytes written are the new file: exactly `new_size` of them, and their
@@ -114,10 +141,12 @@ hash must equal `new_hash`.
 An applier treats each of these as an error and stops: a field that is not a valid uleb or sleb;
 a header value out of its range; an `old_size` that is not the old file's size; an `old_hash` that
 does not match the old file, when it checks the old file; a frame without a checksum, with a
-larger window, or that zstd rejects; a chunk, entry or run that breaks a rule above; decompressed
-content after the last chunk or patch bytes after the frame; a patch that ends early; and a
-`new_hash` that does not match. It never writes more than `new_size` bytes. On any error, what it
-wrote is to be discarded.
+larger window, or that zstd rejects; a map that does not hold `map_blocks` blocks in `map_size`
+bytes, with a block of size 0 or one that ends past 2^64; an old file that the rules cannot work
+old' out of within the header's counts; a chunk, entry or run that breaks a rule above;
+decompressed content after the last chunk or patch bytes after the frame; a patch that ends early;
+and a `new_hash` that does not match. `old_hash` is the hash of the old file itself, not of old'.
+It never writes more than `new_size` bytes. On any error, what it wrote is to be discarded.
 
 ## Memory
 
@@ -130,11 +159,137 @@ file in old order before it writes the chunk, so it also holds the old bytes the
 entry (one per 3 bytes of `control_size`). It adds `ZSTD_estimateDStreamSize(2^window_log)`,
 twice `chunk_size`, `control_size`, `runs_size`, `36 * (control_size / 3 + 1)`, a 64 KiB patch
 buffer, the 1 MiB window, a 1 MiB output buffer and 4 KiB for starting the threads that decompress
-ahead of the copies and write behind them, reports the total as the patch's memory need, and by
-default refuses a patch that needs more than 64 MiB.
+ahead of the copies and write behind them. For an executable-aware patch it adds 24 bytes per map
+block, 16 bytes per overlay field and 8 bytes per unit of `table_entries`; while it works old' out
+it also holds one bit per byte of old and a 1 MiB window it reads old through, in the chunk and
+source buffers it does not use yet, and adds only what does not fit in them: `ceil(old_size / 8)`
+plus 1 MiB, less twice `chunk_size` and less 1 MiB, when that is more than 0. It reports the total
+as the patch's memory need, and by default refuses a patch that needs more than 64 MiB.
 
 ## What weld writes
 
 weld's differ cuts the new file into chunks of 8 MiB, and its runs leave single zero bytes among
 `others`. Neither is part of the format: an applier accepts any chunk size up to `chunk_size` and
 any valid runs.
+
+## Appendix: Executable rules 1
+
+Rules 1 turn the old file and the map into old'. The differ and the applier must follow them to
+the byte: any change to them is a new value of `exe_rules`. Values in old are little-endian. A
+range is *inside the file* when every byte of it lies in old. Addresses are PE RVAs or ELF virtual
+addresses.
+
+### Parsing
+
+Old is a PE file when its first two bytes are `4D 5A` (`MZ`), and an ELF file otherwise.
+
+**PE32+ x86-64.** The 4 bytes at 0x3C give the offset of the PE header, whose 24 bytes lie inside
+the file, start with `50 45 00 00` and have Machine 0x8664. The optional header follows it:
+SizeOfOptionalHeader is at least 112, the optional header lies inside the file, its magic is 0x20B,
+and NumberOfRvaAndSizes is at most 16 with its directories inside the optional header. ImageBase is
+the 8 bytes at offset 24 of the optional header, SizeOfImage the 4 at 56, SizeOfHeaders the 4 at
+60. The *targets* are the addresses from SizeOfHeaders up to SizeOfImage. The 40-byte section
+headers follow the optional header and lie inside the file; each section's raw data lies inside
+the file. A section's size is the smaller of SizeOfRawData and VirtualSize, or SizeOfRawData when
+VirtualSize is 0; it is *code* when its characteristics have both 0x20 and 0x20000000. If any of
+this fails, old does not parse.
+
+An address *maps* to the offset that the first section in header order (for ELF, the first
+allocated one) with a size of more than 0 gives it; an offset maps back to an address the same
+way.
+
+A directory is used when its size is more than 0 and its first and last addresses map to offsets
+of a range inside the file. The base relocation directory (index 5) holds blocks, read while 8
+bytes of it remain: a 4-byte page address and a 4-byte block size, which ends the table when it is
+under 8 or runs past the directory. Each 2-byte entry of type 10 (`DIR64`) names the page address
+plus its low 12 bits; that address is a *relocated place* when it maps to an offset with 8 bytes
+inside the file. The exception directory (index 3) holds 12-byte function entries, as many as fit
+in it.
+
+**ELF64 x86-64.** The file starts with `7F 45 4C 46`, byte 4 is 2, byte 5 is 1, and the 2 bytes at
+18 are 62. A file of type 2 (`ET_EXEC`, at 16) has *fixed addresses*. When there are program
+headers, their entry size is at least 56 and they lie inside the file; when there are section
+headers, their entry size is at least 64 and they lie inside the file. Each `PT_LOAD` with a
+memory size of more than 0 that does not wrap adds its addresses to the targets; the last
+`PT_GNU_EH_FRAME` gives a range of its offset and file size. Section names are read from section
+`e_shstrndx` when it lies inside the file. Every section but an `SHT_NOBITS` one, which has no
+bytes in the file, lies inside the file, and no section's address plus its size wraps. A section is
+code when it is `SHT_PROGBITS` with `SHF_EXECINSTR`, and *allocated* with `SHF_ALLOC`. `.eh_frame`
+and `.eh_frame_hdr` are the last sections of those names with a size of more than 0; with no
+`.eh_frame_hdr` section, the `PT_GNU_EH_FRAME` range stands for it when it lies inside the file.
+The relocation tables are the `SHT_RELA` sections with 24-byte entries and the `SHT_RELR` sections
+with 8-byte entries. The relocated places are the addresses every `SHT_RELR` entry relocates and
+the `r_offset` of every `R_X86_64_RELATIVE` (type 8) `SHT_RELA` entry, each when it maps to an
+offset with 8 bytes inside the file.
+
+For both formats the relocated places are then sorted, and repeated ones dropped.
+
+### Reference fields
+
+A *field* is 4 or 8 bytes of old whose value is `sign * (target - anchor)` modulo 2^64. A field is
+found only when it lies inside the file and its target is one of the targets; for a PE code field,
+any address below SizeOfImage is. The rules find the fields in the order below, and keep a field
+only when none of its bytes belongs to a field kept before it.
+
+PE:
+
+1. `abs64`: the 8 bytes at each relocated place, anchor minus ImageBase.
+2. `pdata`: the three 4-byte fields of each function entry, anchor 0.
+3. `unwind`: the unwind information named by each function entry's third field with bit 0
+   cleared, sorted and once each, at an offset with 4 bytes inside the file. Its flags are its
+   first byte shifted right by 3, its code count is its third byte, and its fields start 4 bytes
+   plus 2 bytes per code, the count rounded up to even, after it: three 4-byte fields when the
+   flags have 4, otherwise two when they have 1 or 2. Anchor 0.
+
+ELF:
+
+1. `ehframe`: the records of `.eh_frame`, read while 8 bytes remain: a 4-byte length, where 0,
+   `FFFFFFFF` or a record past the section ends the walk, and a 4-byte id. A CIE (id 0) gives the
+   pointer encodings that its `z` augmentation lists after `R` and `L` (`P` is skipped). An FDE
+   (an id no larger than the FDE's distance from the start of the section) has its CIE pointer, a
+   negated pc-relative field whose anchor is its own address. When the CIE at that distance before
+   it came earlier and has FDE encoding 0x1B, and the FDE has at least 12 bytes: its `pc_begin`
+   (pc-relative, anchor its own address), and when the CIE is augmented and the LSDA pointer after
+   the augmentation length is not 0, the LSDA pointer: pc-relative for encoding 0x1B, anchor 0 for
+   0x03.
+2. `abs64`: the 8 bytes at each relocated place, anchor 0.
+3. `rela`: `r_offset` and `r_addend` of every entry of the `SHT_RELA` sections, anchor 0.
+4. `ehhdr`: when `.eh_frame_hdr` has at least 12 bytes, version 1 and the encodings 0x1B, 0x03 and
+   0x3B: `eh_frame_ptr` (pc-relative, anchor its own address), then both 4-byte fields of each table
+   entry, as many as its count and the section hold, signed, anchor the address of `.eh_frame_hdr`.
+
+Both formats:
+
+5. `rel32`, `rip32` and `abs32`: each code section with bytes in the file is swept from its
+   start. At each offset one instruction is decoded from at most 15 bytes, which stop at the
+   section's end and at the next function start: the first field of each PE function entry and the
+   `pc_begin` of each ELF FDE above, mapped to offsets. Bytes that are not an instruction move the
+   sweep on by one. An instruction's rel32 or RIP-relative disp32 is a pc-relative field whose
+   anchor is the end of the instruction. In a file with fixed addresses, a 4-byte immediate and a
+   disp32 that is not RIP-relative are fields with anchor 0.
+6. `data64`, in a file with fixed addresses: the 8 bytes at each offset that is a multiple of 8
+   inside an allocated section that is not code and whose name does not start with `.eh_frame` or
+   `.rela`, anchor 0.
+
+The instruction decoder is weld's own, in `src/x86_decode.cpp`. Its tables are part of these
+rules: which bytes form an instruction, its length, and where its rel32, RIP-relative disp32,
+4-byte immediate and other disp32 lie.
+
+### Predicted bytes
+
+`project(a)` is `a` plus the shift of the last block that starts at or before `a`, or of the first
+block when all of them start after `a`; with no blocks it is `a`. A kept field's predicted value is
+`sign * (project(target) - anchor')`, where `anchor'` is `project` of the address the anchor is
+counted from (the field's own address for a pc-relative field, `.eh_frame_hdr` for `ehhdr`) plus
+the same offset as before; anchors of 0 and minus ImageBase stay as they are. A 4-byte field takes
+the low 4 bytes of its predicted value when the value fits: from -2^31 to 2^31 - 1 for pc-relative
+and `ehhdr` fields, up to 2^32 - 1 for the others; otherwise it keeps its bytes. old' is old with
+every kept field's predicted bytes, and `overlay_fields` counts the fields whose bytes change.
+
+### Table entries
+
+`table_entries` counts what the rules hold while they read old: 5 units per section header, 2 per
+program header (2 for a PE file's target range), 1 per relocated place before repeated ones are
+dropped (every `DIR64` entry of a PE file; every place an ELF `SHT_RELR` entry relocates and every
+`R_X86_64_RELATIVE` entry), 2 per PE function entry, and for ELF 2 per CIE, 1 per FDE and 1 per
+`pc_begin` read as a function start.

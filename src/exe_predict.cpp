@@ -2,6 +2,7 @@
 
 #include "exe_image.hpp"
 #include "exe_references.hpp"
+#include "format.hpp"
 #include "matcher.hpp"
 
 #if !WELD_IMPORT_STD
@@ -31,6 +32,19 @@ std::uint64_t sign_extend32(std::uint64_t v) noexcept
 }
 
 } // namespace
+
+void encode_map(std::span<const Block> map, std::vector<std::byte> &out)
+{
+	std::uint64_t end = 0;
+	std::uint64_t moved = 0;
+	for (const Block &b : map) {
+		put_uleb(out, b.old_address - end);
+		put_uleb(out, b.size);
+		put_uleb(out, zigzag(static_cast<std::int64_t>(shift(b) - moved)));
+		end = b.old_address + b.size;
+		moved = shift(b);
+	}
+}
 
 std::vector<Copy> entry_copies(std::span<const Copy> copies, std::uint64_t chunk_size)
 {

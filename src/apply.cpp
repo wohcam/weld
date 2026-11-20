@@ -3,6 +3,9 @@
 #ifdef __linux__
 #include "file_system.hpp"
 #endif
+#include "exe_image.hpp"
+#include "exe_predict.hpp"
+#include "exe_references.hpp"
 #include "format.hpp"
 #include "memory_io.hpp"
 #include "hash.hpp"
@@ -789,6 +792,8 @@ public:
 		std::span<std::byte> out;
 		std::span<Job> jobs;
 		std::span<std::uint32_t> order;
+		// The fields where old as predicted differs from old, for an executable-aware patch.
+		std::span<const OverlayField> overlay;
 	};
 
 	// memory, when set, holds the whole old file, and copies read it in place, under guard when that is set. behind,
@@ -1198,6 +1203,7 @@ private:
 			} else {
 				std::memcpy(target.data(), from + done, piece);
 			}
+			predicted(job.old_pos + done, target);
 			if (std::expected<void, Error> result = body_.data(std::min(others.size(), other_at + piece));
 			    !result) {
 				return result;
@@ -1285,6 +1291,7 @@ private:
 				while (!rest.empty()) {
 					const std::span<std::byte> target =
 						rest.first(std::min(rest.size(), slot_size_));
+					predicted(job.old_pos + (job.copy - rest.size()), target);
 					if (std::expected<void, Error> result =
 						    body_.data(std::min(others.size(), other_at + target.size()));
 					    !result) {
@@ -1309,6 +1316,7 @@ private:
 			if (!copy_from(target.data(), from + done, piece)) {
 				return memory_failed();
 			}
+			predicted(job.old_pos + done, target);
 			if (std::expected<void, Error> result = body_.data(std::min(others.size(), other_at + piece));
 			    !result) {
 				return result;
@@ -1321,6 +1329,14 @@ private:
 	}
 
 	std::span<std::byte> slot() const noexcept { return buffers_.out.subspan(slot_ * slot_size_, slot_size_); }
+
+	// Turns the bytes of old from position on into those of old as predicted. The old hash has taken them already.
+	void predicted(std::uint64_t position, std::span<std::byte> bytes) const noexcept
+	{
+		if (!buffers_.overlay.empty()) {
+			apply_overlay(buffers_.overlay, position, bytes);
+		}
+	}
 
 	std::expected<void, Error> write(std::span<const std::byte> data) noexcept
 	{
@@ -1460,6 +1476,116 @@ private:
 	std::size_t out_fill_ = 0;
 };
 
+// A mapped old file read under the guard, as the copies read it.
+struct GuardedOld {
+	std::span<const std::byte> data;
+	ReadGuard guard = nullptr;
+
+	std::uint64_t size() const noexcept { return data.size(); }
+	bool read(std::uint64_t offset, std::span<std::byte> buffer) const noexcept
+	{
+		if (offset > data.size() || buffer.size() > data.size() - offset) {
+			return false;
+		}
+		struct Copy {
+			std::byte *to;
+			const std::byte *from;
+			std::size_t size;
+		} copy{buffer.data(), data.data() + offset, buffer.size()};
+		return guard(
+			data,
+			[](void *context) {
+				const auto *job = static_cast<Copy *>(context);
+				std::memcpy(job->to, job->from, job->size);
+			},
+			&copy);
+	}
+};
+
+// Reads the map at the front of the body through staging.
+std::expected<void, Error> read_map(Body &body, const PatchInput &input, const ExeGroup &exe,
+				    std::span<std::byte> staging, std::vector<Block> &map)
+{
+	std::uint64_t left = exe.map_size;
+	std::size_t at = 0;
+	std::size_t have = 0;
+	std::optional<Error> failure;
+	const auto next = [&]() -> std::optional<std::byte> {
+		if (at == have) {
+			if (left == 0 || failure) {
+				return std::nullopt;
+			}
+			have = static_cast<std::size_t>(std::min<std::uint64_t>(staging.size(), left));
+			at = 0;
+			if (std::expected<void, Error> result = body.read(staging.first(have)); !result) {
+				failure = std::move(result.error());
+				have = 0;
+				return std::nullopt;
+			}
+			left -= have;
+		}
+		return staging[at++];
+	};
+	MapDecoder decoder;
+	for (std::uint64_t i = 0; i < exe.map_blocks; ++i) {
+		const std::optional<Block> block = decoder.next(next);
+		if (failure) {
+			return std::unexpected(std::move(*failure));
+		}
+		if (!block) {
+			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+							  "the map has a malformed block or one that ends past 2^64"));
+		}
+		map.push_back(*block);
+	}
+	if (at != have || left != 0) {
+		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+						  "the map's blocks do not take up its size"));
+	}
+	return {};
+}
+
+// Reads the map and finds where old as the map predicts it differs from old, before anything is written. scratch
+// stages the map, then holds the finder's taken-bytes bitmap.
+std::expected<void, Error> predict_old(Body &body, const PatchInput &input, const Header &header, ExeFile &old,
+				       std::span<std::byte> scratch, std::vector<Block> &map,
+				       std::vector<OverlayField> &overlay) noexcept
+{
+	const auto failed = [&](ErrorCode code, const char *what) {
+		return std::unexpected(make_error(code, input.offset(), what));
+	};
+	try {
+		map.reserve(static_cast<std::size_t>(header.exe.map_blocks));
+		if (std::expected<void, Error> result = read_map(body, input, header.exe, scratch, map); !result) {
+			return result;
+		}
+		TableBudget budget(header.exe.table_entries);
+		const std::expected<Image, ImageError> image = parse_image(old, budget);
+		if (old.failed()) {
+			return failed(ErrorCode::kIo, "reading the old file failed");
+		}
+		if (!image || static_cast<std::uint64_t>(image->format) != header.exe.format) {
+			return failed(ErrorCode::kOldMismatch,
+				      image || image.error() != ImageError::kBudget
+					      ? "the old file is not the kind of executable the patch is for"
+					      : "the old file's tables need more memory than the patch states");
+		}
+		overlay.reserve(static_cast<std::size_t>(header.exe.overlay_fields));
+		const std::span<std::byte> taken = scratch.first(static_cast<std::size_t>(taken_bytes(old.size())));
+		const bool found = predict(*image, old, map, taken, budget, header.exe.overlay_fields, overlay);
+		if (old.failed()) {
+			return failed(ErrorCode::kIo, "reading the old file failed");
+		}
+		if (!found) {
+			return failed(ErrorCode::kOldMismatch,
+				      "the old file has more changed fields or table entries than the patch states");
+		}
+	} catch (const std::exception &) {
+		return failed(ErrorCode::kOutOfMemory, "out of memory");
+	}
+	return {};
+}
+
 std::expected<void, Error> check_frame(PatchInput &input, const Header &header) noexcept
 {
 	input.ensure(ZSTD_FRAMEHEADERSIZE_MAX);
@@ -1519,23 +1645,28 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	const std::size_t workspace_size = zstd_stream_size(std::size_t{1} << header->window_log);
 	Buffer workspace;
 	Buffer patch_buffer;
-	Buffer chunk;
+	// The chunk and source buffers in one, which the finder of an executable-aware patch borrows, enlarged when it
+	// needs more, before the first chunk.
+	Buffer work;
 	Buffer control;
 	Buffer runs;
-	Buffer source;
 	Buffer out_buffer;
 	Array<Job> jobs;
 	Array<std::uint32_t> order;
 	const std::uint64_t job_count = (header->control_size / kMinControlEntry) + 1;
+	const std::uint64_t source_size = header->chunk_size + sizes.old_window;
+	const std::uint64_t finder = header->executable_aware() ? taken_bytes(old_size) + kFinderWindow : 0;
 	const std::size_t map_from = sizes.map_from;
 	if (!workspace.allocate(workspace_size, map_from) || !patch_buffer.allocate(kPatchBufferSize, map_from) ||
-	    !chunk.allocate(header->chunk_size, map_from) || !control.allocate(header->control_size, map_from) ||
-	    !runs.allocate(header->runs_size, map_from) ||
-	    !source.allocate(header->chunk_size + sizes.old_window, map_from) ||
+	    !work.allocate(std::max(header->chunk_size + source_size, finder), map_from) ||
+	    !control.allocate(header->control_size, map_from) || !runs.allocate(header->runs_size, map_from) ||
 	    !out_buffer.allocate(sizes.output, map_from) || !jobs.allocate(job_count, map_from) ||
 	    !order.allocate(job_count, map_from)) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
 	}
+	const std::span<std::byte> chunk = work.span().first(static_cast<std::size_t>(header->chunk_size));
+	const std::span<std::byte> source = work.span().subspan(static_cast<std::size_t>(header->chunk_size),
+								static_cast<std::size_t>(source_size));
 	input.rebind(patch_buffer.span());
 
 	const ZstdDecoder &zstd = zstd_decoder();
@@ -1548,6 +1679,28 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 		return result;
 	}
 	Body body(input, zstd, stream);
+	std::vector<Block> map;
+	std::vector<OverlayField> overlay;
+	if (header->executable_aware()) {
+		if (options.stop.stop_requested()) {
+			return std::unexpected(make_error(ErrorCode::kCancelled, input.offset(), "cancelled"));
+		}
+		const std::span<std::byte> window =
+			work.span().subspan(static_cast<std::size_t>(taken_bytes(old_size)));
+		GuardedOld guarded{memory != nullptr ? *memory : std::span<const std::byte>{}, guard};
+		const auto view = [&] {
+			if (memory == nullptr) {
+				return ExeFile(old_file, old_size, window);
+			}
+			return guard == nullptr ? ExeFile(*memory) : ExeFile(old_reader(guarded), old_size, window);
+		};
+		ExeFile old_view = view();
+		if (std::expected<void, Error> result =
+			    predict_old(body, input, *header, old_view, work.span(), map, overlay);
+		    !result) {
+			return result;
+		}
+	}
 	BodyStream body_stream(body, input, control.span(), runs.span(), sizes.slice);
 	if (threads.decompress) {
 		body_stream.start();
@@ -1556,13 +1709,14 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	const bool writes_behind = threads.write_from && header->new_size >= *threads.write_from &&
 				   header->new_size <= threads.write_up_to && behind.start();
 	Decoder decoder(old_file, memory, guard, out, writes_behind ? &behind : nullptr, body_stream, *header,
-			{.chunk = chunk.span(),
+			{.chunk = chunk,
 			 .control = control.span(),
 			 .runs = runs.span(),
-			 .source = source.span(),
+			 .source = source,
 			 .out = out_buffer.span(),
 			 .jobs = jobs.span(),
-			 .order = order.span()},
+			 .order = order.span(),
+			 .overlay = overlay},
 			sizes, options.verify_old);
 	return decoder.run(options);
 }

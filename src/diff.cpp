@@ -2,7 +2,11 @@
 
 #include "blocks.hpp"
 #include "encoder.hpp"
+#include "exe_image.hpp"
+#include "exe_predict.hpp"
+#include "exe_references.hpp"
 #include "format.hpp"
+#include "hash.hpp"
 #include "memory_io.hpp"
 #include "matcher.hpp"
 #include "parallel.hpp"
@@ -126,10 +130,17 @@ struct Compare {
 	}
 };
 
+// old as the chunks of an executable-aware patch read it, and what the patch states about it.
+struct Predicted {
+	std::span<const std::byte> old_prime;
+	ExeEncoding encoding;
+};
+
 std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byte> old_data,
 							std::span<const std::byte> new_data, const DiffOptions &options,
-							const DiffLayout &layout)
+							const DiffLayout &layout, const Predicted *predicted)
 {
+	const std::span<const std::byte> source_data = predicted != nullptr ? predicted->old_prime : old_data;
 	if (options.level < 1 || options.level > ZSTD_maxCLevel()) {
 		return std::unexpected(
 			make_error(ErrorCode::kInvalidArgument, 0, "the compression level is out of range"));
@@ -147,16 +158,18 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	const unsigned requested_workers = thread_count(options.threads);
 	Workers workers(defer_workers ? 1U : requested_workers);
 	const std::vector<Copy> copies =
-		find_copies(old_data, new_data, workers, options, defer_workers ? requested_workers : 1U);
+		find_copies(source_data, new_data, workers, options, defer_workers ? requested_workers : 1U);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	std::expected<std::vector<std::byte>, Error> patch = encode(old_data, new_data, copies,
-								    {.level = options.level,
-								     .window_log = options.window_log,
-								     .threads = workers.count(),
-								     .memory_budget = options.memory_budget,
-								     .chunk_size = layout.chunk_size});
+	std::expected<std::vector<std::byte>, Error> patch =
+		encode(source_data, new_data, copies,
+		       {.level = options.level,
+			.window_log = options.window_log,
+			.threads = workers.count(),
+			.memory_budget = options.memory_budget,
+			.chunk_size = layout.chunk_size},
+		       predicted != nullptr ? &predicted->encoding : nullptr);
 	if (!patch) {
 		return patch;
 	}
@@ -190,7 +203,44 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 						  const DiffLayout &layout) noexcept
 {
 	try {
-		return make_patch(old_data, new_data, options, layout);
+		return make_patch(old_data, new_data, options, layout, nullptr);
+	} catch (const std::exception &) {
+		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	}
+}
+
+std::expected<std::vector<std::byte>, Error> diff_executable(std::span<const std::byte> old_data,
+							     std::span<const std::byte> new_data,
+							     std::span<const Block> map, const DiffOptions &options,
+							     const DiffLayout &layout) noexcept
+{
+	try {
+		ExeFile old_file(old_data);
+		TableBudget budget;
+		const std::expected<Image, ImageError> image = parse_image(old_file, budget);
+		if (!image) {
+			return std::unexpected(
+				make_error(ErrorCode::kInvalidArgument, 0, "the old file is not an executable"));
+		}
+		std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(old_data.size())));
+		std::vector<OverlayField> overlay;
+		if (!predict(*image, old_file, map, taken, budget, std::numeric_limits<std::uint64_t>::max(),
+			     overlay)) {
+			return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+		}
+		taken = {};
+		std::vector<std::byte> old_prime(old_data.begin(), old_data.end());
+		apply_overlay(overlay, 0, old_prime);
+		std::vector<std::byte> map_bytes;
+		encode_map(map, map_bytes);
+		const Predicted predicted{.old_prime = old_prime,
+					  .encoding = {.group = {.format = static_cast<std::uint64_t>(image->format),
+								 .map_blocks = map.size(),
+								 .overlay_fields = overlay.size(),
+								 .table_entries = budget.used()},
+						       .map = map_bytes,
+						       .old_hash = hash_of(old_data)}};
+		return make_patch(old_data, new_data, options, layout, &predicted);
 	} catch (const std::exception &) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}

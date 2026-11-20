@@ -193,6 +193,9 @@ public:
 		literals_ = {};
 	}
 
+	// Bytes that go in front of the first chunk.
+	void prefix(std::span<const std::byte> bytes) { body_.insert(body_.end(), bytes.begin(), bytes.end()); }
+
 	std::vector<std::byte> &body() { return body_; }
 	std::uint64_t max_chunk() const { return max_chunk_; }
 	std::uint64_t max_control() const { return max_control_; }
@@ -394,9 +397,12 @@ unsigned zstd_workers(std::size_t body, const EncodeOptions &options, std::uint6
 
 std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> old_data,
 						    std::span<const std::byte> new_data, std::span<const Copy> copies,
-						    const EncodeOptions &options)
+						    const EncodeOptions &options, const ExeEncoding *exe)
 {
 	BodyBuilder builder(old_data, new_data, options.chunk_size);
+	if (exe != nullptr) {
+		builder.prefix(exe->map);
+	}
 	std::uint64_t at = 0;
 	for (const Copy &copy : copies) {
 		builder.literal(at, copy.new_pos - at);
@@ -409,8 +415,13 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 	Header header;
 	header.old_size = old_data.size();
 	header.new_size = new_data.size();
-	header.old_hash = hash_of(old_data);
+	header.old_hash = exe != nullptr ? exe->old_hash : hash_of(old_data);
 	header.new_hash = hash_of(new_data);
+	if (exe != nullptr) {
+		header.flags = kExecutableAware;
+		header.exe = exe->group;
+		header.exe.map_size = exe->map.size();
+	}
 	header.chunk_size = builder.max_chunk();
 	header.control_size = builder.max_control();
 	header.runs_size = builder.max_runs();

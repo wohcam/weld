@@ -1,3 +1,5 @@
+#include "exe_image.hpp"
+#include "exe_references.hpp"
 #include "format.hpp"
 #include "zstd_decoder.hpp"
 
@@ -134,6 +136,13 @@ std::vector<std::byte> encode_header(const Header &header)
 	put_uleb(out, header.chunk_size);
 	put_uleb(out, header.control_size);
 	put_uleb(out, header.runs_size);
+	if (header.executable_aware()) {
+		for (const std::uint64_t value :
+		     {header.exe.rules, header.exe.format, header.exe.map_size, header.exe.map_blocks,
+		      header.exe.overlay_fields, header.exe.table_entries}) {
+			put_uleb(out, value);
+		}
+	}
 	return out;
 }
 
@@ -178,7 +187,7 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 	if (!field(header.flags)) {
 		return std::unexpected(input_error(input, "the patch header has a bad flags field"));
 	}
-	if (header.flags != 0) {
+	if ((header.flags & ~kExecutableAware) != 0) {
 		return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(), "unknown patch flags"));
 	}
 	if (!field(header.old_size) || !field(header.new_size) || !hash(header.old_hash) || !hash(header.new_hash) ||
@@ -193,6 +202,34 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 	if (header.chunk_size > header.new_size || (header.new_size > 0) != (header.chunk_size > 0)) {
 		return std::unexpected(
 			make_error(ErrorCode::kInvalidPatch, input.offset(), "the chunk size is out of range"));
+	}
+	if (!header.executable_aware()) {
+		return header;
+	}
+	ExeGroup &exe = header.exe;
+	if (!field(exe.rules)) {
+		return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
+	}
+	if (exe.rules != kExeRules) {
+		return std::unexpected(
+			make_error(ErrorCode::kUnsupported, input.offset(), "unknown rules for executables"));
+	}
+	if (!field(exe.format) || !field(exe.map_size) || !field(exe.map_blocks) || !field(exe.overlay_fields) ||
+	    !field(exe.table_entries)) {
+		return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
+	}
+	if (exe.format != static_cast<std::uint64_t>(ExeFormat::kPe) &&
+	    exe.format != static_cast<std::uint64_t>(ExeFormat::kElf)) {
+		return std::unexpected(
+			make_error(ErrorCode::kInvalidPatch, input.offset(), "the executable format is unknown"));
+	}
+	if (exe.map_blocks > exe.map_size / kMinMapBlock) {
+		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+						  "the map has more blocks than bytes allow"));
+	}
+	if (exe.overlay_fields > header.old_size / 4) {
+		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+						  "the patch states more changed fields than the old file can hold"));
 	}
 	return header;
 }
@@ -210,7 +247,25 @@ std::uint64_t memory_needed(const Header &header) noexcept
 	total = saturating_add(total, kPatchBufferSize);
 	total = saturating_add(total, kOldBufferSize);
 	total = saturating_add(total, kThreadAllowance);
-	return saturating_add(total, kOutputBufferSize);
+	total = saturating_add(total, kOutputBufferSize);
+	if (!header.executable_aware()) {
+		return total;
+	}
+	const auto times = [&](std::uint64_t count, std::uint64_t size) {
+		return count > kMax / size ? kMax : count * size;
+	};
+	total = saturating_add(total, times(header.exe.map_blocks, kMapBlockBytes));
+	total = saturating_add(total, times(header.exe.overlay_fields, kOverlayFieldBytes));
+	total = saturating_add(total, times(header.exe.table_entries, kTableUnitBytes));
+	return saturating_add(total, finder_extra(header));
+}
+
+std::uint64_t finder_extra(const Header &header) noexcept
+{
+	const std::uint64_t borrowed =
+		saturating_add(saturating_add(header.chunk_size, header.chunk_size), kOldBufferSize);
+	const std::uint64_t needed = saturating_add(taken_bytes(header.old_size), kFinderWindow);
+	return needed > borrowed ? needed - borrowed : 0;
 }
 
 PatchInfo patch_info(const Header &header) noexcept
@@ -222,6 +277,7 @@ PatchInfo patch_info(const Header &header) noexcept
 	info.old_hash = header.old_hash;
 	info.new_hash = header.new_hash;
 	info.memory = memory_needed(header);
+	info.executable_aware = header.executable_aware();
 	return info;
 }
 

@@ -51,9 +51,17 @@ std::uint64_t zstd_memory(std::size_t body, const EncodeOptions &options, unsign
 // How many zstd workers the encoder runs for a body of this size while it holds held bytes besides zstd's.
 unsigned zstd_workers(std::size_t body, const EncodeOptions &options, std::uint64_t held) noexcept;
 
+// What makes a patch executable-aware: the header's exe group, whose map_size encode sets, the map that goes in
+// front of the chunks, and the hash of old as it is, where the chunks are coded against old as predicted.
+struct ExeEncoding {
+	ExeGroup group;
+	std::span<const std::byte> map;
+	Hash old_hash{};
+};
+
 // Writes a whole patch from the copies the matcher found. The options must be in range.
 std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> old_data,
 						    std::span<const std::byte> new_data, std::span<const Copy> copies,
-						    const EncodeOptions &options);
+						    const EncodeOptions &options, const ExeEncoding *exe = nullptr);
 
 } // namespace weld::detail

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "exe_predict.hpp"
 #include "format.hpp"
 
 #include <weld/config.hpp> // IWYU pragma: export
@@ -128,5 +129,12 @@ struct DiffLayout {
 std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old_data,
 						  std::span<const std::byte> new_data, const DiffOptions &options,
 						  const DiffLayout &layout) noexcept;
+
+// An executable-aware patch from old_data, an executable, to new_data, with the given address map. The chunks are
+// coded against old as the map predicts it.
+std::expected<std::vector<std::byte>, Error> diff_executable(std::span<const std::byte> old_data,
+							     std::span<const std::byte> new_data,
+							     std::span<const Block> map, const DiffOptions &options,
+							     const DiffLayout &layout = {}) noexcept;
 
 } // namespace weld::detail
