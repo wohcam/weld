@@ -236,6 +236,31 @@ TEST(ExeApply, TheFinderOnThreadsRebuildsNewOnEveryPath)
 	}
 }
 
+// The applier stages the map in the memory that then holds the finder's taken-bytes bitmap, so it must clear the
+// bitmap: the bytes of a map of many blocks cover all of a seed's.
+TEST(ExeApply, AMapOfManyBlocksRoundTrips)
+{
+	constexpr std::uint64_t kBlocks = 512;
+	std::vector<Block> map;
+	map.reserve(kBlocks + 1);
+	for (std::uint64_t i = 0; i < kBlocks; ++i) {
+		map.push_back({.old_address = i * 16, .new_address = (i * 16) + (i % 2 == 0 ? 0x10 : 0x20)});
+	}
+	map.push_back({.old_address = 0x400000, .new_address = 0x400030});
+	for (const std::string_view seed : kSeeds) {
+		const Bytes old_data = read_seed(seed);
+		const auto image = weld::detail::parse_image(old_data);
+		ASSERT_TRUE(image) << seed;
+		Bytes new_data = old_data;
+		weld::detail::apply_overlay(weld::detail::predict(*image, old_data, map), 0, new_data);
+		new_data = weld_test::mutate(new_data, 7, 3);
+		const auto patch = weld::detail::diff_executable(old_data, new_data, map, {.level = 3});
+		ASSERT_TRUE(patch) << seed;
+		EXPECT_GT(header_of(*patch).exe.overlay_fields, 0U) << seed;
+		EXPECT_EQ(apply_everywhere(old_data, *patch, new_data), std::nullopt) << seed;
+	}
+}
+
 TEST(ExeApply, AnEmptyMapRoundTrips)
 {
 	const Bytes old_data = read_seed("pe/tables");

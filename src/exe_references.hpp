@@ -80,7 +80,7 @@ constexpr std::uint64_t taken_bytes(std::uint64_t file_size) noexcept
 // Hands found each reference field of the image once, in batches. The fields lie inside the file and do not
 // overlap, and which they are does not depend on the workers; with workers, found is called from several threads at
 // once, in no particular order, while file is read on the calling thread only. taken holds
-// taken_bytes(file.size()) bytes. Returns false when the finder's tables need more memory than the budget allows.
+// taken_bytes(file.size()) zero bytes. Returns false when the finder's tables need more memory than the budget allows.
 bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> taken, TableBudget &budget,
 			const ReferenceSink &found, Workers *workers = nullptr);
 

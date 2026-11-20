@@ -1628,6 +1628,7 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 		}
 		overlay.reserve(static_cast<std::size_t>(header.exe.overlay_fields));
 		const std::span<std::byte> taken = scratch.first(static_cast<std::size_t>(taken_bytes(old.size())));
+		std::ranges::fill(taken, std::byte{0});
 		if (starter.joinable()) {
 			starter.join();
 		}

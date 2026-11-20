@@ -192,7 +192,6 @@ public:
 		  budget_(budget),
 		  found_(found)
 	{
-		std::ranges::fill(taken, std::byte{0});
 	}
 
 	bool pe_tables()
