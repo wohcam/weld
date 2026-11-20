@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Executable-aware patches for x64 Windows PE32+ images and Linux ELF64 files. `diff` also codes
+  new against old with old's reference fields rewritten by an address map that the patch carries:
+  relative calls and jumps, RIP-relative operands, relocated pointers, the unwind and exception
+  tables and, in a PE file, the base relocation table. It keeps the smaller patch, and does not try
+  when the general patch is under 0.1% of new. weld carries its own x86-64 instruction length
+  decoder and PE and ELF parsers.
+- The format gains `flags` bit 0, the `exe` header group and the address map in a zstd frame of its
+  own before the body. The rules that turn old into what an executable-aware patch's copies read
+  are part of the format as `exe_rules` 1. An applier refuses a flag or `exe_rules` value it does
+  not know as unsupported.
+- `apply` of an executable-aware patch finds old's reference fields on up to 16 threads and
+  rewrites them through an overlay rather than a copy of old. The memory figure counts the map, the
+  overlay and old's headers and tables.
+- `DiffOptions::executable_aware` and `diff --no-exe` turn the mode off. `PatchInfo` and
+  `weld info` show old's format, the map's blocks and how many fields apply rewrites.
+- Fuzz targets for the PE and ELF parsers and for executable-aware round trips.
+
 - Map overlapping matches in packed old data from each match's own starting segment. This keeps patch generation
   independent of equal-key sort ordering across platforms and avoids unnecessary difference bytes.
 - `diff` on old and new files of 1 MiB or less starts its search on one thread and adds the others only when block
