@@ -55,7 +55,7 @@ inline constexpr std::uint64_t kPipelinedPatch = std::uint64_t{128} << 10;
 // The finder starts at most this many threads, which keeps what starting them allocates within kThreadAllowance, and
 // one per this many bytes of old.
 inline constexpr unsigned kFinderThreads = 32;
-inline constexpr std::uint64_t kFinderBytesPerThread = std::uint64_t{256} << 10;
+inline constexpr std::uint64_t kFinderBytesPerThread = std::uint64_t{64} << 10;
 // A writer thread pays for its start from new files of about 1 to 2 MiB on, and only while the patch is at least
 // 1 / kWriteBehindRatio of the new file. A sparser patch is mostly long copies, which leave the decoder too little to
 // do for the writes to overlap, and its bytes cost more to write from another core than they save.
