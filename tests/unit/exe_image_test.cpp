@@ -1,6 +1,9 @@
 #include "exe_image.hpp"
 #include "exe_references.hpp"
+#include "memory_io.hpp"
 #include "test_data.hpp"
+
+#include <weld/io.hpp>
 
 #include <gtest/gtest.h>
 
@@ -13,6 +16,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -20,8 +24,11 @@
 
 namespace {
 
+using weld::detail::ExeFile;
 using weld::detail::ExeFormat;
 using weld::detail::ImageError;
+using weld::detail::Reference;
+using weld::detail::TableBudget;
 using weld_test::Bytes;
 
 Bytes read_seed(std::string_view name)
@@ -141,6 +148,91 @@ TEST(ExeImage, RejectsASectionOutsideTheFile)
 	// The .text header's sh_offset.
 	elf[shoff + 64 + 24 + 7] = std::byte{0x40};
 	EXPECT_EQ(weld::detail::parse_image(elf).error(), ImageError::kOutsideFile);
+}
+
+struct Found {
+	std::vector<Reference> refs;
+	std::uint64_t units = 0;
+	bool done = false;
+};
+
+// Parses and searches the file through a window of the given size, in the order the rules find the fields.
+Found find_through(const Bytes &file, std::size_t window, std::uint64_t limit, bool fail = false)
+{
+	weld::detail::SpanOld source{file};
+	weld::detail::OldReader reader = weld::detail::old_reader(source);
+	if (fail) {
+		reader.read = [](void *, std::uint64_t, std::span<std::byte>) noexcept {
+			return false;
+		};
+	}
+	Bytes buffer(window);
+	ExeFile view(reader, file.size(), buffer);
+	TableBudget budget(limit);
+	Found found;
+	const auto image = weld::detail::parse_image(view, budget);
+	if (!image) {
+		found.units = budget.used();
+		return found;
+	}
+	Bytes taken(static_cast<std::size_t>(weld::detail::taken_bytes(file.size())));
+	const auto add = [&](const Reference &r) {
+		found.refs.push_back(r);
+	};
+	found.done = weld::detail::for_each_reference(*image, view, taken, budget, weld::detail::ReferenceSink(add)) &&
+		     !view.failed();
+	found.units = budget.used();
+	std::ranges::sort(found.refs, {}, &Reference::location);
+	return found;
+}
+
+bool same(const std::vector<Reference> &a, const std::vector<Reference> &b)
+{
+	return std::ranges::equal(a, b, [](const Reference &x, const Reference &y) {
+		return x.location == y.location && x.target == y.target && x.bias == y.bias &&
+		       x.pc_offset == y.pc_offset && x.width == y.width && x.kind == y.kind &&
+		       x.pc_relative == y.pc_relative && x.negated == y.negated;
+	});
+}
+
+TEST(ExeImage, AWindowOfAnySizeFindsWhatMemoryFinds)
+{
+	constexpr std::uint64_t kNoLimit = std::numeric_limits<std::uint64_t>::max();
+	for (const Seed &seed : kSeeds) {
+		const Bytes file = read_seed(seed.name);
+		const auto image = weld::detail::parse_image(file);
+		ASSERT_TRUE(image) << seed.name;
+		const std::vector<Reference> refs = weld::detail::find_references(*image, file);
+		for (const std::size_t window :
+		     {std::size_t{15}, std::size_t{16}, std::size_t{61}, std::size_t{4096}}) {
+			const Found found = find_through(file, window, kNoLimit);
+			EXPECT_TRUE(found.done) << seed.name << " " << window;
+			EXPECT_TRUE(same(found.refs, refs)) << seed.name << " " << window;
+		}
+	}
+}
+
+TEST(ExeImage, StopsAtTheBudgetOfTableMemory)
+{
+	for (const Seed &seed : kSeeds) {
+		const Bytes file = read_seed(seed.name);
+		const Found all = find_through(file, 64, std::numeric_limits<std::uint64_t>::max());
+		ASSERT_TRUE(all.done) << seed.name;
+		EXPECT_TRUE(find_through(file, 64, all.units).done) << seed.name;
+		const Found short_one = find_through(file, 64, all.units - 1);
+		EXPECT_FALSE(short_one.done) << seed.name;
+		EXPECT_LE(short_one.units, all.units - 1) << seed.name;
+	}
+	const Bytes pe = read_seed("pe/tables");
+	TableBudget none(0);
+	ExeFile view(pe);
+	EXPECT_EQ(weld::detail::parse_image(view, none).error(), ImageError::kBudget);
+}
+
+TEST(ExeImage, AFailedReadIsReported)
+{
+	const Found found = find_through(read_seed("elf/pie"), 64, std::numeric_limits<std::uint64_t>::max(), true);
+	EXPECT_FALSE(found.done);
 }
 
 TEST(ExeImage, MapsAddressesToOffsets)

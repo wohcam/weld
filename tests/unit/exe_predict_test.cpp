@@ -75,12 +75,8 @@ protected:
 		image_.format = weld::detail::ExeFormat::kPe;
 		image_.image_size = 0x10000;
 		image_.address_ranges.push_back({.offset = 0, .size = 0x10000});
-		image_.sections.push_back({.name = ".data",
-					   .offset = 0,
-					   .size = 0x1000,
-					   .address = 0,
-					   .memory_size = 0x1000,
-					   .allocated = true});
+		image_.sections.push_back(
+			{.offset = 0, .size = 0x1000, .address = 0, .memory_size = 0x1000, .allocated = true});
 		new_file_.resize(0x1000);
 	}
 
@@ -162,6 +158,24 @@ TEST(ExePredict, AUniformShiftMovesTheAbsoluteFields)
 			  weld::detail::load_le(old, overlay[i].location(), overlay[i].width()) + 0x10);
 	}
 	EXPECT_EQ(weld::detail::predict(*image, old, map).size(), overlay.size());
+}
+
+TEST(ExePredict, StopsAtTheHeadersFieldCount)
+{
+	const Bytes old = read_seed("pe/tables");
+	const auto image = weld::detail::parse_image(old);
+	ASSERT_TRUE(image);
+	const std::vector<Block> map = {{.old_address = 0, .new_address = 0x10, .size = image->image_size}};
+	const std::size_t fields = weld::detail::predict(*image, old, map).size();
+	ASSERT_GT(fields, 0U);
+	for (const std::size_t limit : {fields, fields - 1}) {
+		weld::detail::ExeFile view(old);
+		Bytes taken(static_cast<std::size_t>(weld::detail::taken_bytes(old.size())));
+		weld::detail::TableBudget budget;
+		std::vector<OverlayField> overlay;
+		EXPECT_EQ(weld::detail::predict(*image, view, map, taken, budget, limit, overlay), limit == fields);
+		EXPECT_LE(overlay.size(), limit);
+	}
 }
 
 TEST(ExePredict, OverlayWritesThePartsInsideTheBuffer)

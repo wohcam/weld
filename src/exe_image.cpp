@@ -2,12 +2,13 @@
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
 #include <span>
-#include <utility>
+#include <string_view>
 #include <vector>
 #endif
 
@@ -34,223 +35,314 @@ constexpr std::uint64_t kShfAlloc = 2;
 constexpr std::uint64_t kShfExecinstr = 4;
 constexpr std::uint32_t kRelative = 8;
 
-bool fits(std::span<const std::byte> file, std::uint64_t offset, std::uint64_t size) noexcept
+template<class T> bool reserve(std::vector<T> &out, std::uint64_t count, std::uint64_t units, TableBudget &budget)
 {
-	return offset <= file.size() && size <= file.size() - offset;
+	if (!budget.take(count, units)) {
+		return false;
+	}
+	out.reserve(static_cast<std::size_t>(count));
+	return true;
 }
 
-std::expected<Image, ImageError> parse_pe(std::span<const std::byte> file)
+// Calls block(offset, size) for each block of the PE base relocation table, as far as the table is well formed.
+template<class Block> void for_each_reloc_block(ExeFile &file, Range relocs, const Block &block)
 {
-	if (!fits(file, 0, 64)) {
+	std::uint64_t o = relocs.offset;
+	const std::uint64_t end = relocs.offset + relocs.size;
+	while (end - o >= 8) {
+		const std::uint64_t size = file.le(o + 4, 4);
+		if (size < 8 || size > end - o) {
+			break;
+		}
+		block(o, size);
+		o += size;
+	}
+}
+
+std::expected<Image, ImageError> parse_pe(ExeFile &file, TableBudget &budget)
+{
+	if (!file.fits(0, 64)) {
 		return std::unexpected(ImageError::kUnknownFormat);
 	}
-	const std::uint64_t pe = load_le(file, 0x3C, 4);
-	if (!fits(file, pe, 24) || load_le(file, pe, 4) != 0x00004550 || load_le(file, pe + 4, 2) != kMachineAmd64) {
+	const std::uint64_t pe = file.le(0x3C, 4);
+	if (!file.fits(pe, 24) || file.le(pe, 4) != 0x00004550 || file.le(pe + 4, 2) != kMachineAmd64) {
 		return std::unexpected(ImageError::kUnknownFormat);
 	}
-	const std::uint64_t sections = load_le(file, pe + 6, 2);
-	const std::uint64_t optional_size = load_le(file, pe + 20, 2);
+	const std::uint64_t sections = file.le(pe + 6, 2);
+	const std::uint64_t optional_size = file.le(pe + 20, 2);
 	const std::uint64_t opt = pe + 24;
-	if (optional_size < 112 || !fits(file, opt, optional_size) || load_le(file, opt, 2) != kPe32Plus) {
+	if (optional_size < 112 || !file.fits(opt, optional_size) || file.le(opt, 2) != kPe32Plus) {
 		return std::unexpected(ImageError::kUnknownFormat);
 	}
-	const std::uint64_t directories = load_le(file, opt + 108, 4);
+	const std::uint64_t directories = file.le(opt + 108, 4);
 	if (directories > 16 || 112 + (8 * directories) > optional_size) {
 		return std::unexpected(ImageError::kOutsideFile);
 	}
 	Image image;
 	image.format = ExeFormat::kPe;
-	image.base = load_le(file, opt + 24, 8);
-	const std::uint64_t size_of_image = load_le(file, opt + 56, 4);
+	image.base = file.le(opt + 24, 8);
+	const std::uint64_t size_of_image = file.le(opt + 56, 4);
 	image.image_size = size_of_image;
-	const std::uint64_t size_of_headers = load_le(file, opt + 60, 4);
+	const std::uint64_t size_of_headers = file.le(opt + 60, 4);
+	if (!reserve(image.address_ranges, 1, TableBudget::kRange, budget)) {
+		return std::unexpected(ImageError::kBudget);
+	}
 	if (size_of_headers < size_of_image) {
 		image.address_ranges.push_back({size_of_headers, size_of_image - size_of_headers});
 	}
 	const std::uint64_t table = opt + optional_size;
-	if (!fits(file, table, sections * 40)) {
+	if (!file.fits(table, sections * 40)) {
 		return std::unexpected(ImageError::kOutsideFile);
+	}
+	if (!reserve(image.sections, sections, TableBudget::kSection, budget)) {
+		return std::unexpected(ImageError::kBudget);
 	}
 	for (std::uint64_t i = 0; i < sections; ++i) {
 		const std::uint64_t h = table + (40 * i);
 		Section s;
-		for (std::uint64_t c = 0; c < 8 && file[h + c] != std::byte{0}; ++c) {
-			s.name.push_back(static_cast<char>(file[h + c]));
-		}
-		s.memory_size = load_le(file, h + 8, 4);
-		s.address = load_le(file, h + 12, 4);
-		s.size = load_le(file, h + 16, 4);
-		s.offset = load_le(file, h + 20, 4);
-		const auto flags = static_cast<std::uint32_t>(load_le(file, h + 36, 4));
-		if (!fits(file, s.offset, s.size)) {
+		s.memory_size = file.le(h + 8, 4);
+		s.address = file.le(h + 12, 4);
+		s.size = file.le(h + 16, 4);
+		s.offset = file.le(h + 20, 4);
+		const auto flags = static_cast<std::uint32_t>(file.le(h + 36, 4));
+		if (!file.fits(s.offset, s.size)) {
 			return std::unexpected(ImageError::kOutsideFile);
 		}
 		s.size = s.memory_size != 0 ? std::min(s.size, s.memory_size) : s.size;
 		s.code = (flags & kCodeSection) != 0 && (flags & kExecutable) != 0;
 		s.allocated = true;
-		image.sections.push_back(std::move(s));
+		image.sections.push_back(s);
 	}
 	const auto directory = [&](unsigned index) -> std::optional<Range> {
 		if (index >= directories) {
 			return std::nullopt;
 		}
-		const std::uint64_t rva = load_le(file, opt + 112 + (std::uint64_t{8} * index), 4);
-		const std::uint64_t size = load_le(file, opt + 116 + (std::uint64_t{8} * index), 4);
+		const std::uint64_t rva = file.le(opt + 112 + (std::uint64_t{8} * index), 4);
+		const std::uint64_t size = file.le(opt + 116 + (std::uint64_t{8} * index), 4);
 		const std::optional<std::uint64_t> at = to_offset(image, rva);
-		if (size == 0 || !at || !to_offset(image, rva + size - 1) || !fits(file, *at, size)) {
+		if (size == 0 || !at || !to_offset(image, rva + size - 1) || !file.fits(*at, size)) {
 			return std::nullopt;
 		}
 		return Range{*at, size};
 	};
 	if (const std::optional<Range> relocs = directory(kBaseRelocDirectory)) {
-		std::uint64_t o = relocs->offset;
-		const std::uint64_t end = relocs->offset + relocs->size;
-		while (end - o >= 8) {
-			const std::uint64_t page = load_le(file, o, 4);
-			const std::uint64_t block = load_le(file, o + 4, 4);
-			if (block < 8 || block > end - o) {
-				break;
+		std::uint64_t count = 0;
+		for_each_reloc_block(file, *relocs, [&](std::uint64_t o, std::uint64_t size) {
+			for (std::uint64_t e = o + 8; e + 2 <= o + size; e += 2) {
+				if ((file.le(e, 2) >> 12U) == kRelocDir64) {
+					++count;
+				}
 			}
-			for (std::uint64_t e = o + 8; e + 2 <= o + block; e += 2) {
-				const std::uint64_t entry = load_le(file, e, 2);
+		});
+		if (!reserve(image.relocated, count, TableBudget::kEntry, budget)) {
+			return std::unexpected(ImageError::kBudget);
+		}
+		for_each_reloc_block(file, *relocs, [&](std::uint64_t o, std::uint64_t size) {
+			const std::uint64_t page = file.le(o, 4);
+			for (std::uint64_t e = o + 8; e + 2 <= o + size; e += 2) {
+				const std::uint64_t entry = file.le(e, 2);
 				if ((entry >> 12U) != kRelocDir64) {
 					continue;
 				}
 				const std::optional<std::uint64_t> place = to_offset(image, page + (entry & 0xFFFU));
-				if (place && fits(file, *place, 8)) {
+				if (place && file.fits(*place, 8)) {
 					image.relocated.push_back(*place);
 				}
 			}
-			o += block;
-		}
+		});
 	}
 	if (const std::optional<Range> pdata = directory(kExceptionDirectory)) {
-		for (std::uint64_t o = pdata->offset; o + 12 <= pdata->offset + pdata->size; o += 12) {
-			image.pdata.push_back(o);
-		}
+		image.pdata = {pdata->offset, pdata->size / 12 * 12};
 	}
 	return image;
 }
 
-void relr_places(std::span<const std::byte> file, const Section &s, std::vector<std::uint64_t> &out)
+// Calls place(address) for each place an SHT_RELR section relocates.
+template<class Place> void for_each_relr(ExeFile &file, const Section &s, const Place &place)
 {
 	std::uint64_t where = 0;
 	for (std::uint64_t o = s.offset; o + 8 <= s.offset + s.size; o += 8) {
-		const std::uint64_t e = load_le(file, o, 8);
+		const std::uint64_t e = file.le(o, 8);
 		if ((e & 1U) == 0) {
-			out.push_back(e);
+			place(e);
 			where = e + 8;
 			continue;
 		}
 		for (unsigned bit = 0; bit < 63; ++bit) {
 			if (((e >> (bit + 1U)) & 1U) != 0) {
-				out.push_back(where + (std::uint64_t{8} * bit));
+				place(where + (std::uint64_t{8} * bit));
 			}
 		}
 		where += std::uint64_t{8} * 63;
 	}
 }
 
-std::expected<Image, ImageError> parse_elf(std::span<const std::byte> file)
+// Calls place(r_offset) for each R_X86_64_RELATIVE entry of an SHT_RELA section.
+template<class Place> void for_each_relative(ExeFile &file, const Section &s, const Place &place)
 {
-	if (!fits(file, 0, 64) || load_le(file, 0, 4) != 0x464C457F || load_le(file, 4, 1) != 2 ||
-	    load_le(file, 5, 1) != 1 || load_le(file, 18, 2) != kElfX8664) {
+	for (std::uint64_t o = s.offset; o + 24 <= s.offset + s.size; o += 24) {
+		if (static_cast<std::uint32_t>(file.le(o + 8, 8)) == kRelative) {
+			place(file.le(o, 8));
+		}
+	}
+}
+
+SectionName section_name(ExeFile &file, Range names, std::uint64_t name)
+{
+	// One more character than the longest name the rules compare, so that a longer name never compares equal.
+	std::array<char, 14> text{};
+	std::size_t length = 0;
+	for (std::uint64_t c = name; c < names.size && length < text.size(); ++c) {
+		const std::byte byte = file.at(names.offset + c);
+		if (byte == std::byte{0}) {
+			break;
+		}
+		text[length++] = static_cast<char>(byte);
+	}
+	const std::string_view seen(text.data(), length);
+	if (seen == ".eh_frame") {
+		return SectionName::kEhFrame;
+	}
+	if (seen == ".eh_frame_hdr") {
+		return SectionName::kEhFrameHdr;
+	}
+	if (seen.starts_with(".eh_frame")) {
+		return SectionName::kEhFrameOther;
+	}
+	return seen.starts_with(".rela") ? SectionName::kRela : SectionName::kOther;
+}
+
+std::expected<Image, ImageError> parse_elf(ExeFile &file, TableBudget &budget)
+{
+	if (!file.fits(0, 64) || file.le(0, 4) != 0x464C457F || file.le(4, 1) != 2 || file.le(5, 1) != 1 ||
+	    file.le(18, 2) != kElfX8664) {
 		return std::unexpected(ImageError::kUnknownFormat);
 	}
 	Image image;
 	image.format = ExeFormat::kElf;
-	image.fixed_address = load_le(file, 16, 2) == kElfExec;
-	const std::uint64_t phoff = load_le(file, 32, 8);
-	const std::uint64_t shoff = load_le(file, 40, 8);
-	const std::uint64_t phentsize = load_le(file, 54, 2);
-	const std::uint64_t phnum = load_le(file, 56, 2);
-	const std::uint64_t shentsize = load_le(file, 58, 2);
-	const std::uint64_t shnum = load_le(file, 60, 2);
-	const std::uint64_t shstrndx = load_le(file, 62, 2);
-	if (phnum != 0 && (phentsize < 56 || !fits(file, phoff, phentsize * phnum))) {
+	image.fixed_address = file.le(16, 2) == kElfExec;
+	const std::uint64_t phoff = file.le(32, 8);
+	const std::uint64_t shoff = file.le(40, 8);
+	const std::uint64_t phentsize = file.le(54, 2);
+	const std::uint64_t phnum = file.le(56, 2);
+	const std::uint64_t shentsize = file.le(58, 2);
+	const std::uint64_t shnum = file.le(60, 2);
+	const std::uint64_t shstrndx = file.le(62, 2);
+	if (phnum != 0 && (phentsize < 56 || !file.fits(phoff, phentsize * phnum))) {
 		return std::unexpected(ImageError::kOutsideFile);
 	}
-	if (shnum != 0 && (shentsize < 64 || !fits(file, shoff, shentsize * shnum))) {
+	if (shnum != 0 && (shentsize < 64 || !file.fits(shoff, shentsize * shnum))) {
 		return std::unexpected(ImageError::kOutsideFile);
+	}
+	if (!reserve(image.address_ranges, phnum, TableBudget::kRange, budget) ||
+	    !reserve(image.sections, shnum, TableBudget::kSection, budget)) {
+		return std::unexpected(ImageError::kBudget);
 	}
 	Range gnu_eh_frame;
 	for (std::uint64_t i = 0; i < phnum; ++i) {
 		const std::uint64_t p = phoff + (phentsize * i);
-		const auto type = static_cast<std::uint32_t>(load_le(file, p, 4));
-		const std::uint64_t vaddr = load_le(file, p + 16, 8);
-		const std::uint64_t memsz = load_le(file, p + 40, 8);
+		const auto type = static_cast<std::uint32_t>(file.le(p, 4));
+		const std::uint64_t vaddr = file.le(p + 16, 8);
+		const std::uint64_t memsz = file.le(p + 40, 8);
 		if (type == kPtLoad && memsz != 0 && vaddr <= ~memsz) {
 			image.address_ranges.push_back({vaddr, memsz});
 		}
 		if (type == kPtGnuEhFrame) {
-			gnu_eh_frame = {load_le(file, p + 8, 8), load_le(file, p + 32, 8)};
+			gnu_eh_frame = {file.le(p + 8, 8), file.le(p + 32, 8)};
 		}
 	}
 	Range names;
 	if (shstrndx < shnum) {
 		const std::uint64_t h = shoff + (shentsize * shstrndx);
-		names = {load_le(file, h + 24, 8), load_le(file, h + 32, 8)};
-		if (!fits(file, names.offset, names.size)) {
+		names = {file.le(h + 24, 8), file.le(h + 32, 8)};
+		if (!file.fits(names.offset, names.size)) {
 			names = {};
 		}
 	}
-	std::vector<std::uint64_t> addresses;
 	for (std::uint64_t i = 0; i < shnum; ++i) {
 		const std::uint64_t h = shoff + (shentsize * i);
-		const auto type = static_cast<std::uint32_t>(load_le(file, h + 4, 4));
-		const std::uint64_t flags = load_le(file, h + 8, 8);
+		const auto type = static_cast<std::uint32_t>(file.le(h + 4, 4));
+		const std::uint64_t flags = file.le(h + 8, 8);
 		Section s;
-		const std::uint64_t name = load_le(file, h, 4);
-		for (std::uint64_t c = name; c < names.size && file[names.offset + c] != std::byte{0}; ++c) {
-			s.name.push_back(static_cast<char>(file[names.offset + c]));
-		}
-		s.address = load_le(file, h + 16, 8);
-		s.offset = load_le(file, h + 24, 8);
-		s.memory_size = load_le(file, h + 32, 8);
+		s.name = section_name(file, names, file.le(h, 4));
+		s.address = file.le(h + 16, 8);
+		s.offset = file.le(h + 24, 8);
+		s.memory_size = file.le(h + 32, 8);
 		s.size = type == kShtNobits ? 0 : s.memory_size;
 		// Go's linker gives SHT_NOBITS sections offsets past the end of the file.
-		if ((type != kShtNobits && !fits(file, s.offset, s.size)) || s.address > ~s.memory_size) {
+		if ((type != kShtNobits && !file.fits(s.offset, s.size)) || s.address > ~s.memory_size) {
 			return std::unexpected(ImageError::kOutsideFile);
 		}
 		s.code = type == kShtProgbits && (flags & kShfExecinstr) != 0;
 		s.allocated = (flags & kShfAlloc) != 0;
-		if (type == kShtRela && load_le(file, h + 56, 8) == 24) {
-			for (std::uint64_t o = s.offset; o + 24 <= s.offset + s.size; o += 24) {
-				image.rela.push_back(o);
-			}
-		}
-		if (type == kShtRelr && load_le(file, h + 56, 8) == 8) {
-			relr_places(file, s, addresses);
-		}
-		if (s.name == ".eh_frame" && s.size != 0) {
+		s.rela = type == kShtRela && file.le(h + 56, 8) == 24;
+		s.relr = type == kShtRelr && file.le(h + 56, 8) == 8;
+		if (s.name == SectionName::kEhFrame && s.size != 0) {
 			image.eh_frame = {s.offset, s.size};
 		}
-		if (s.name == ".eh_frame_hdr" && s.size != 0) {
+		if (s.name == SectionName::kEhFrameHdr && s.size != 0) {
 			image.eh_frame_hdr = {s.offset, s.size};
 		}
-		image.sections.push_back(std::move(s));
+		image.sections.push_back(s);
 	}
-	if (image.eh_frame_hdr.size == 0 && fits(file, gnu_eh_frame.offset, gnu_eh_frame.size)) {
+	if (image.eh_frame_hdr.size == 0 && file.fits(gnu_eh_frame.offset, gnu_eh_frame.size)) {
 		image.eh_frame_hdr = gnu_eh_frame;
 	}
-	for (const std::uint64_t address : addresses) {
+	std::uint64_t count = 0;
+	const auto counted = [&](std::uint64_t) {
+		++count;
+	};
+	const auto add = [&](std::uint64_t address) {
 		const std::optional<std::uint64_t> o = to_offset(image, address);
-		if (o && fits(file, *o, 8)) {
+		if (o && file.fits(*o, 8)) {
 			image.relocated.push_back(*o);
 		}
+	};
+	for (const Section &s : image.sections) {
+		if (s.relr) {
+			for_each_relr(file, s, counted);
+		} else if (s.rela) {
+			for_each_relative(file, s, counted);
+		}
 	}
-	for (const std::uint64_t r : image.rela) {
-		if (static_cast<std::uint32_t>(load_le(file, r + 8, 8)) == kRelative) {
-			const std::optional<std::uint64_t> o = to_offset(image, load_le(file, r, 8));
-			if (o && fits(file, *o, 8)) {
-				image.relocated.push_back(*o);
-			}
+	if (!reserve(image.relocated, count, TableBudget::kEntry, budget)) {
+		return std::unexpected(ImageError::kBudget);
+	}
+	for (const Section &s : image.sections) {
+		if (s.relr) {
+			for_each_relr(file, s, add);
+		} else if (s.rela) {
+			for_each_relative(file, s, add);
 		}
 	}
 	return image;
 }
 
 } // namespace
+
+std::uint64_t ExeFile::le(std::uint64_t offset, unsigned width) noexcept
+{
+	const std::span<const std::byte> b = bytes(offset, width);
+	std::uint64_t v = 0;
+	for (unsigned i = 0; i < width; ++i) {
+		v |= std::to_integer<std::uint64_t>(b[i]) << (8U * i);
+	}
+	return v;
+}
+
+void ExeFile::load(std::uint64_t offset) noexcept
+{
+	const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(window_.size(), size_ - offset));
+	const std::span<std::byte> into = window_.first(length);
+	if (!failed_ && !reader_.read(reader_.context, offset, into)) {
+		failed_ = true;
+	}
+	if (failed_) {
+		std::ranges::fill(into, std::byte{0});
+	}
+	begin_ = offset;
+	view_ = into;
+}
 
 std::uint64_t load_le(std::span<const std::byte> file, std::uint64_t offset, unsigned width) noexcept
 {
@@ -261,16 +353,23 @@ std::uint64_t load_le(std::span<const std::byte> file, std::uint64_t offset, uns
 	return v;
 }
 
-std::expected<Image, ImageError> parse_image(std::span<const std::byte> file)
+std::expected<Image, ImageError> parse_image(ExeFile &file, TableBudget &budget)
 {
-	std::expected<Image, ImageError> image = fits(file, 0, 4) && load_le(file, 0, 2) == 0x5A4D ? parse_pe(file)
-												   : parse_elf(file);
+	std::expected<Image, ImageError> image = file.fits(0, 4) && file.le(0, 2) == 0x5A4D ? parse_pe(file, budget)
+											    : parse_elf(file, budget);
 	if (image) {
 		std::ranges::sort(image->relocated);
 		const auto [first, last] = std::ranges::unique(image->relocated);
 		image->relocated.erase(first, last);
 	}
 	return image;
+}
+
+std::expected<Image, ImageError> parse_image(std::span<const std::byte> file)
+{
+	ExeFile view(file);
+	TableBudget budget;
+	return parse_image(view, budget);
 }
 
 std::optional<std::uint64_t> to_offset(const Image &image, std::uint64_t address) noexcept

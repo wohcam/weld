@@ -10,7 +10,6 @@ import std;
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -48,11 +47,33 @@ struct Reference {
 	bool negated = false;
 };
 
-using ReferenceSink = std::function<void(const Reference &)>;
+// Borrows a callable that takes each reference; nothing is allocated.
+class ReferenceSink {
+public:
+	template<class F>
+	explicit ReferenceSink(const F &found) noexcept
+		: context_(&found),
+		  call_([](const void *context, const Reference &r) { (*static_cast<const F *>(context))(r); })
+	{
+	}
+	void operator()(const Reference &r) const { call_(context_, r); }
+
+private:
+	const void *context_;
+	void (*call_)(const void *context, const Reference &r);
+};
+
+// Bytes of the bitmap for_each_reference marks the taken bytes of a file of this size in.
+constexpr std::uint64_t taken_bytes(std::uint64_t file_size) noexcept
+{
+	return (file_size / 8) + (file_size % 8 != 0 ? 1U : 0U);
+}
 
 // Calls found for each reference field of the image, in the order the rules find them. The fields lie inside the
-// file and do not overlap.
-void for_each_reference(const Image &image, std::span<const std::byte> file, const ReferenceSink &found);
+// file and do not overlap. taken holds taken_bytes(file.size()) bytes. Returns false when the finder's tables need
+// more memory than the budget allows.
+bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> taken, TableBudget &budget,
+			const ReferenceSink &found);
 
 // The references of an image in location order.
 std::vector<Reference> find_references(const Image &image, std::span<const std::byte> file);

@@ -51,8 +51,12 @@ struct OverlayField {
 };
 
 // Rewrites each reference field of old to the value it takes when its target and its own address move as the map
-// says, and returns the fields whose bytes change, in location order. A field whose new value does not fit its
-// width keeps its bytes. The differ and the applier compute old' with this one function.
+// says, and puts the fields whose bytes change in overlay, which starts empty, in location order. A field whose new
+// value does not fit its width keeps its bytes. The differ and the applier compute old' with this one function.
+// taken holds taken_bytes(old.size()) bytes. Returns false when the finder's tables need more than the budget or the
+// overlay would hold more than max_fields fields.
+bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
+	     TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay);
 std::vector<OverlayField> predict(const Image &old_image, std::span<const std::byte> old, std::span<const Block> map);
 
 // Writes the overlay's fields over bytes, which hold old from offset at.

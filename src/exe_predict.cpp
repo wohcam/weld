@@ -144,10 +144,11 @@ std::uint64_t project(std::span<const Block> map, std::uint64_t address) noexcep
 	return address + shift(next == map.begin() ? *next : *std::prev(next));
 }
 
-std::vector<OverlayField> predict(const Image &old_image, std::span<const std::byte> old, std::span<const Block> map)
+bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
+	     TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay)
 {
-	std::vector<OverlayField> overlay;
-	for_each_reference(old_image, old, [&](const Reference &r) {
+	bool full = false;
+	const auto rewrite = [&](const Reference &r) {
 		std::uint64_t anchor = r.bias;
 		if (r.pc_relative) {
 			const std::optional<std::uint64_t> at = to_address(old_image, r.location);
@@ -171,11 +172,29 @@ std::vector<OverlayField> predict(const Image &old_image, std::span<const std::b
 			}
 			value &= std::numeric_limits<std::uint32_t>::max();
 		}
-		if (value != load_le(old, r.location, r.width)) {
-			overlay.push_back({.place = (r.location << 1U) | (r.width == 8 ? 1U : 0U), .value = value});
+		if (value == old.le(r.location, r.width)) {
+			return;
 		}
-	});
+		if (overlay.size() >= max_fields) {
+			full = true;
+			return;
+		}
+		overlay.push_back({.place = (r.location << 1U) | (r.width == 8 ? 1U : 0U), .value = value});
+	};
+	if (!for_each_reference(old_image, old, taken, budget, ReferenceSink(rewrite)) || full) {
+		return false;
+	}
 	std::ranges::sort(overlay, {}, &OverlayField::place);
+	return true;
+}
+
+std::vector<OverlayField> predict(const Image &old_image, std::span<const std::byte> old, std::span<const Block> map)
+{
+	ExeFile view(old);
+	std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(old.size())));
+	TableBudget budget;
+	std::vector<OverlayField> overlay;
+	predict(old_image, view, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay);
 	return overlay;
 }
 
