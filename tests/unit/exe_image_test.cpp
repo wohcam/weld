@@ -78,6 +78,31 @@ constexpr std::array<Seed, 4> kSeeds = {{
 	{"elf/nobits", ExeFormat::kElf, {3, 4, 3, 4, 0, 0, 10, 0, 0, 4}},
 }};
 
+// The lookups by halves find what the walk through the sections in header order finds, at every place near a
+// section's ends.
+TEST(ExeImage, SectionLookupsFindWhatTheWalkInOrderFinds)
+{
+	for (const Seed &seed : kSeeds) {
+		const Bytes file = read_seed(seed.name);
+		const auto image = weld::detail::parse_image(file);
+		ASSERT_TRUE(image) << seed.name;
+		EXPECT_GT(image->by_offset.count, 0U) << seed.name;
+		for (const weld::detail::Section &s : image->sections) {
+			for (const std::uint64_t base : {s.offset, s.address, s.offset + s.size, s.address + s.size}) {
+				for (std::uint64_t place = base - std::min<std::uint64_t>(base, 16); place < base + 16;
+				     ++place) {
+					EXPECT_EQ(weld::detail::to_offset(*image, place),
+						  weld::detail::to_offset_in_order(*image, place))
+						<< seed.name << " " << place;
+					EXPECT_EQ(weld::detail::to_address(*image, place),
+						  weld::detail::to_address_in_order(*image, place))
+						<< seed.name << " " << place;
+				}
+			}
+		}
+	}
+}
+
 TEST(ExeImage, SeedsHaveEveryKindOfTheirFormat)
 {
 	for (const Seed &seed : kSeeds) {

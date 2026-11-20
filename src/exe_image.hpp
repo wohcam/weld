@@ -6,9 +6,12 @@
 #if WELD_IMPORT_STD
 import std;
 #else
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -51,6 +54,16 @@ struct Range {
 	std::uint64_t size = 0;
 };
 
+// The allocated sections with file bytes, sorted by their file offsets or their addresses, when there are at most
+// kIndexed of them and no two overlap; count is 0 otherwise. A lookup then finds the one section that holds a place
+// by halves, which is the first section in order that holds it.
+struct SectionIndex {
+	static constexpr std::size_t kIndexed = 64;
+
+	std::array<std::uint16_t, kIndexed> order{};
+	std::size_t count = 0;
+};
+
 // What the reference finder needs of a PE32+ x86-64 or ELF64 x86-64 file. Every file offset and size in it lies
 // inside the file, so a reader may use them without checking again.
 struct Image {
@@ -70,6 +83,8 @@ struct Image {
 	Range pdata;
 	Range eh_frame;
 	Range eh_frame_hdr;
+	SectionIndex by_offset;
+	SectionIndex by_address;
 };
 
 enum class ImageError : std::uint8_t {
@@ -157,11 +172,50 @@ private:
 std::expected<Image, ImageError> parse_image(ExeFile &file, TableBudget &budget);
 std::expected<Image, ImageError> parse_image(std::span<const std::byte> file);
 
+std::optional<std::uint64_t> to_offset_in_order(const Image &image, std::uint64_t address) noexcept;
+std::optional<std::uint64_t> to_address_in_order(const Image &image, std::uint64_t offset) noexcept;
+
+// The section of the index whose range from start(section) holds place, if any.
+template<class Start>
+const Section *indexed_section(const Image &image, const SectionIndex &index, std::uint64_t place,
+			       const Start &start) noexcept
+{
+	const std::span<const std::uint16_t> order = std::span(index.order).first(index.count);
+	const auto next =
+		std::ranges::upper_bound(order, place, {}, [&](std::uint16_t i) { return start(image.sections[i]); });
+	if (next == order.begin()) {
+		return nullptr;
+	}
+	const Section &s = image.sections[*std::prev(next)];
+	return place - start(s) < s.size ? &s : nullptr;
+}
+
 // The file offset of an address inside a section's file bytes.
-std::optional<std::uint64_t> to_offset(const Image &image, std::uint64_t address) noexcept;
+inline std::optional<std::uint64_t> to_offset(const Image &image, std::uint64_t address) noexcept
+{
+	if (image.by_address.count == 0) {
+		return to_offset_in_order(image, address);
+	}
+	const Section *s =
+		indexed_section(image, image.by_address, address, [](const Section &x) { return x.address; });
+	return s != nullptr ? std::optional(s->offset + (address - s->address)) : std::nullopt;
+}
+
 // The address of a file offset inside an allocated section's file bytes.
-std::optional<std::uint64_t> to_address(const Image &image, std::uint64_t offset) noexcept;
-bool is_target(const Image &image, std::uint64_t address) noexcept;
+inline std::optional<std::uint64_t> to_address(const Image &image, std::uint64_t offset) noexcept
+{
+	if (image.by_offset.count == 0) {
+		return to_address_in_order(image, offset);
+	}
+	const Section *s = indexed_section(image, image.by_offset, offset, [](const Section &x) { return x.offset; });
+	return s != nullptr ? std::optional(s->address + (offset - s->offset)) : std::nullopt;
+}
+
+inline bool is_target(const Image &image, std::uint64_t address) noexcept
+{
+	return std::ranges::any_of(image.address_ranges,
+				   [&](const Range &r) { return address >= r.offset && address - r.offset < r.size; });
+}
 
 // width bytes at offset, little-endian; the caller has checked that they lie inside file.
 std::uint64_t load_le(std::span<const std::byte> file, std::uint64_t offset, unsigned width) noexcept;

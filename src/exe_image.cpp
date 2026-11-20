@@ -59,6 +59,37 @@ template<class Block> void for_each_reloc_block(ExeFile &file, Range relocs, con
 	}
 }
 
+// Sections may overlap or be many in a crafted file; the index is left empty then.
+template<class Start> SectionIndex index_sections(const Image &image, const Start &start)
+{
+	SectionIndex index;
+	for (std::size_t i = 0; i < image.sections.size(); ++i) {
+		const Section &s = image.sections[i];
+		if (!s.allocated || s.size == 0) {
+			continue;
+		}
+		if (index.count == SectionIndex::kIndexed) {
+			return {};
+		}
+		index.order[index.count++] = static_cast<std::uint16_t>(i);
+	}
+	const std::span<std::uint16_t> order = std::span(index.order).first(index.count);
+	std::ranges::sort(order, {}, [&](std::uint16_t i) { return start(image.sections[i]); });
+	for (std::size_t i = 1; i < order.size(); ++i) {
+		const Section &before = image.sections[order[i - 1]];
+		if (start(image.sections[order[i]]) - start(before) < before.size) {
+			return {};
+		}
+	}
+	return index;
+}
+
+void index_sections(Image &image)
+{
+	image.by_offset = index_sections(image, [](const Section &s) { return s.offset; });
+	image.by_address = index_sections(image, [](const Section &s) { return s.address; });
+}
+
 std::expected<Image, ImageError> parse_pe(ExeFile &file, TableBudget &budget)
 {
 	if (!file.fits(0, 64)) {
@@ -113,6 +144,7 @@ std::expected<Image, ImageError> parse_pe(ExeFile &file, TableBudget &budget)
 		s.allocated = true;
 		image.sections.push_back(s);
 	}
+	index_sections(image);
 	const auto directory = [&](unsigned index) -> std::optional<Range> {
 		if (index >= directories) {
 			return std::nullopt;
@@ -285,6 +317,7 @@ std::expected<Image, ImageError> parse_elf(ExeFile &file, TableBudget &budget)
 		}
 		image.sections.push_back(s);
 	}
+	index_sections(image);
 	if (image.eh_frame_hdr.size == 0 && file.fits(gnu_eh_frame.offset, gnu_eh_frame.size)) {
 		image.eh_frame_hdr = gnu_eh_frame;
 	}
@@ -372,7 +405,7 @@ std::expected<Image, ImageError> parse_image(std::span<const std::byte> file)
 	return parse_image(view, budget);
 }
 
-std::optional<std::uint64_t> to_offset(const Image &image, std::uint64_t address) noexcept
+std::optional<std::uint64_t> to_offset_in_order(const Image &image, std::uint64_t address) noexcept
 {
 	for (const Section &s : image.sections) {
 		if (s.allocated && s.size != 0 && address >= s.address && address - s.address < s.size) {
@@ -382,7 +415,7 @@ std::optional<std::uint64_t> to_offset(const Image &image, std::uint64_t address
 	return std::nullopt;
 }
 
-std::optional<std::uint64_t> to_address(const Image &image, std::uint64_t offset) noexcept
+std::optional<std::uint64_t> to_address_in_order(const Image &image, std::uint64_t offset) noexcept
 {
 	for (const Section &s : image.sections) {
 		if (s.allocated && s.size != 0 && offset >= s.offset && offset - s.offset < s.size) {
@@ -390,12 +423,6 @@ std::optional<std::uint64_t> to_address(const Image &image, std::uint64_t offset
 		}
 	}
 	return std::nullopt;
-}
-
-bool is_target(const Image &image, std::uint64_t address) noexcept
-{
-	return std::ranges::any_of(image.address_ranges,
-				   [&](const Range &r) { return address >= r.offset && address - r.offset < r.size; });
 }
 
 } // namespace weld::detail
