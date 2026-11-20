@@ -124,6 +124,30 @@ private:
 	std::uint64_t used_ = 0;
 };
 
+// Bytes of a file from begin on, in memory. Readers check that the bytes they read lie in it.
+class FileView {
+public:
+	FileView(std::span<const std::byte> bytes, std::uint64_t begin) noexcept : bytes_(bytes), begin_(begin) {}
+
+	std::uint64_t begin() const noexcept { return begin_; }
+	std::uint64_t end() const noexcept { return begin_ + bytes_.size(); }
+	bool holds(std::uint64_t offset, std::uint64_t count) const noexcept
+	{
+		return offset >= begin_ && offset - begin_ <= bytes_.size() &&
+		       count <= bytes_.size() - (offset - begin_);
+	}
+	std::span<const std::byte> bytes(std::uint64_t offset, std::size_t count) const noexcept
+	{
+		return bytes_.subspan(static_cast<std::size_t>(offset - begin_), count);
+	}
+	std::byte at(std::uint64_t offset) const noexcept { return bytes_[static_cast<std::size_t>(offset - begin_)]; }
+	std::uint64_t le(std::uint64_t offset, unsigned width) const noexcept;
+
+private:
+	std::span<const std::byte> bytes_;
+	std::uint64_t begin_;
+};
+
 // A file as the rules read it: whole in memory, or through a window that a reader refills. A failed read leaves
 // zeros in the window and is reported by failed().
 class ExeFile {
@@ -156,6 +180,16 @@ public:
 	std::byte at(std::uint64_t offset) noexcept { return bytes(offset, 1)[0]; }
 	// width bytes at offset, little-endian; the caller has checked that they lie inside the file.
 	std::uint64_t le(std::uint64_t offset, unsigned width) noexcept;
+	// As much of the file from offset on as one view holds, offset lying inside the file: the whole file in memory,
+	// or the window filled from offset. The view lasts until the next read.
+	FileView view(std::uint64_t offset) noexcept
+	{
+		if (window_.empty()) {
+			return {view_, 0};
+		}
+		load(offset, window_.size());
+		return {view_, begin_};
+	}
 
 private:
 	// A read of a few bytes fills only this much of the window: the parser's reads jump about the file, and

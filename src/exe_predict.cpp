@@ -4,13 +4,16 @@
 #include "exe_references.hpp"
 #include "format.hpp"
 #include "matcher.hpp"
+#include "parallel.hpp"
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -152,56 +155,65 @@ std::uint64_t project(std::span<const Block> map, std::uint64_t address) noexcep
 }
 
 bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
-	     TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay)
+	     TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay, Workers *workers)
 {
+	std::mutex mutex;
 	bool full = false;
-	const auto rewrite = [&](const Reference &r) {
-		std::uint64_t anchor = r.bias;
-		if (r.pc_relative) {
-			const std::optional<std::uint64_t> at = to_address(old_image, r.location);
-			if (!at) {
-				return;
+	const auto rewrite = [&](std::span<const Reference> batch) {
+		std::array<OverlayField, kReferenceBatch> changed{};
+		std::size_t count = 0;
+		for (const Reference &r : batch) {
+			std::uint64_t anchor = r.bias;
+			if (r.pc_relative) {
+				const std::optional<std::uint64_t> at = to_address(old_image, r.location);
+				if (!at) {
+					continue;
+				}
+				anchor = project(map, *at) + r.pc_offset;
+			} else if (r.kind == Kind::kEhHdr) {
+				anchor = project(map, r.bias);
 			}
-			anchor = project(map, *at) + r.pc_offset;
-		} else if (r.kind == Kind::kEhHdr) {
-			anchor = project(map, r.bias);
-		}
-		const std::uint64_t target = project(map, r.target);
-		std::uint64_t value = r.negated ? anchor - target : target - anchor;
-		if (r.width == 4) {
-			const bool is_signed = r.pc_relative || r.kind == Kind::kEhHdr;
-			const auto as_signed = static_cast<std::int64_t>(value);
-			const bool fits = is_signed ? as_signed >= std::numeric_limits<std::int32_t>::min() &&
-							      as_signed <= std::numeric_limits<std::int32_t>::max()
-						    : value <= std::numeric_limits<std::uint32_t>::max();
-			if (!fits) {
-				return;
+			const std::uint64_t target = project(map, r.target);
+			std::uint64_t value = r.negated ? anchor - target : target - anchor;
+			if (r.width == 4) {
+				const bool is_signed = r.pc_relative || r.kind == Kind::kEhHdr;
+				const auto as_signed = static_cast<std::int64_t>(value);
+				const bool fits = is_signed ? as_signed >= std::numeric_limits<std::int32_t>::min() &&
+								      as_signed <=
+									      std::numeric_limits<std::int32_t>::max()
+							    : value <= std::numeric_limits<std::uint32_t>::max();
+				if (!fits) {
+					continue;
+				}
+				value &= std::numeric_limits<std::uint32_t>::max();
 			}
-			value &= std::numeric_limits<std::uint32_t>::max();
+			if (value != r.value) {
+				changed.at(count++) = {.place = (r.location << 1U) | (r.width == 8 ? 1U : 0U),
+						       .value = value};
+			}
 		}
-		if (value == old.le(r.location, r.width)) {
-			return;
-		}
-		if (overlay.size() >= max_fields) {
+		const std::scoped_lock lock(mutex);
+		if (count > max_fields - std::min<std::uint64_t>(max_fields, overlay.size())) {
 			full = true;
 			return;
 		}
-		overlay.push_back({.place = (r.location << 1U) | (r.width == 8 ? 1U : 0U), .value = value});
+		overlay.insert(overlay.end(), changed.begin(), changed.begin() + static_cast<std::ptrdiff_t>(count));
 	};
-	if (!for_each_reference(old_image, old, taken, budget, ReferenceSink(rewrite)) || full) {
+	if (!for_each_reference(old_image, old, taken, budget, ReferenceSink(rewrite), workers) || full) {
 		return false;
 	}
-	std::ranges::sort(overlay, {}, &OverlayField::place);
+	sort_on(workers, std::span(overlay), &OverlayField::place);
 	return true;
 }
 
-std::vector<OverlayField> predict(const Image &old_image, std::span<const std::byte> old, std::span<const Block> map)
+std::vector<OverlayField> predict(const Image &old_image, std::span<const std::byte> old, std::span<const Block> map,
+				  Workers *workers)
 {
 	ExeFile view(old);
 	std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(old.size())));
 	TableBudget budget;
 	std::vector<OverlayField> overlay;
-	predict(old_image, view, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay);
+	predict(old_image, view, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay, workers);
 	return overlay;
 }
 

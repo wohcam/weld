@@ -1,6 +1,6 @@
 // Builds weld's vote map from a differ's copies, and writes old' as the overlay predicts it.
-// usage: weld_exe_predict map <old> <new> <copies> <map>
-//        weld_exe_predict apply <old> <map> <old'>
+// usage: weld_exe_predict [--threads N] map <old> <new> <copies> <map>
+//        weld_exe_predict [--threads N] apply <old> <map> <old'>
 // Copies are little-endian int64 triples (new offset, old offset, size), already cut at chunk boundaries; maps are
 // pairs (old address, new address).
 
@@ -8,8 +8,10 @@
 #include "exe_predict.hpp"
 #include "exe_references.hpp"
 #include "matcher.hpp"
+#include "parallel.hpp"
 
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +22,7 @@
 #include <iterator>
 #include <print>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -55,7 +58,7 @@ template<std::size_t N> std::vector<std::array<std::uint64_t, N>> read_records(c
 	return out;
 }
 
-int make_map(char **argv)
+int make_map(char **argv, weld::detail::Workers &workers)
 {
 	const std::vector<std::byte> old_file = read_file(argv[2]);
 	const std::vector<std::byte> new_file = read_file(argv[3]);
@@ -70,7 +73,7 @@ int make_map(char **argv)
 		copies.push_back({.new_pos = t[0], .old_pos = t[1], .length = t[2]});
 	}
 	const std::vector<weld::detail::Block> map = weld::detail::vote_map(
-		*new_image, new_file, weld::detail::find_references(*old_image, old_file), copies);
+		*new_image, new_file, weld::detail::find_references(*old_image, old_file, &workers), copies);
 	std::vector<std::byte> bytes;
 	for (const weld::detail::Block &b : map) {
 		for (const std::uint64_t v : {b.old_address, b.new_address}) {
@@ -84,7 +87,7 @@ int make_map(char **argv)
 	return 0;
 }
 
-int apply(char **argv)
+int apply(char **argv, weld::detail::Workers &workers)
 {
 	std::vector<std::byte> old_file = read_file(argv[2]);
 	const auto image = weld::detail::parse_image(old_file);
@@ -96,7 +99,7 @@ int apply(char **argv)
 	for (const auto &t : read_records<2>(argv[3])) {
 		map.push_back({.old_address = t[0], .new_address = t[1]});
 	}
-	const std::vector<weld::detail::OverlayField> overlay = weld::detail::predict(*image, old_file, map);
+	const std::vector<weld::detail::OverlayField> overlay = weld::detail::predict(*image, old_file, map, &workers);
 	weld::detail::apply_overlay(overlay, 0, old_file);
 	write_file(argv[4], old_file);
 	std::println("fields {}", overlay.size());
@@ -105,15 +108,26 @@ int apply(char **argv)
 
 int run(int argc, char **argv)
 {
+	unsigned threads = 1;
+	if (argc > 2 && std::string_view(argv[1]) == "--threads") {
+		const std::string_view text = argv[2];
+		if (std::from_chars(text.data(), text.data() + text.size(), threads).ec != std::errc{}) {
+			threads = 0;
+		}
+		argc -= 2;
+		argv += 2;
+	}
 	const std::string_view command = argc > 1 ? argv[1] : "";
-	if (command == "map" && argc == 6) {
-		return make_map(argv);
+	if (threads != 0 && command == "map" && argc == 6) {
+		weld::detail::Workers workers(threads);
+		return make_map(argv, workers);
 	}
-	if (command == "apply" && argc == 5) {
-		return apply(argv);
+	if (threads != 0 && command == "apply" && argc == 5) {
+		weld::detail::Workers workers(threads);
+		return apply(argv, workers);
 	}
-	std::fputs("usage: weld_exe_predict map <old> <new> <copies> <map>\n"
-		   "       weld_exe_predict apply <old> <map> <old'>\n",
+	std::fputs("usage: weld_exe_predict [--threads N] map <old> <new> <copies> <map>\n"
+		   "       weld_exe_predict [--threads N] apply <old> <map> <old'>\n",
 		   stderr);
 	return 2;
 }

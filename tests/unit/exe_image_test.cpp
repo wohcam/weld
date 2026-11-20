@@ -1,6 +1,7 @@
 #include "exe_image.hpp"
 #include "exe_references.hpp"
 #include "memory_io.hpp"
+#include "parallel.hpp"
 #include "test_data.hpp"
 
 #include <weld/io.hpp>
@@ -18,6 +19,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -181,8 +183,9 @@ struct Found {
 	bool done = false;
 };
 
-// Parses and searches the file through a window of the given size, in the order the rules find the fields.
-Found find_through(const Bytes &file, std::size_t window, std::uint64_t limit, bool fail = false)
+// Parses and searches the file through a window of the given size, on the workers if any.
+Found find_through(const Bytes &file, std::size_t window, std::uint64_t limit, bool fail = false,
+		   weld::detail::Workers *workers = nullptr)
 {
 	weld::detail::SpanOld source{file};
 	weld::detail::OldReader reader = weld::detail::old_reader(source);
@@ -201,10 +204,13 @@ Found find_through(const Bytes &file, std::size_t window, std::uint64_t limit, b
 		return found;
 	}
 	Bytes taken(static_cast<std::size_t>(weld::detail::taken_bytes(file.size())));
-	const auto add = [&](const Reference &r) {
-		found.refs.push_back(r);
+	std::mutex mutex;
+	const auto add = [&](std::span<const Reference> batch) {
+		const std::scoped_lock lock(mutex);
+		found.refs.insert(found.refs.end(), batch.begin(), batch.end());
 	};
-	found.done = weld::detail::for_each_reference(*image, view, taken, budget, weld::detail::ReferenceSink(add)) &&
+	found.done = weld::detail::for_each_reference(*image, view, taken, budget, weld::detail::ReferenceSink(add),
+						      workers) &&
 		     !view.failed();
 	found.units = budget.used();
 	std::ranges::sort(found.refs, {}, &Reference::location);
@@ -214,10 +220,83 @@ Found find_through(const Bytes &file, std::size_t window, std::uint64_t limit, b
 bool same(const std::vector<Reference> &a, const std::vector<Reference> &b)
 {
 	return std::ranges::equal(a, b, [](const Reference &x, const Reference &y) {
-		return x.location == y.location && x.target == y.target && x.bias == y.bias &&
+		return x.location == y.location && x.target == y.target && x.bias == y.bias && x.value == y.value &&
 		       x.pc_offset == y.pc_offset && x.width == y.width && x.kind == y.kind &&
 		       x.pc_relative == y.pc_relative && x.negated == y.negated;
 	});
+}
+
+TEST(ExeImage, ThreadsAndWindowsFindWhatOneThreadFindsInMemory)
+{
+	constexpr std::uint64_t kNoLimit = std::numeric_limits<std::uint64_t>::max();
+	weld::detail::Workers two(2);
+	weld::detail::Workers five(5);
+	for (const Seed &seed : kSeeds) {
+		const Bytes file = read_seed(seed.name);
+		const auto image = weld::detail::parse_image(file);
+		ASSERT_TRUE(image) << seed.name;
+		const std::vector<Reference> refs = weld::detail::find_references(*image, file);
+		for (weld::detail::Workers *workers : {&two, &five}) {
+			EXPECT_TRUE(same(weld::detail::find_references(*image, file, workers), refs)) << seed.name;
+			for (const std::size_t window : {std::size_t{15}, std::size_t{61}, std::size_t{4096}}) {
+				const Found found = find_through(file, window, kNoLimit, false, workers);
+				EXPECT_TRUE(found.done) << seed.name << " " << window;
+				EXPECT_TRUE(same(found.refs, refs))
+					<< seed.name << " " << window << " " << workers->count();
+			}
+		}
+	}
+}
+
+// An ELF executable image of one code section that holds the whole file, at 0x400000, whose targets are every
+// 32-bit address.
+weld::detail::Image code_image(std::uint64_t size)
+{
+	weld::detail::Image image;
+	image.format = ExeFormat::kElf;
+	image.fixed_address = true;
+	image.address_ranges = {{.offset = 0, .size = std::uint64_t{1} << 32}};
+	image.sections = {
+		{.offset = 0, .size = size, .address = 0x400000, .memory_size = size, .code = true, .allocated = true}};
+	return image;
+}
+
+// Long code without function starts is cut at guesses, whose sweeps must meet the sweep from before them; in a run of
+// B0 bytes (mov al, imm8) the sweeps from odd and even offsets never meet.
+TEST(ExeImage, CutsInLongCodeFindWhatOneSweepFinds)
+{
+	constexpr std::size_t kSize = std::size_t{1} << 20;
+	const Bytes noise = weld_test::random_bytes(kSize, 7);
+	Bytes stuck(kSize, std::byte{0xB0});
+	for (std::size_t at = 1000; at + 5 < kSize; at += 2053) {
+		const std::array<std::byte, 5> call = {std::byte{0xE8}, std::byte{0}, std::byte{1}, std::byte{0},
+						       std::byte{0}};
+		std::ranges::copy(call, stuck.begin() + static_cast<std::ptrdiff_t>(at));
+	}
+	weld::detail::Workers workers(4);
+	for (const Bytes *file : std::array<const Bytes *, 2>{&noise, &stuck}) {
+		const weld::detail::Image image = code_image(file->size());
+		const std::vector<Reference> refs = weld::detail::find_references(image, *file);
+		ASSERT_GT(refs.size(), 100U);
+		EXPECT_TRUE(same(weld::detail::find_references(image, *file, &workers), refs));
+		for (const std::size_t window : {std::size_t{4096}, std::size_t{200} << 10}) {
+			weld::detail::SpanOld source{*file};
+			Bytes buffer(window);
+			ExeFile view(weld::detail::old_reader(source), file->size(), buffer);
+			Bytes taken(static_cast<std::size_t>(weld::detail::taken_bytes(file->size())));
+			TableBudget budget;
+			std::vector<Reference> found;
+			std::mutex mutex;
+			const auto add = [&](std::span<const Reference> batch) {
+				const std::scoped_lock lock(mutex);
+				found.insert(found.end(), batch.begin(), batch.end());
+			};
+			ASSERT_TRUE(weld::detail::for_each_reference(image, view, taken, budget,
+								     weld::detail::ReferenceSink(add), &workers));
+			std::ranges::sort(found, {}, &Reference::location);
+			EXPECT_TRUE(same(found, refs)) << window;
+		}
+	}
 }
 
 // The parser's reads of a few bytes each fill only part of a window of many MiB.

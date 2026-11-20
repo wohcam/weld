@@ -1577,9 +1577,10 @@ std::expected<void, Error> read_map(Body &body, PatchInput &input, const Header 
 }
 
 // Reads the map and finds where old as the map predicts it differs from old, before anything is written. scratch
-// stages the map, then holds the finder's taken-bytes bitmap.
+// stages the map, then holds the finder's taken-bytes bitmap. The finder's threads end before it returns, so that
+// what starting them allocated is free again for the threads that start after it.
 std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Header &header, ExeFile &old,
-				       std::span<std::byte> scratch, std::vector<Block> &map,
+				       std::span<std::byte> scratch, unsigned threads, std::vector<Block> &map,
 				       std::vector<OverlayField> &overlay) noexcept
 {
 	const auto failed = [&](ErrorCode code, const char *what) {
@@ -1603,7 +1604,10 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 		}
 		overlay.reserve(static_cast<std::size_t>(header.exe.overlay_fields));
 		const std::span<std::byte> taken = scratch.first(static_cast<std::size_t>(taken_bytes(old.size())));
-		const bool found = predict(*image, old, map, taken, budget, header.exe.overlay_fields, overlay);
+		Workers workers(static_cast<unsigned>(
+			std::clamp<std::uint64_t>(old.size() / kFinderBytesPerThread, 1, threads)));
+		const bool found =
+			predict(*image, old, map, taken, budget, header.exe.overlay_fields, overlay, &workers);
 		if (old.failed()) {
 			return failed(ErrorCode::kIo, "reading the old file failed");
 		}
@@ -1710,7 +1714,7 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 		};
 		ExeFile old_view = view();
 		if (std::expected<void, Error> result =
-			    predict_old(body, input, *header, old_view, work.span(), map, overlay);
+			    predict_old(body, input, *header, old_view, work.span(), threads.finder, map, overlay);
 		    !result) {
 			return result;
 		}
@@ -1746,7 +1750,8 @@ std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer o
 ApplyThreads apply_threads(std::uint64_t patch_size) noexcept
 {
 	const unsigned hardware = hardware_threads();
-	ApplyThreads threads{.decompress = patch_size >= kPipelinedPatch && hardware > 1};
+	ApplyThreads threads{.decompress = patch_size >= kPipelinedPatch && hardware > 1,
+			     .finder = std::min(hardware, kFinderThreads)};
 	if (hardware > (threads.decompress ? 2U : 1U)) {
 		threads.write_from = kWriteBehindOutput;
 		threads.write_up_to = patch_size > threads.write_up_to / kWriteBehindRatio

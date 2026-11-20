@@ -57,10 +57,12 @@ struct Pair {
 	Bytes patch;
 };
 
-// new is old as kMap predicts it with a few edits, so that the patch's copies read the overlay.
-Pair make_pair(std::string_view seed, std::uint64_t chunk_size = weld::detail::kChunkSize)
+// new is old as kMap predicts it with a few edits, so that the patch's copies read the overlay. Zeros after the
+// seed's own bytes make old larger without adding references.
+Pair make_pair(std::string_view seed, std::uint64_t chunk_size = weld::detail::kChunkSize, std::size_t zeros = 0)
 {
 	Pair pair{read_seed(seed), {}, {}};
+	pair.old_data.resize(pair.old_data.size() + zeros);
 	const auto image = weld::detail::parse_image(pair.old_data);
 	EXPECT_TRUE(image) << seed;
 	pair.new_data = pair.old_data;
@@ -159,8 +161,10 @@ bool run_read(std::span<const std::byte> /*mapped*/, void (*read)(void *context)
 
 // Applies with old in memory, in memory under a read guard, and through a reader with every threading and buffer
 // size, which must agree. Returns the error code, or no value when every path rebuilt new.
-std::optional<ErrorCode> apply_everywhere(const Bytes &old_data, const Bytes &patch, const Bytes &new_data,
-					  const weld::ApplyOptions &options = {})
+std::optional<ErrorCode>
+apply_everywhere(const Bytes &old_data, const Bytes &patch, const Bytes &new_data,
+		 const weld::ApplyOptions &options = {},
+		 std::span<const weld::detail::ApplyThreads> threadings = weld_test::kEveryThreading)
 {
 	std::optional<ErrorCode> first;
 	bool seen = false;
@@ -176,7 +180,7 @@ std::optional<ErrorCode> apply_everywhere(const Bytes &old_data, const Bytes &pa
 		first = code;
 		seen = true;
 	};
-	for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+	for (const weld::detail::ApplyThreads &threads : threadings) {
 		for (const weld::detail::BufferSizes &sizes :
 		     {weld::detail::BufferSizes{}, weld::detail::kSmallBuffers, weld::detail::kSmallGathered,
 		      weld::detail::kSmallStreamed}) {
@@ -217,6 +221,18 @@ TEST(ExeApply, RoundTripsThroughEveryPath)
 			EXPECT_EQ(apply_everywhere(pair.old_data, pair.patch, pair.new_data), std::nullopt) << seed;
 			EXPECT_EQ(weld::apply(pair.old_data, pair.patch), pair.new_data) << seed;
 		}
+	}
+}
+
+// The finder runs on threads from an old of a MiB or more.
+TEST(ExeApply, TheFinderOnThreadsRebuildsNewOnEveryPath)
+{
+	constexpr std::array<weld::detail::ApplyThreads, 2> kFinderThreads = {
+		{{.finder = 2}, {.decompress = true, .write_from = 0, .finder = 8}}};
+	for (const std::string_view seed : kSeeds) {
+		const Pair pair = make_pair(seed, weld::detail::kChunkSize, std::size_t{2} << 20);
+		EXPECT_EQ(apply_everywhere(pair.old_data, pair.patch, pair.new_data, {}, kFinderThreads), std::nullopt)
+			<< seed;
 	}
 }
 

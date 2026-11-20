@@ -1,10 +1,12 @@
 // Prints the reference fields weld finds in a PE or ELF file, per kind, and the time the parse and the search took.
-// usage: weld_refs_count <file>...
+// usage: weld_refs_count [--threads N] <file>...
 
 #include "exe_image.hpp"
 #include "exe_references.hpp"
+#include "parallel.hpp"
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -15,6 +17,8 @@
 #include <iterator>
 #include <print>
 #include <ratio>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -32,12 +36,22 @@ std::vector<std::byte> read_file(const char *path)
 
 int run(int argc, char **argv)
 {
-	if (argc < 2) {
-		std::fputs("usage: weld_refs_count <file>...\n", stderr);
+	int first = 1;
+	unsigned threads = 1;
+	if (argc > 2 && std::string_view(argv[1]) == "--threads") {
+		const std::string_view text = argv[2];
+		if (std::from_chars(text.data(), text.data() + text.size(), threads).ec != std::errc{}) {
+			threads = 0;
+		}
+		first = 3;
+	}
+	if (argc <= first || threads == 0) {
+		std::fputs("usage: weld_refs_count [--threads N] <file>...\n", stderr);
 		return 2;
 	}
+	weld::detail::Workers workers(threads);
 	int status = 0;
-	for (int i = 1; i < argc; ++i) {
+	for (int i = first; i < argc; ++i) {
 		const std::vector<std::byte> file = read_file(argv[i]);
 		const auto start = std::chrono::steady_clock::now();
 		const std::expected<weld::detail::Image, weld::detail::ImageError> image =
@@ -48,7 +62,7 @@ int run(int argc, char **argv)
 			status = 1;
 			continue;
 		}
-		const std::vector<weld::detail::Reference> refs = weld::detail::find_references(*image, file);
+		const std::vector<weld::detail::Reference> refs = weld::detail::find_references(*image, file, &workers);
 		const auto ms =
 			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 		std::array<std::size_t, weld::detail::kKindNames.size()> counts{};

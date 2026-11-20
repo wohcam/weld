@@ -157,41 +157,49 @@ Bytes read_seed(const char *name)
 }
 
 // The finder's tables, the map and the overlay are allocated within the figure too, with old read through a window
-// or in memory.
+// or in memory, and so are the finder's threads, which start from an old of a MiB or more.
 TEST(ApplyMemory, ExecutableAwareAllocationsStayWithinTheHeader)
 {
 	const std::vector<weld::detail::Block> map = {{.old_address = 0, .new_address = 0x10},
 						      {.old_address = 0x400000, .new_address = 0x400030}};
-	for (const char *seed : {"pe/tables", "elf/pie", "elf/exec", "elf/nobits"}) {
-		const Bytes old_data = read_seed(seed);
-		const Bytes new_data = weld_test::mutate(old_data, 3, 4);
-		const auto patch = weld::detail::diff_executable(old_data, new_data, map, {.level = 3});
-		ASSERT_TRUE(patch.has_value()) << seed;
-		const auto info = weld::inspect(*patch);
-		ASSERT_TRUE(info.has_value() && info->executable_aware) << seed;
-		for (const bool in_memory : {false, true}) {
-			for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
-				weld::detail::SpanOld old_file{old_data};
-				weld::detail::SpanSource source{*patch};
-				auto sink = [](std::span<const std::byte>) {
-					return true;
-				};
-				const weld::detail::BufferSizes sizes{.map_from =
-									      std::numeric_limits<std::size_t>::max()};
-				allocated() = 0;
-				counting() = true;
-				const auto result =
-					in_memory ? weld::detail::apply_in_memory(old_data,
-										  weld::detail::patch_reader(source),
-										  weld::detail::writer(sink), {},
-										  threads, nullptr, sizes)
-						  : weld::detail::apply_buffered(weld::detail::old_reader(old_file),
-										 weld::detail::patch_reader(source),
-										 weld::detail::writer(sink), {},
-										 threads, sizes);
-				counting() = false;
-				ASSERT_TRUE(result.has_value()) << seed << " " << result.error().detail;
-				EXPECT_LE(allocated().load(), info->memory) << seed << (in_memory ? " in memory" : "");
+	std::vector<weld::detail::ApplyThreads> threadings(weld_test::kEveryThreading.begin(),
+							   weld_test::kEveryThreading.end());
+	threadings.push_back({.decompress = true, .write_from = 0, .finder = 8});
+	for (const std::size_t zeros : {std::size_t{0}, std::size_t{2} << 20}) {
+		for (const char *seed : {"pe/tables", "elf/pie", "elf/exec", "elf/nobits"}) {
+			Bytes old_data = read_seed(seed);
+			old_data.resize(old_data.size() + zeros);
+			const Bytes new_data = weld_test::mutate(old_data, 3, 4);
+			const auto patch = weld::detail::diff_executable(old_data, new_data, map, {.level = 3});
+			ASSERT_TRUE(patch.has_value()) << seed;
+			const auto info = weld::inspect(*patch);
+			ASSERT_TRUE(info.has_value() && info->executable_aware) << seed;
+			for (const bool in_memory : {false, true}) {
+				for (const weld::detail::ApplyThreads &threads : threadings) {
+					weld::detail::SpanOld old_file{old_data};
+					weld::detail::SpanSource source{*patch};
+					auto sink = [](std::span<const std::byte>) {
+						return true;
+					};
+					const weld::detail::BufferSizes sizes{
+						.map_from = std::numeric_limits<std::size_t>::max()};
+					allocated() = 0;
+					counting() = true;
+					const auto result =
+						in_memory ? weld::detail::apply_in_memory(
+								    old_data, weld::detail::patch_reader(source),
+								    weld::detail::writer(sink), {}, threads, nullptr,
+								    sizes)
+							  : weld::detail::apply_buffered(
+								    weld::detail::old_reader(old_file),
+								    weld::detail::patch_reader(source),
+								    weld::detail::writer(sink), {}, threads, sizes);
+					counting() = false;
+					ASSERT_TRUE(result.has_value())
+						<< seed << " " << zeros << " " << result.error().detail;
+					EXPECT_LE(allocated().load(), info->memory)
+						<< seed << (in_memory ? " in memory" : "");
+				}
 			}
 		}
 	}

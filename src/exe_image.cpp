@@ -353,6 +353,11 @@ std::expected<Image, ImageError> parse_elf(ExeFile &file, TableBudget &budget)
 
 } // namespace
 
+std::uint64_t FileView::le(std::uint64_t offset, unsigned width) const noexcept
+{
+	return load_le(bytes_, offset - begin_, width);
+}
+
 std::uint64_t ExeFile::le(std::uint64_t offset, unsigned width) noexcept
 {
 	const std::span<const std::byte> b = bytes(offset, width);

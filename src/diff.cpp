@@ -182,7 +182,8 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	check.memory_limit = std::numeric_limits<std::uint64_t>::max();
 	check.verify_old = false;
 	check.stop = options.stop;
-	const ApplyThreads threads = apply_threads(patch->size());
+	ApplyThreads threads = apply_threads(patch->size());
+	threads.finder = std::min(threads.finder, requested_workers);
 	SpanOld old_file{old_data};
 	std::expected<void, Error> applied =
 		layout.check_buffers ? apply_buffered(old_reader(old_file), patch_reader(source), writer(compare),
@@ -214,7 +215,9 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 	}
 	std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(old_data.size())));
 	std::vector<OverlayField> overlay;
-	if (!predict(*image, old_file, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay)) {
+	Workers workers(thread_count(options.threads));
+	if (!predict(*image, old_file, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay,
+		     &workers)) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}
 	taken = {};
@@ -252,7 +255,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	if (!old_image || !new_image || old_image->format != new_image->format) {
 		return best;
 	}
-	const std::vector<Reference> old_refs = find_references(*old_image, old_data);
+	Workers workers(thread_count(options.threads));
+	const std::vector<Reference> old_refs = find_references(*old_image, old_data, &workers);
 	for (int candidate = 0; candidate < kCandidates; ++candidate) {
 		const std::vector<Block> map =
 			vote_map(*new_image, new_data, old_refs, entry_copies(copies, layout.chunk_size));

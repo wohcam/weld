@@ -8,16 +8,19 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
-#include <cstdint>
 #include <fstream>
 #include <string>
 #endif
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -76,6 +79,30 @@ TEST(Workers, GrowAfterAThrowingJob)
 	std::atomic<unsigned> completed{0};
 	workers.run(1024, [&](std::size_t) { ++completed; });
 	EXPECT_EQ(completed.load(), 1024U);
+}
+
+// Keys in a scrambled order over a narrow range and over a wide one, and keys that put a far larger one at every
+// place the sort samples, so that its first splits are lopsided.
+TEST(SortOn, SortsAsOneThreadDoes)
+{
+	constexpr std::uint64_t kCount = 300000;
+	constexpr std::uint64_t kStep = (kCount - 1) / 8;
+	weld::detail::Workers workers(6);
+	for (const int shape : {0, 1, 2}) {
+		std::vector<std::uint64_t> keys(kCount);
+		for (std::uint64_t i = 0; i < kCount; ++i) {
+			keys[i] = i * 7919 % kCount;
+			if (shape == 1) {
+				keys[i] = i * 0x9E3779B97F4A7C15ULL;
+			} else if (shape == 2 && i % kStep == 0) {
+				keys[i] = (kCount + i) << 20U;
+			}
+		}
+		std::vector<std::uint64_t> expected = keys;
+		std::ranges::sort(expected);
+		weld::detail::sort_on(&workers, std::span(keys), [](std::uint64_t k) { return k; });
+		EXPECT_EQ(keys, expected) << shape;
+	}
 }
 
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)

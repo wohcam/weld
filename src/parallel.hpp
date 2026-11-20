@@ -6,13 +6,16 @@
 import std;
 #else
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <thread>
+#include <type_traits>
 #include <vector>
 #endif
 
@@ -287,5 +290,42 @@ private:
 	std::atomic<unsigned> arrived_{0};
 	std::atomic<unsigned> phase_{0};
 };
+
+// Sorts items by key, on the workers when there are many. The keys must differ, so that the order does not depend
+// on how the work was split.
+template<class T, class Key> void sort_on(Workers *workers, std::span<T> items, const Key &key)
+{
+	constexpr std::size_t kSerial = std::size_t{1} << 15;
+	constexpr std::size_t kMaxParts = 128;
+	constexpr std::size_t kSamples = 9;
+	if (workers == nullptr || workers->count() == 1 || items.size() < 2 * kSerial) {
+		std::ranges::sort(items, {}, key);
+		return;
+	}
+	std::array<std::span<T>, kMaxParts> parts{};
+	std::array<std::span<T>, kMaxParts> halves{};
+	parts[0] = items;
+	std::size_t count = 1;
+	const std::size_t want = std::min<std::size_t>(kMaxParts, std::size_t{4} * workers->count());
+	while (count * 2 <= want && items.size() / count >= 2 * kSerial) {
+		workers->run(count, [&](std::size_t i) {
+			const std::span<T> part = parts[i];
+			std::array<std::remove_cvref_t<std::invoke_result_t<const Key &, const T &>>, kSamples> sample{};
+			for (std::size_t j = 0; j < kSamples; ++j) {
+				sample[j] = std::invoke(key, part[j * (part.size() - 1) / (kSamples - 1)]);
+			}
+			std::ranges::nth_element(sample, sample.begin() + (kSamples / 2));
+			const auto pivot = sample[kSamples / 2];
+			const auto middle = std::partition(part.begin(), part.end(),
+							   [&](const T &x) { return std::invoke(key, x) < pivot; });
+			const auto left = static_cast<std::size_t>(middle - part.begin());
+			halves[2 * i] = part.first(left);
+			halves[(2 * i) + 1] = part.subspan(left);
+		});
+		count *= 2;
+		parts = halves;
+	}
+	workers->run(count, [&](std::size_t i) { std::ranges::sort(parts[i], {}, key); });
+}
 
 } // namespace weld::detail
