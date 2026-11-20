@@ -65,9 +65,10 @@ delete the `.weld` files, run the tests once to write them again, and rerun
 
 ## Fuzzing
 
-The fuzz presets build `fuzz_apply`, `fuzz_inspect` and `fuzz_roundtrip` (in `build/<preset>/tests/fuzz`)
-and run each for a few thousand inputs as a test. A longer run, with new inputs kept in the build
-folder and the committed seeds read from `tests/fuzz/corpus`:
+The fuzz presets build `fuzz_apply`, `fuzz_inspect`, `fuzz_roundtrip`, `fuzz_pe`, `fuzz_elf` and
+`fuzz_exe_roundtrip` (in `build/<preset>/tests/fuzz`) and run each for a few thousand inputs as a
+test. A longer run, with new inputs kept in the build folder and the committed seeds read from
+`tests/fuzz/corpus`:
 
 ```sh
 cd build/clang-fuzz/tests/fuzz

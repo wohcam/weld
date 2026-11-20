@@ -1,4 +1,4 @@
-foreach(target IN ITEMS fuzz_apply fuzz_elf fuzz_inspect fuzz_pe fuzz_roundtrip)
+foreach(target IN ITEMS fuzz_apply fuzz_elf fuzz_exe_roundtrip fuzz_inspect fuzz_pe fuzz_roundtrip)
 	add_executable(${target} ${target}.cpp)
 	target_link_libraries(${target} PRIVATE weld::weld zstd::libzstd)
 	target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src")
