@@ -161,7 +161,7 @@ file in old order before it writes the chunk, so it also holds the old bytes the
 `chunk_size`) and a 1 MiB window it reads old through, and a 36-byte record per possible control
 entry (one per 3 bytes of `control_size`). It adds `ZSTD_estimateDStreamSize(2^window_log)`,
 twice `chunk_size`, `control_size`, `runs_size`, `36 * (control_size / 3 + 1)`, a 64 KiB patch
-buffer, the 1 MiB window, a 1 MiB output buffer and 4 KiB for starting threads: up to 32 that find
+buffer, the 1 MiB window, a 1 MiB output buffer and 4 KiB for starting threads: up to 16 that find
 old's reference fields or start those, and end before the first chunk, then those that decompress
 ahead of the copies and write behind them. For an executable-aware patch it adds 16 bytes per map
 block, 16 bytes per overlay field and 8 bytes per unit of `table_entries`; while it works old' out

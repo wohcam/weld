@@ -53,8 +53,9 @@ struct SpanSource {
 // stop, longer than their bodies take to decompress.
 inline constexpr std::uint64_t kPipelinedPatch = std::uint64_t{128} << 10;
 // The finder starts at most this many threads, which keeps what starting them allocates within kThreadAllowance, and
-// one per this many bytes of old.
-inline constexpr unsigned kFinderThreads = 32;
+// one per this many bytes of old. Every job of the finder wakes all of them, and from about 16 on that costs more
+// than they save, most of all in a virtual machine.
+inline constexpr unsigned kFinderThreads = 16;
 inline constexpr std::uint64_t kFinderBytesPerThread = std::uint64_t{64} << 10;
 // A writer thread pays for its start from new files of about 1 to 2 MiB on, and only while the patch is at least
 // 1 / kWriteBehindRatio of the new file. A sparser patch is mostly long copies, which leave the decoder too little to

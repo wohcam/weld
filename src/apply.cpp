@@ -1578,7 +1578,7 @@ std::expected<void, Error> read_map(Body &body, PatchInput &input, const Header 
 
 // Starts count workers into workers on a thread of its own, which it returns; that thread is not joinable when it
 // could not start, and failure holds what allocating the workers threw. A thread takes tens of microseconds to
-// start, so the finder's 32 take about a millisecond.
+// start, so the finder's 16 take most of a millisecond.
 std::jthread start_workers(std::optional<Workers> &workers, unsigned count, std::exception_ptr &failure) noexcept
 {
 	try {
