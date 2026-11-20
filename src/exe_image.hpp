@@ -154,6 +154,7 @@ class ExeFile {
 public:
 	// The longest read the rules make at once: an instruction.
 	static constexpr std::size_t kMaxRead = 15;
+	static constexpr std::uint64_t kWhole = std::numeric_limits<std::uint64_t>::max();
 
 	explicit ExeFile(std::span<const std::byte> file) noexcept : size_(file.size()), view_(file) {}
 	// window holds at least kMaxRead bytes.
@@ -183,14 +184,17 @@ public:
 	std::byte at(std::uint64_t offset) noexcept { return bytes(offset, 1)[0]; }
 	// width bytes at offset, little-endian; the caller has checked that they lie inside the file.
 	std::uint64_t le(std::uint64_t offset, unsigned width) noexcept;
+	// The most bytes one view holds.
+	std::uint64_t view_size() const noexcept { return window_.empty() ? size_ : part(0).size(); }
+	bool in_memory() const noexcept { return window_.empty(); }
 	// As much of the file from offset on as one view holds, offset lying inside the file: the whole file in memory,
-	// or a part of the window filled from offset, or the read ahead when it began at most kMaxRead bytes before
-	// offset. The view lasts until the next read other than read_ahead().
-	FileView view(std::uint64_t offset) noexcept;
-	// Fills the part of the window that the current view does not use from offset, for a view() soon after, while
-	// the current view stays as it is. Nothing is read when the file is in memory or the window is too small to
-	// share.
-	void read_ahead(std::uint64_t offset) noexcept;
+	// or a part of the window filled from offset with up to most bytes, or the read ahead when it began at most
+	// kMaxRead bytes before offset. The view lasts until the next read other than read_ahead().
+	FileView view(std::uint64_t offset, std::uint64_t most = kWhole) noexcept;
+	// Fills the part of the window that the current view does not use from offset with up to most bytes, for a
+	// view() soon after, while the current view stays as it is. Nothing is read when the file is in memory or the
+	// window is too small to share.
+	void read_ahead(std::uint64_t offset, std::uint64_t most = kWhole) noexcept;
 
 private:
 	// A read of a few bytes fills only this much of the window: the parser's reads jump about the file, and

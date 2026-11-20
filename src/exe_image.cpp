@@ -368,7 +368,7 @@ std::uint64_t ExeFile::le(std::uint64_t offset, unsigned width) noexcept
 	return v;
 }
 
-FileView ExeFile::view(std::uint64_t offset) noexcept
+FileView ExeFile::view(std::uint64_t offset, std::uint64_t most) noexcept
 {
 	if (window_.empty()) {
 		return {view_, 0};
@@ -381,14 +381,15 @@ FileView ExeFile::view(std::uint64_t offset) noexcept
 		return {view_, begin_};
 	}
 	ahead_ = {};
-	load(offset, window_.size());
+	load(offset, static_cast<std::size_t>(std::min<std::uint64_t>(window_.size(), most)));
 	return {view_, begin_};
 }
 
-void ExeFile::read_ahead(std::uint64_t offset) noexcept
+void ExeFile::read_ahead(std::uint64_t offset, std::uint64_t most) noexcept
 {
 	if (half_ != 0 && offset < size_) {
-		ahead_ = fill(part(current_ ^ 1U), offset, half_);
+		ahead_ = fill(part(current_ ^ 1U), offset,
+			      static_cast<std::size_t>(std::min<std::uint64_t>(half_, most)));
 		ahead_begin_ = offset;
 	}
 }

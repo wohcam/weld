@@ -22,6 +22,7 @@
 #include <mutex>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -369,6 +370,63 @@ TEST(ExeImage, AViewComesFromTheReadAhead)
 	const int reads = source.reads;
 	EXPECT_TRUE(holds_file(old.view(10000 + ExeFile::kMaxRead + 1)));
 	EXPECT_EQ(source.reads, reads + 1);
+}
+
+// Through a large window, a view holds only the bytes of its items or of a code section, and ends at a gap of more
+// than 64 KiB between items.
+TEST(ExeImage, ViewsReadOnlyWhatTheirItemsNeed)
+{
+	struct CountingOld {
+		std::span<const std::byte> data;
+		std::uint64_t read_bytes = 0;
+
+		std::uint64_t size() const noexcept { return data.size(); }
+		bool read(std::uint64_t offset, std::span<std::byte> buffer) noexcept
+		{
+			read_bytes += buffer.size();
+			std::ranges::copy(data.subspan(static_cast<std::size_t>(offset), buffer.size()),
+					  buffer.begin());
+			return true;
+		}
+	};
+	constexpr std::uint64_t kCluster = std::uint64_t{64} << 10;
+	constexpr std::size_t kSize = std::size_t{6} << 20;
+	Bytes file(kSize);
+	weld::detail::Image places;
+	places.format = ExeFormat::kElf;
+	places.address_ranges = {{.offset = 0, .size = kSize}};
+	for (const std::uint64_t cluster : {std::uint64_t{0}, std::uint64_t{1} << 20, std::uint64_t{5} << 20}) {
+		for (std::uint64_t place = cluster; place < cluster + kCluster; place += 8) {
+			places.relocated.push_back(place);
+			file[static_cast<std::size_t>(place)] = std::byte{0x40};
+		}
+	}
+	weld::detail::Image code = code_image(kCluster);
+	code.sections[0].offset = std::uint64_t{2} << 20;
+	std::ranges::copy(weld_test::random_bytes(kCluster, 5), file.begin() + (std::ptrdiff_t{2} << 20));
+	weld::detail::Workers four(4);
+	for (const auto &[image, bytes] : {std::pair{&places, 3 * kCluster}, std::pair{&code, kCluster}}) {
+		const std::vector<Reference> refs = weld::detail::find_references(*image, file);
+		ASSERT_FALSE(refs.empty());
+		for (weld::detail::Workers *workers : {static_cast<weld::detail::Workers *>(nullptr), &four}) {
+			CountingOld source{.data = file};
+			Bytes window(std::size_t{8} << 20);
+			ExeFile view(weld::detail::old_reader(source), file.size(), window);
+			Bytes taken(static_cast<std::size_t>(weld::detail::taken_bytes(file.size())));
+			TableBudget budget;
+			std::vector<Reference> found;
+			std::mutex mutex;
+			const auto add = [&](std::span<const Reference> batch) {
+				const std::scoped_lock lock(mutex);
+				found.insert(found.end(), batch.begin(), batch.end());
+			};
+			ASSERT_TRUE(weld::detail::for_each_reference(*image, view, taken, budget,
+								     weld::detail::ReferenceSink(add), workers));
+			std::ranges::sort(found, {}, &Reference::location);
+			EXPECT_TRUE(same(found, refs));
+			EXPECT_EQ(source.read_bytes, bytes) << (workers != nullptr);
+		}
+	}
 }
 
 TEST(ExeImage, AWindowOfAnySizeFindsWhatMemoryFinds)

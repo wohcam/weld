@@ -35,6 +35,9 @@ constexpr std::uint64_t kCodeGrain = std::uint64_t{32} << 10;
 // A cut in the code that is not at a function start is a guess at an instruction boundary. The sweep from before
 // the cut must meet the sweep from the guess within this many bytes of it, else the earlier piece sweeps on.
 constexpr std::uint64_t kMeet = 256;
+// A view of items read through the window ends before a gap of more bytes than this between them, which take longer
+// to read than another view.
+constexpr std::uint64_t kGap = std::uint64_t{64} << 10;
 
 std::int64_t sign_extend32(std::uint64_t v) noexcept
 {
@@ -204,8 +207,7 @@ public:
 		const std::uint64_t pdata = image_.pdata.offset;
 		each(
 			unwinds.size(), [&](std::size_t e) { return pdata + (std::uint64_t{12} * e); },
-			[&](std::size_t e, const FileView &) { return pdata + (std::uint64_t{12} * e) + 12; },
-			kAnywhere,
+			[&](std::size_t e) { return pdata + (std::uint64_t{12} * e) + 12; }, kAnywhere,
 			[&](auto &src, std::size_t e, Batch &out) {
 				const std::uint64_t entry = pdata + (std::uint64_t{12} * e);
 				for (unsigned k = 0; k < 3; ++k) {
@@ -233,7 +235,7 @@ public:
 		};
 		each(
 			unwinds.size(), [&](std::size_t i) { return unwinds[i]; },
-			[&](std::size_t i, const FileView &) { return std::min(unwinds[i] + kUnwindSpan, size_); },
+			[&](std::size_t i) { return std::min(unwinds[i] + kUnwindSpan, size_); },
 			[&, fields = std::uint64_t{0}](std::size_t i, const FileView &view) mutable {
 				fields = std::max(fields, reach(unwinds[i - 1], view));
 				return unwinds[i] >= fields;
@@ -265,10 +267,7 @@ public:
 			each(
 				static_cast<std::size_t>(s.size / 24),
 				[&](std::size_t i) { return s.offset + (std::uint64_t{24} * i); },
-				[&](std::size_t i, const FileView &) {
-					return s.offset + (std::uint64_t{24} * i) + 24;
-				},
-				kAnywhere,
+				[&](std::size_t i) { return s.offset + (std::uint64_t{24} * i) + 24; }, kAnywhere,
 				[&](auto &src, std::size_t i, Batch &out) {
 					const std::uint64_t r = s.offset + (std::uint64_t{24} * i);
 					absolute(src, out, r, 8, Kind::kRela, 0);
@@ -293,7 +292,7 @@ public:
 		const std::uint64_t table = hdr.offset + 12;
 		each(
 			static_cast<std::size_t>(count), [&](std::size_t i) { return table + (std::uint64_t{8} * i); },
-			[&](std::size_t i, const FileView &) { return table + (std::uint64_t{8} * i) + 8; }, kAnywhere,
+			[&](std::size_t i) { return table + (std::uint64_t{8} * i) + 8; }, kAnywhere,
 			[&](auto &src, std::size_t i, Batch &out) {
 				for (unsigned k = 0; k < 2; ++k) {
 					const std::uint64_t at =
@@ -337,7 +336,7 @@ public:
 		std::mutex mutex;
 		std::array<std::uint64_t, kMaxPieces + 1> cuts{};
 		for (std::uint64_t o = eh.offset; o + 8 <= end;) {
-			const FileView view = file_.view(o);
+			const FileView view = file_.view(o, end - o);
 			std::size_t records = 0;
 			std::uint64_t r = o;
 			bool done = false;
@@ -390,7 +389,11 @@ public:
 					}
 					starts.flush();
 				},
-				!done && r + 8 <= end ? r : kNowhere);
+				[&] {
+					if (!done && r + 8 <= end) {
+						read_ahead(r, end - r);
+					}
+				});
 			if (done) {
 				break;
 			}
@@ -416,9 +419,9 @@ public:
 			}
 			const std::span<const Section> rest = sections.subspan(i + 1);
 			const auto later = std::ranges::find_if(rest, swept);
-			const std::uint64_t after = later != rest.end() ? later->offset : kNowhere;
+			const Section *after = later != rest.end() ? &*later : nullptr;
 			for (std::uint64_t pos = s.offset; pos < s.offset + s.size;) {
-				const FileView view = file_.view(pos);
+				const FileView view = file_.view(pos, s.offset + s.size - pos);
 				pos = sweep(view, s, starts, pos, after);
 			}
 		}
@@ -438,10 +441,7 @@ public:
 			each(
 				static_cast<std::size_t>(end >= first ? (end - first) / kWidth : 0),
 				[&](std::size_t i) { return first + (std::uint64_t{kWidth} * i); },
-				[&](std::size_t i, const FileView &) {
-					return first + (std::uint64_t{kWidth} * i) + kWidth;
-				},
-				kAnywhere,
+				[&](std::size_t i) { return first + (std::uint64_t{kWidth} * i) + kWidth; }, kAnywhere,
 				[&](auto &src, std::size_t i, Batch &out) {
 					absolute(src, out, first + (std::uint64_t{kWidth} * i), kWidth, Kind::kData64,
 						 0);
@@ -477,8 +477,8 @@ private:
 	}
 
 	// Runs piece(k, batch) for k from 0 to count - 1, on the workers when there are any, while the calling thread
-	// reads the view at ahead.
-	template<class Piece> void run(std::size_t count, const Piece &piece, std::uint64_t ahead = kNowhere)
+	// does first().
+	template<class Piece, class First> void run(std::size_t count, const Piece &piece, const First &first)
 	{
 		const auto one = [&](std::size_t k) {
 			Batch out(found_);
@@ -486,16 +486,56 @@ private:
 			out.flush();
 		};
 		if (workers_ != nullptr) {
-			workers_->run(count, one, [&] {
-				if (ahead != kNowhere) {
-					file_.read_ahead(ahead);
-				}
-			});
+			workers_->run(count, one, first);
 		} else {
+			first();
 			for (std::size_t k = 0; k < count; ++k) {
 				one(k);
 			}
 		}
+	}
+
+	template<class Piece> void run(std::size_t count, const Piece &piece)
+	{
+		run(count, piece, [] {});
+	}
+
+	// Reads up to most bytes from offset ahead of the view() that wants them, when the workers' pieces can run
+	// meanwhile.
+	void read_ahead(std::uint64_t offset, std::uint64_t most) noexcept
+	{
+		if (workers_ != nullptr) {
+			file_.read_ahead(offset, most);
+		}
+	}
+
+	// Items first to last - 1, and the bytes from the first's lo to their highest hi.
+	struct Run {
+		std::size_t last = 0;
+		std::uint64_t bytes = 0;
+	};
+
+	// The items from first on that one view holds: lo not going down, hi within the view's bytes from lo(first) and,
+	// when the file is read through the window, no item beginning more than kGap bytes after the end of those before.
+	template<class Lo, class Hi>
+	Run run_of(std::size_t first, std::size_t count, const Lo &lo, const Hi &hi) const noexcept
+	{
+		const std::uint64_t room = file_.view_size();
+		const std::uint64_t gap = file_.in_memory() ? kNowhere : kGap;
+		const std::uint64_t begin = lo(first);
+		std::uint64_t end = hi(first);
+		if (end - begin > room) {
+			return {.last = first};
+		}
+		std::size_t last = first + 1;
+		for (; last < count; ++last) {
+			const std::uint64_t at = lo(last);
+			if (at < lo(last - 1) || hi(last) - begin > room || (at > end && at - end > gap)) {
+				break;
+			}
+			end = std::max(end, hi(last));
+		}
+		return {.last = last, .bytes = end - begin};
 	}
 
 	// Calls each(i) for i from 0 to count - 1, on the workers when there are many.
@@ -509,31 +549,31 @@ private:
 		});
 	}
 
-	// Finds the fields of items 0 to count - 1. Item i reads only the bytes from lo(i) to hi(i, view). A view holds
-	// a run of items whose bytes lie in it with lo not going down; it is cut into pieces that run at once, each
-	// beginning at an item for which split(i, view) holds, a fresh copy of split being called for each item after
-	// the first of a view, in order. An item that fits no view is read through the file on its own.
+	// Finds the fields of items 0 to count - 1. Item i reads only the bytes from lo(i) to hi(i). A view holds a run
+	// of items (run_of); it is cut into pieces that run at once, each beginning at an item for which split(i, view)
+	// holds, a fresh copy of split being called for each item after the first of a view, in order. An item that fits
+	// no view is read through the file on its own.
 	template<class Lo, class Hi, class Split, class Item>
 	void each(std::size_t count, const Lo &lo, const Hi &hi, const Split &split, const Item &item)
 	{
 		std::array<std::size_t, kMaxPieces + 1> cuts{};
 		const std::size_t want = pieces_wanted();
+		std::optional<Run> next;
 		for (std::size_t first = 0; first < count;) {
-			const FileView view = file_.view(lo(first));
-			std::size_t last = first;
-			for (; last < count; ++last) {
-				const std::uint64_t at = lo(last);
-				if (!view.holds(at, 0) || hi(last, view) > view.end() ||
-				    (last > first && at < lo(last - 1))) {
-					break;
-				}
-			}
+			const Run here = next ? *next : run_of(first, count, lo, hi);
+			next.reset();
+			const std::size_t last = here.last;
 			if (last == first) {
 				Batch out(found_);
 				item(file_, first, out);
 				out.flush();
 				++first;
 				continue;
+			}
+			FileView view = file_.view(lo(first), here.bytes);
+			if (view.end() - lo(first) < here.bytes) {
+				// The view came from a read ahead for another view.
+				view = file_.view(lo(first), here.bytes);
 			}
 			const std::size_t grain = std::max(kItemGrain, ((last - first) / want) + 1);
 			Split starts = split;
@@ -552,7 +592,14 @@ private:
 						item(view, i, out);
 					}
 				},
-				last < count ? lo(last) : kNowhere);
+				[&] {
+					if (last < count) {
+						next = run_of(last, count, lo, hi);
+						if (next->last != last) {
+							read_ahead(lo(last), next->bytes);
+						}
+					}
+				});
 			first = last;
 		}
 	}
@@ -562,7 +609,7 @@ private:
 		const std::span<const std::uint64_t> places = image_.relocated;
 		each(
 			places.size(), [&](std::size_t i) { return places[i]; },
-			[&](std::size_t i, const FileView &) { return places[i] + 8; },
+			[&](std::size_t i) { return places[i] + 8; },
 			[&](std::size_t i, const FileView &) { return places[i] - places[i - 1] >= 8; },
 			[&](auto &src, std::size_t i, Batch &out) {
 				absolute(src, out, places[i], 8, Kind::kAbs64, bias);
@@ -680,7 +727,7 @@ private:
 		const std::uint64_t pdata = image_.pdata.offset;
 		each(
 			pdata_starts, [&](std::size_t e) { return pdata + (std::uint64_t{12} * e); },
-			[&](std::size_t e, const FileView &) { return pdata + (std::uint64_t{12} * e) + 4; }, kAnywhere,
+			[&](std::size_t e) { return pdata + (std::uint64_t{12} * e) + 4; }, kAnywhere,
 			[&](auto &src, std::size_t e, Batch &) {
 				starts[e] =
 					to_offset(image_, src.le(pdata + (std::uint64_t{12} * e), 4)).value_or(kNowhere);
@@ -698,11 +745,11 @@ private:
 	}
 
 	// Sweeps from pos to the earlier of the section's end and where an instruction could run past the view, and
-	// returns where it stopped, while the next view is read: within kMaxRead bytes of this one's end, or at after
-	// when this one reaches the section's end. The sweep restarts at every function start, so the code between two
-	// of them is a piece of its own; a long run without one is cut at guesses.
+	// returns where it stopped, while the next view is read: within kMaxRead bytes of this one's end, or the code
+	// section after, if any, when this one reaches the section's end. The sweep restarts at every function start, so
+	// the code between two of them is a piece of its own; a long run without one is cut at guesses.
 	std::uint64_t sweep(const FileView &view, const Section &s, std::span<const std::uint64_t> starts,
-			    std::uint64_t pos, std::uint64_t after)
+			    std::uint64_t pos, const Section *after)
 	{
 		const std::uint64_t stop = std::min(s.offset + s.size, view.end());
 		const std::size_t want = pieces_wanted();
@@ -750,7 +797,14 @@ private:
 					reached = end;
 				}
 			},
-			stop < s.offset + s.size ? stop - ExeFile::kMaxRead : after);
+			[&] {
+				if (stop < s.offset + s.size) {
+					const std::uint64_t ahead = stop - ExeFile::kMaxRead;
+					read_ahead(ahead, s.offset + s.size - ahead);
+				} else if (after != nullptr) {
+					read_ahead(after->offset, after->size);
+				}
+			});
 		return reached;
 	}
 
