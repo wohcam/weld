@@ -1,0 +1,109 @@
+"""Builds the executables in exe/: one small C program as a PE32+ x86-64 file, an ELF64 PIE and a fixed-address ELF64
+file, each with edited versions, for the round-trip tests of executable-aware patches.
+
+usage: make_exe_cases.py <clang>
+clang must have lld beside it (Visual Studio's or LLVM's). Run with Python 3.12 or newer.
+
+Each program has calls between functions, a switch per function, RIP-relative data, a function pointer table, a
+string pointer table and unwind data. A function's body depends only on its id, so each edit leaves the rest of the
+program as it was: shifted (a function placed first moves every other), inserted and removed functions, edited bodies,
+moved sections (a read-only array added before the later sections), all of these at once, and for the PIE the same
+program linked with a page-aligned code segment."""
+
+import random
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+OUT = HERE / "exe"
+FUNCTIONS = 32
+GLOBALS = 128
+WORDS = 256
+
+
+def function(i, calls, salt=0):
+    r = random.Random(i * 7919 + salt)
+    a, b, c, d, m = (r.randrange(1, 1 << 16) for _ in range(5))
+    lines = [f"__attribute__((noinline)) int f{i}(int x) {{", f"  int r = x * {a} + {b};",
+             f"  switch ((x + {c}) & 7) {{"]
+    for case in range(7):
+        match r.randrange(5):
+            case 0:
+                lines.append(f"  case {case}: r += g[{r.randrange(GLOBALS)}]; break;")
+            case 1:
+                lines.append(f"  case {case}: r ^= f{r.choice(calls)}(r); break;")
+            case 2:
+                lines.append(f"  case {case}: r -= tbl[{r.randrange(64)}](x); break;")
+            case 3:
+                lines.append(f"  case {case}: r += names[{r.randrange(32)}][{r.randrange(4)}]; break;")
+            case _:
+                lines.append(f"  case {case}: g[{r.randrange(GLOBALS)}] = r; r += data[{r.randrange(WORDS)}]; break;")
+    lines += [f"  default: r += {d};", "  }", f"  if (r & {m}) r += f{r.choice(calls)}(x - 1);",
+              f"  return r + data[{r.randrange(WORDS)}];", "}"]
+    return "\n".join(lines)
+
+
+def program(ids, edited=(), pad=0, extra=0):
+    """ids: the functions in order; edited: ids whose bodies change; pad: stores in a function placed first; extra:
+    words of a read-only array placed before the other read-only data."""
+    out = ["typedef int (*fn)(int);"]
+    out += [f"int f{i}(int x);" for i in ids]
+    out.append(f"int g[{GLOBALS}] = {{" + ",".join(str((k * 37) % 1000) for k in range(GLOBALS)) + "};")
+    if extra:
+        out.append(f"const int extra[{extra}] = {{" + ",".join(str(k) for k in range(extra)) + "};")
+    out.append(f"const int data[{WORDS}] = {{" + ",".join(str((k * 101) % 9973) for k in range(WORDS)) + "};")
+    r = random.Random(1)
+    out.append("fn const tbl[64] = {" + ",".join(f"f{ids[r.randrange(len(ids))]}" for _ in range(64)) + "};")
+    out.append("const char *const names[32] = {" + ",".join(f'"name{k:04d}"' for k in range(32)) + "};")
+    if pad:
+        out.append("volatile int sink;")
+        out.append("__attribute__((noinline)) void pad(void) {" + "".join(f" sink = {k};" for k in range(pad)) + " }")
+    out += [function(i, ids, salt=1 if i in edited else 0) for i in ids]
+    out.append("volatile int out;")
+    out.append("void start(void) { int s = 0; for (int k = 0; k < 64; ++k) s += tbl[k](k);" +
+               (" s += extra[s & 7];" if extra else "") + (" pad();" if pad else "") + " out = s; }")
+    return "\n".join(out) + "\n"
+
+
+def build(clang, source, kind, path, work):
+    c = work / (path.name + ".c")
+    c.write_text(source)
+    common = ["-O2", "-fno-stack-protector", "-ffreestanding", "-fno-builtin", "-funwind-tables", "-w", "-fuse-ld=lld",
+              "-nostdlib"]
+    elf = ["--target=x86_64-unknown-linux-gnu", *common]
+    args = {
+        "pe": ["--target=x86_64-pc-windows-msvc", *common,
+               "-Wl,/entry:start,/subsystem:console,/dynamicbase,/nodefaultlib,/Brepro"],
+        "elf-pie": [*elf, "-fPIE", "-Wl,-pie,--no-dynamic-linker,--eh-frame-hdr,-e,start"],
+        "elf-pie-separate": [*elf, "-fPIE", "-Wl,-pie,--no-dynamic-linker,--eh-frame-hdr,-e,start,-z,separate-code"],
+        "elf-exec": [*elf, "-fno-pie", "-no-pie", "-static", "-Wl,--eh-frame-hdr,-e,start"],
+    }[kind]
+    subprocess.run([clang, *args, "-o", path, c], check=True)
+
+
+def main():
+    clang = sys.argv[1]
+    base = list(range(FUNCTIONS))
+    middle = base[14:16]
+    edits = {
+        "base": dict(ids=base),
+        "shifted": dict(ids=base, pad=150),
+        "inserted": dict(ids=base[:16] + [1000, 1001] + base[16:]),
+        "removed": dict(ids=[i for i in base if i not in middle]),
+        "edited": dict(ids=base, edited=set(base[::6])),
+        "moved": dict(ids=base, extra=1024),
+        "mixed": dict(ids=[1000] + [i for i in base if i not in middle], edited=set(base[::7]), pad=60, extra=512),
+    }
+    OUT.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder)
+        for kind, suffix in (("pe", ".exe"), ("elf-pie", ".elf"), ("elf-exec", ".elf")):
+            for name, edit in edits.items():
+                build(clang, program(**edit), kind, OUT / f"{kind}-{name}{suffix}", work)
+        build(clang, program(ids=base), "elf-pie-separate", OUT / "elf-pie-separate-code.elf", work)
+
+
+if __name__ == "__main__":
+    main()
