@@ -35,13 +35,12 @@ std::uint64_t sign_extend32(std::uint64_t v) noexcept
 
 void encode_map(std::span<const Block> map, std::vector<std::byte> &out)
 {
-	std::uint64_t end = 0;
+	std::uint64_t start = 0;
 	std::uint64_t moved = 0;
 	for (const Block &b : map) {
-		put_uleb(out, b.old_address - end);
-		put_uleb(out, b.size);
+		put_uleb(out, b.old_address - start);
 		put_uleb(out, zigzag(static_cast<std::int64_t>(shift(b) - moved)));
-		end = b.old_address + b.size;
+		start = b.old_address;
 		moved = shift(b);
 	}
 }
@@ -134,15 +133,9 @@ std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> n
 			count += targets[end].count;
 			++end;
 		}
-		if (count >= kMinBlockVotes) {
+		if (count >= kMinBlockVotes && (out.empty() || shift(out.back()) != moved)) {
 			const std::uint64_t first = targets[run].old_target;
-			const std::uint64_t last = targets[end - 1].old_target;
-			if (!out.empty() && shift(out.back()) == moved) {
-				out.back().size = last - out.back().old_address + 1;
-			} else {
-				out.push_back(
-					{.old_address = first, .new_address = first + moved, .size = last - first + 1});
-			}
+			out.push_back({.old_address = first, .new_address = first + moved});
 		}
 		run = end;
 	}

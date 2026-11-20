@@ -1,7 +1,7 @@
 // Writes an executable-aware patch for a given address map, then applies it through a reader and with old in
 // memory, checks the output and counts what each apply allocates against the patch's memory figure.
 // usage: weld_exe_patch <old> <new> <map> <patch> [threads]
-// The map is little-endian int64 triples (old address, new address, size).
+// The map is little-endian int64 pairs (old address, new address).
 
 #include "exe_image.hpp"
 #include "exe_predict.hpp"
@@ -140,12 +140,11 @@ int run(int argc, char **argv)
 	}
 	const std::vector<std::byte> old_file = read_file(argv[1]);
 	const std::vector<std::byte> new_file = read_file(argv[2]);
-	const std::vector<std::byte> triples = read_file(argv[3]);
+	const std::vector<std::byte> pairs = read_file(argv[3]);
 	std::vector<weld::detail::Block> map;
-	for (std::size_t i = 0; i + 24 <= triples.size(); i += 24) {
-		map.push_back({.old_address = weld::detail::load_le(triples, i, 8),
-			       .new_address = weld::detail::load_le(triples, i + 8, 8),
-			       .size = weld::detail::load_le(triples, i + 16, 8)});
+	for (std::size_t i = 0; i + 16 <= pairs.size(); i += 16) {
+		map.push_back({.old_address = weld::detail::load_le(pairs, i, 8),
+			       .new_address = weld::detail::load_le(pairs, i + 8, 8)});
 	}
 	const int threads = argc == 6 ? std::stoi(argv[5]) : 0;
 	const auto patch = weld::detail::diff_executable(old_file, new_file, map, {.threads = threads});

@@ -48,8 +48,8 @@ Bytes read_seed(std::string_view name)
 }
 
 // Addresses up to 0x2000 move by 0x10 and those above by 0x30, which changes every kind of field in the seeds.
-constexpr std::array<Block, 2> kMap = {{{.old_address = 0, .new_address = 0x10, .size = 0x2000},
-					{.old_address = 0x400000, .new_address = 0x400030, .size = 0x10000}}};
+constexpr std::array<Block, 2> kMap = {
+	{{.old_address = 0, .new_address = 0x10}, {.old_address = 0x400000, .new_address = 0x400030}}};
 
 struct Pair {
 	Bytes old_data;
@@ -251,7 +251,7 @@ TEST(ExeApply, HeaderValuesOutOfRangeAreInvalid)
 	header.exe.format = 3;
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kInvalidPatch);
 	header = original;
-	header.exe.map_blocks = (header.exe.map_size / 3) + 1;
+	header.exe.map_blocks = (header.exe.map_size / 2) + 1;
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kInvalidPatch);
 	header = original;
 	header.exe.overlay_fields = (header.old_size / 4) + 1;
@@ -279,12 +279,11 @@ TEST(ExeApply, MalformedMapsAreInvalid)
 	// A block more than the bytes hold, and bytes left over after the blocks.
 	EXPECT_EQ(invalid(map, kMap.size() + 1), ErrorCode::kInvalidPatch);
 	EXPECT_EQ(invalid(map, kMap.size() - 1), ErrorCode::kInvalidPatch);
-	// A block of size 0, one that ends past 2^64, one that starts past it, and an overlong value.
-	EXPECT_EQ(invalid(map_bytes({0, 0, 0}), 1), ErrorCode::kInvalidPatch);
-	EXPECT_EQ(invalid(map_bytes({kMax - 1, 3, 0}), 1), ErrorCode::kInvalidPatch);
-	EXPECT_EQ(invalid(map_bytes({kMax - 9, 5, 0, 10, 1, 0}), 2), ErrorCode::kInvalidPatch);
-	EXPECT_EQ(invalid(map_bytes({kMax - 1, 2, 0, 0, 1, 0}), 2), ErrorCode::kInvalidPatch);
-	Bytes overlong = map_bytes({0, 1});
+	// A block that starts where the one before it does, one that starts past 2^64 - 1, and an overlong value.
+	EXPECT_EQ(invalid(map_bytes({5, 0, 0, 1}), 2), ErrorCode::kInvalidPatch);
+	EXPECT_EQ(invalid(map_bytes({kMax, 0, 1, 0}), 2), ErrorCode::kInvalidPatch);
+	EXPECT_EQ(invalid(map_bytes({kMax - 9, 0, 10, 0}), 2), ErrorCode::kInvalidPatch);
+	Bytes overlong = map_bytes({0});
 	overlong.insert(overlong.end(), {std::byte{0x80}, std::byte{0x00}});
 	EXPECT_EQ(invalid(overlong, 1), ErrorCode::kInvalidPatch);
 	// The body ends inside the map.
@@ -337,9 +336,10 @@ TEST(ExeApply, AnotherValidMapFailsTheNewHash)
 	Header header = header_of(pair.patch);
 	header.exe.overlay_fields = header.old_size / 4;
 	const Bytes roomy = with_header(pair.patch, header);
-	const std::array<std::pair<Bytes, std::uint64_t>, 3> maps = {{{map_bytes({0, 1, 2}), 1},
-								      {map_bytes({kMax - 9, 10, 77}), 1},
-								      {map_bytes({0x1000, 5, 1, 3, 1, 9}), 2}}};
+	const std::array<std::pair<Bytes, std::uint64_t>, 4> maps = {{{map_bytes({0, 2}), 1},
+								      {map_bytes({kMax, 77}), 1},
+								      {map_bytes({kMax - 9, 0, 9, 1}), 2},
+								      {map_bytes({0x1000, 1, 3, 9}), 2}}};
 	for (const auto &[map, blocks] : maps) {
 		EXPECT_EQ(apply_everywhere(pair.old_data, with_map(roomy, map, blocks), pair.new_data),
 			  ErrorCode::kNewMismatch);
@@ -386,7 +386,7 @@ TEST(ExeApply, TheMemoryFigureHoldsTheFinder)
 	Header header = header_of(pair.patch);
 	const std::uint64_t memory = weld::inspect(pair.patch)->memory;
 	header.flags = 0;
-	EXPECT_EQ(memory, weld::detail::memory_needed(header) + (header.exe.map_blocks * 24) +
+	EXPECT_EQ(memory, weld::detail::memory_needed(header) + (header.exe.map_blocks * 16) +
 				  (header.exe.overlay_fields * 16) + (header.exe.table_entries * 8) +
 				  weld::detail::finder_extra(header));
 	EXPECT_EQ(apply_everywhere(pair.old_data, pair.patch, pair.new_data, {.memory_limit = memory - 1}),
@@ -429,9 +429,9 @@ TEST(ExeApply, EveryTruncationAndBitFlipFailsOrRebuilds)
 
 // Uneven shifts cost the general patch more than kMap's, enough for the differ to keep an executable-aware patch
 // of pe/tables although the map's frame costs about 13 bytes.
-constexpr std::array<Block, 3> kUnevenMap = {{{.old_address = 0, .new_address = 0x10, .size = 0x1800},
-					      {.old_address = 0x1800, .new_address = 0x1923, .size = 0x1000},
-					      {.old_address = 0x400000, .new_address = 0x403456, .size = 0x10000}}};
+constexpr std::array<Block, 3> kUnevenMap = {{{.old_address = 0, .new_address = 0x10},
+					      {.old_address = 0x1800, .new_address = 0x1923},
+					      {.old_address = 0x400000, .new_address = 0x403456}}};
 
 // old as kUnevenMap predicts it, with a few edits.
 Bytes predicted_new(const Bytes &old_data, std::uint32_t seed)

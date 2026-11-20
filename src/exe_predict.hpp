@@ -20,51 +20,38 @@ import std;
 
 namespace weld::detail {
 
-// Old addresses [old_address, old_address + size) move to [new_address, new_address + size).
+// Old addresses from old_address up to the next block's start move by new_address - old_address.
 struct Block {
 	std::uint64_t old_address = 0;
 	std::uint64_t new_address = 0;
-	std::uint64_t size = 0;
 
 	friend bool operator==(const Block &, const Block &) = default;
 };
 
-// Appends the map as a patch holds it: per block, the gap from the previous block's end (from 0 before the first),
-// the size, and the change of new - old from the previous block's (from 0), as uleb, uleb and sleb.
+// Appends the map as a patch holds it: per block, the gap from the previous block's start (from 0 before the
+// first) and the change of new - old from the previous block's (from 0), as uleb and sleb.
 void encode_map(std::span<const Block> map, std::vector<std::byte> &out);
 
 // Reads a patch's map one block at a time.
 class MapDecoder {
 public:
 	// The next block, its bytes taken from next, a callable returning std::optional<std::byte>. No value when a
-	// value is malformed or missing, the size is 0, or the block would end past 2^64.
+	// value is malformed or missing, or the block would start at or before the block before it, or at 2^64.
 	template<class Next> std::optional<Block> next(const Next &next) noexcept
 	{
-		constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
 		const std::optional<std::uint64_t> gap = get_uleb(next);
-		const std::optional<std::uint64_t> size = gap ? get_uleb(next) : std::nullopt;
-		const std::optional<std::uint64_t> change = size ? get_uleb(next) : std::nullopt;
-		if (!change || *size == 0) {
+		const std::optional<std::uint64_t> change = gap ? get_uleb(next) : std::nullopt;
+		if (!change || (started_ && (*gap == 0 || *gap > std::numeric_limits<std::uint64_t>::max() - start_))) {
 			return std::nullopt;
 		}
-		std::uint64_t start = *gap;
-		if (started_) {
-			if (last_ == kMax || *gap > kMax - (last_ + 1)) {
-				return std::nullopt;
-			}
-			start = last_ + 1 + *gap;
-		}
-		if (*size - 1 > kMax - start) {
-			return std::nullopt;
-		}
+		start_ = started_ ? start_ + *gap : *gap;
 		started_ = true;
-		last_ = start + (*size - 1);
 		shift_ += static_cast<std::uint64_t>(unzigzag(*change));
-		return Block{.old_address = start, .new_address = start + shift_, .size = *size};
+		return Block{.old_address = start_, .new_address = start_ + shift_};
 	}
 
 private:
-	std::uint64_t last_ = 0;
+	std::uint64_t start_ = 0;
 	std::uint64_t shift_ = 0;
 	bool started_ = false;
 };
@@ -75,8 +62,8 @@ std::vector<Copy> entry_copies(std::span<const Copy> copies, std::uint64_t chunk
 // The differ's address map. Inside each copy, a reference field of old and the bytes at the same place in new, read
 // as the same kind of field, name an old and a new target. Each old target moves to the new target named most often
 // (the lower on a tie), and old targets in a row that move by the same amount form one block; a block whose targets
-// are named fewer than twice in all is left out. old_refs is in location order. The blocks are sorted and do not
-// overlap.
+// are named fewer than twice in all is left out, and so is one that moves as the block before it. old_refs is in
+// location order. The blocks are sorted by their starts.
 std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> new_file,
 			    std::span<const Reference> old_refs, std::span<const Copy> copies);
 

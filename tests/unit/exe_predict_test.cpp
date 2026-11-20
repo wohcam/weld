@@ -57,8 +57,8 @@ TEST(ExePredict, EntryCopiesAreCutAtChunkBoundaries)
 
 TEST(ExePredict, ProjectMovesAGapAsTheBlockBeforeIt)
 {
-	const std::vector<Block> map = {{.old_address = 100, .new_address = 110, .size = 10},
-					{.old_address = 200, .new_address = 150, .size = 5}};
+	const std::vector<Block> map = {{.old_address = 100, .new_address = 110},
+					{.old_address = 200, .new_address = 150}};
 	EXPECT_EQ(weld::detail::project({}, 42), 42U);
 	EXPECT_EQ(weld::detail::project(map, 0), 10U);
 	EXPECT_EQ(weld::detail::project(map, 105), 115U);
@@ -110,9 +110,20 @@ TEST_F(Votes, KeepsRunsNamedTwiceAndTheLowerTargetOnATie)
 	field(0x14, 0x4000, 0x4008);
 	field(0x18, 0x4000, 0x4004);
 	field(0x1C, 0x4000, 0x4004);
-	const std::vector<Block> expected = {{.old_address = 0x2000, .new_address = 0x2010, .size = 5},
-					     {.old_address = 0x4000, .new_address = 0x4004, .size = 1}};
+	const std::vector<Block> expected = {{.old_address = 0x2000, .new_address = 0x2010},
+					     {.old_address = 0x4000, .new_address = 0x4004}};
 	EXPECT_EQ(map(), expected);
+}
+
+TEST_F(Votes, LeavesOutABlockThatMovesAsTheOneBeforeIt)
+{
+	field(0x00, 0x2000, 0x2010);
+	field(0x04, 0x2000, 0x2010);
+	// Named once and left out; the run after it then moves as the first block and adds nothing.
+	field(0x08, 0x3000, 0x3100);
+	field(0x0C, 0x4000, 0x4010);
+	field(0x10, 0x4000, 0x4010);
+	EXPECT_EQ(map(), (std::vector<Block>{{.old_address = 0x2000, .new_address = 0x2010}}));
 }
 
 TEST_F(Votes, IgnoresFieldsOutsideACopyAndInvalidTargets)
@@ -121,7 +132,7 @@ TEST_F(Votes, IgnoresFieldsOutsideACopyAndInvalidTargets)
 	field(0x04, 0x2000, 0x2010);
 	// Its new target lies outside the image.
 	field(0x08, 0x2000, 0x20000);
-	EXPECT_EQ(map(), (std::vector<Block>{{.old_address = 0x2000, .new_address = 0x2010, .size = 1}}));
+	EXPECT_EQ(map(), (std::vector<Block>{{.old_address = 0x2000, .new_address = 0x2010}}));
 	const std::vector<Copy> part = {{.new_pos = 0, .old_pos = 0, .length = 6}};
 	EXPECT_TRUE(weld::detail::vote_map(image_, new_file_, refs_, part).empty());
 }
@@ -142,7 +153,7 @@ TEST(ExePredict, AUniformShiftMovesTheAbsoluteFields)
 	const Bytes old = read_seed("pe/tables");
 	const auto image = weld::detail::parse_image(old);
 	ASSERT_TRUE(image);
-	const std::vector<Block> map = {{.old_address = 0, .new_address = 0x10, .size = image->image_size}};
+	const std::vector<Block> map = {{.old_address = 0, .new_address = 0x10}};
 	const std::vector<OverlayField> overlay = weld::detail::predict(*image, old, map);
 	const std::vector<Reference> refs = weld::detail::find_references(*image, old);
 	std::vector<std::uint64_t> absolute;
@@ -165,7 +176,7 @@ TEST(ExePredict, StopsAtTheHeadersFieldCount)
 	const Bytes old = read_seed("pe/tables");
 	const auto image = weld::detail::parse_image(old);
 	ASSERT_TRUE(image);
-	const std::vector<Block> map = {{.old_address = 0, .new_address = 0x10, .size = image->image_size}};
+	const std::vector<Block> map = {{.old_address = 0, .new_address = 0x10}};
 	const std::size_t fields = weld::detail::predict(*image, old, map).size();
 	ASSERT_GT(fields, 0U);
 	for (const std::size_t limit : {fields, fields - 1}) {

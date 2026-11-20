@@ -41,10 +41,10 @@ inline constexpr std::size_t kHeaderBufferSize = 256;
 // flags bit 0: the patch is executable-aware and its header ends with the exe group.
 inline constexpr std::uint64_t kExecutableAware = 1;
 inline constexpr std::uint64_t kExeRules = 1;
-// A map block is three LEB128 values.
-inline constexpr std::uint64_t kMinMapBlock = 3;
+// A map block is two LEB128 values.
+inline constexpr std::uint64_t kMinMapBlock = 2;
 // What the applier holds per map block, per overlay field and per table unit.
-inline constexpr std::uint64_t kMapBlockBytes = 24;
+inline constexpr std::uint64_t kMapBlockBytes = 16;
 inline constexpr std::uint64_t kOverlayFieldBytes = 16;
 inline constexpr std::uint64_t kTableUnitBytes = 8;
 // The finder reads old through a window of this size when old is not in memory.

@@ -160,8 +160,8 @@ Bytes read_seed(const char *name)
 // or in memory.
 TEST(ApplyMemory, ExecutableAwareAllocationsStayWithinTheHeader)
 {
-	const std::vector<weld::detail::Block> map = {{.old_address = 0, .new_address = 0x10, .size = 0x2000},
-						      {.old_address = 0x400000, .new_address = 0x400030, .size = 0x10}};
+	const std::vector<weld::detail::Block> map = {{.old_address = 0, .new_address = 0x10},
+						      {.old_address = 0x400000, .new_address = 0x400030}};
 	for (const char *seed : {"pe/tables", "elf/pie", "elf/exec", "elf/nobits"}) {
 		const Bytes old_data = read_seed(seed);
 		const Bytes new_data = weld_test::mutate(old_data, 3, 4);

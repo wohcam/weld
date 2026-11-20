@@ -13,7 +13,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SEEDS = ["pe/tables", "elf/pie", "elf/exec", "elf/nobits"]
 # Addresses up to 0x2000 move by 0x10 and those from 0x400000 by 0x30: every kind of field in the seeds changes.
-MAP = [(0, 0x10, 0x2000), (0x400000, 0x400030, 0x10000)]
+MAP = [(0, 0x10), (0x400000, 0x400030)]
 
 
 def framed(flags, old, rest):
@@ -25,7 +25,7 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
         map_path = work / "map"
-        map_path.write_bytes(b"".join(struct.pack("<3q", *block) for block in MAP))
+        map_path.write_bytes(b"".join(struct.pack("<2q", *block) for block in MAP))
         for seed in SEEDS:
             old_path = HERE / "corpus" / seed
             predicted = work / "predicted"

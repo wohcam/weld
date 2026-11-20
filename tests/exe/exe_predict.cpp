@@ -1,8 +1,8 @@
 // Builds weld's vote map from a differ's copies, and writes old' as the overlay predicts it.
 // usage: weld_exe_predict map <old> <new> <copies> <map>
 //        weld_exe_predict apply <old> <map> <old'>
-// Copies and maps are little-endian int64 triples: (new offset, old offset, size), already cut at chunk boundaries,
-// and (old address, new address, size).
+// Copies are little-endian int64 triples (new offset, old offset, size), already cut at chunk boundaries; maps are
+// pairs (old address, new address).
 
 #include "exe_image.hpp"
 #include "exe_predict.hpp"
@@ -43,13 +43,13 @@ void write_file(const char *path, const std::vector<std::byte> &bytes)
 	}
 }
 
-std::vector<std::array<std::uint64_t, 3>> read_triples(const char *path)
+template<std::size_t N> std::vector<std::array<std::uint64_t, N>> read_records(const char *path)
 {
 	const std::vector<std::byte> bytes = read_file(path);
-	std::vector<std::array<std::uint64_t, 3>> out(bytes.size() / 24);
+	std::vector<std::array<std::uint64_t, N>> out(bytes.size() / (8 * N));
 	for (std::size_t i = 0; i < out.size(); ++i) {
-		for (std::size_t k = 0; k < 3; ++k) {
-			out[i][k] = weld::detail::load_le(bytes, (24 * i) + (8 * k), 8);
+		for (std::size_t k = 0; k < N; ++k) {
+			out[i][k] = weld::detail::load_le(bytes, (8 * N * i) + (8 * k), 8);
 		}
 	}
 	return out;
@@ -66,14 +66,14 @@ int make_map(char **argv)
 		return 1;
 	}
 	std::vector<weld::detail::Copy> copies;
-	for (const auto &t : read_triples(argv[4])) {
+	for (const auto &t : read_records<3>(argv[4])) {
 		copies.push_back({.new_pos = t[0], .old_pos = t[1], .length = t[2]});
 	}
 	const std::vector<weld::detail::Block> map = weld::detail::vote_map(
 		*new_image, new_file, weld::detail::find_references(*old_image, old_file), copies);
 	std::vector<std::byte> bytes;
 	for (const weld::detail::Block &b : map) {
-		for (const std::uint64_t v : {b.old_address, b.new_address, b.size}) {
+		for (const std::uint64_t v : {b.old_address, b.new_address}) {
 			for (unsigned i = 0; i < 8; ++i) {
 				bytes.push_back(static_cast<std::byte>((v >> (8U * i)) & 0xFFU));
 			}
@@ -93,8 +93,8 @@ int apply(char **argv)
 		return 1;
 	}
 	std::vector<weld::detail::Block> map;
-	for (const auto &t : read_triples(argv[3])) {
-		map.push_back({.old_address = t[0], .new_address = t[1], .size = t[2]});
+	for (const auto &t : read_records<2>(argv[3])) {
+		map.push_back({.old_address = t[0], .new_address = t[1]});
 	}
 	const std::vector<weld::detail::OverlayField> overlay = weld::detail::predict(*image, old_file, map);
 	weld::detail::apply_overlay(overlay, 0, old_file);

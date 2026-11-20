@@ -47,7 +47,7 @@ body   = map_frame? frame
 | `exe_rules` | uleb | 1: the rules the new file is produced with (appendix "Executable rules 1") |
 | `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: old is an ELF64 x86-64 file |
 | `map_size` | uleb | Bytes of `map` |
-| `map_blocks` | uleb | Blocks in `map`; at most `map_size / 3` |
+| `map_blocks` | uleb | Blocks in `map`; at most `map_size / 2` |
 | `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size / 4` |
 | `table_entries` | uleb | 8-byte units of memory the rules hold for old's headers and tables, counted as the appendix says |
 
@@ -70,7 +70,7 @@ in order. When `new_size` is 0 there are no chunks.
 map_frame = map
 frame     = chunk*
 map       = block*
-block     = gap size shift_change
+block     = gap shift_change
 chunk     = new_length control_length runs_length others_length control runs others literals
 control   = entry*
 entry     = old_delta copy_length literal_length
@@ -91,13 +91,12 @@ run       = zero_count other_count
 | `other_count` | uleb | Copied bytes whose difference is the next byte of `others` |
 | `others` | `others_length` bytes | Differences that are not covered by a `zero_count` |
 | `literals` | bytes | The rest of the chunk: `new_length` minus the sum of all `copy_length` |
-| `gap` | uleb | Old addresses from the end of the block before (from 0 before the first block) to this block's start |
-| `size` | uleb | Addresses the block covers; at least 1 |
+| `gap` | uleb | Old addresses from the start of the block before (from 0 before the first block) to this block's start |
 | `shift_change` | sleb | This block's shift minus the shift of the block before (minus 0 before the first block) |
 
-`map` holds exactly `map_blocks` blocks in exactly `map_size` bytes. The blocks are in address
-order and do not overlap; none ends past 2^64. A block moves old addresses from its start to its
-end by its shift, new address minus old address modulo 2^64.
+`map` holds exactly `map_blocks` blocks in exactly `map_size` bytes. Every block after the first
+starts after the block before it, so its `gap` is at least 1, and the gaps add up to less than
+2^64. A block's shift is new address minus old address modulo 2^64.
 
 The rules for a chunk:
 
@@ -144,10 +143,11 @@ An applier treats each of these as an error and stops: a field that is not a val
 a header value out of its range; an `old_size` that is not the old file's size; an `old_hash` that
 does not match the old file, when it checks the old file; a frame without a checksum, with a
 larger window, or that zstd rejects; a map that does not hold `map_blocks` blocks in `map_size`
-bytes, with a block of size 0 or one that ends past 2^64; a map frame that holds more or less than
-`map_size` bytes; an old file that the rules cannot work old' out of within the header's counts; a
-chunk, entry or run that breaks a rule above; decompressed content after the last chunk or patch
-bytes after the last frame; a patch that ends early; and a `new_hash` that does not match.
+bytes, with a `gap` of 0 after the first block, or with gaps that add up to 2^64 or more; a map
+frame that holds more or less than `map_size` bytes; an old file that the rules cannot work old'
+out of within the header's counts; a chunk, entry or run that breaks a rule above; decompressed
+content after the last chunk or patch bytes after the last frame; a patch that ends early; and a
+`new_hash` that does not match.
 `old_hash` is the hash of the old file itself, not of old'. It never writes more than `new_size`
 bytes. On any error, what it wrote is to be discarded.
 
@@ -162,7 +162,7 @@ file in old order before it writes the chunk, so it also holds the old bytes the
 entry (one per 3 bytes of `control_size`). It adds `ZSTD_estimateDStreamSize(2^window_log)`,
 twice `chunk_size`, `control_size`, `runs_size`, `36 * (control_size / 3 + 1)`, a 64 KiB patch
 buffer, the 1 MiB window, a 1 MiB output buffer and 4 KiB for starting the threads that decompress
-ahead of the copies and write behind them. For an executable-aware patch it adds 24 bytes per map
+ahead of the copies and write behind them. For an executable-aware patch it adds 16 bytes per map
 block, 16 bytes per overlay field and 8 bytes per unit of `table_entries`; while it works old' out
 it also holds one bit per byte of old and a 1 MiB window it reads old through, in the chunk and
 source buffers it does not use yet, and adds only what does not fit in them: `ceil(old_size / 8)`
