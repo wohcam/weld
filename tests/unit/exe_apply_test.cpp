@@ -13,7 +13,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -98,28 +97,48 @@ Bytes with_header(const Bytes &patch, const Header &header)
 	return result;
 }
 
-// The patch with its map replaced by map, which the header then states holds blocks blocks.
-Bytes with_map(const Bytes &patch, const Bytes &map, std::uint64_t blocks)
+// content as one zstd frame. A window_log leaves the content's size out of the frame header, which then states
+// that window.
+Bytes frame_of(const Bytes &content, bool checksum = true, int window_log = 0)
+{
+	Bytes frame(ZSTD_compressBound(content.size()) + ZSTD_CStreamOutSize());
+	ZSTD_CCtx *context = ZSTD_createCCtx();
+	ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, checksum ? 1 : 0);
+	ZSTD_inBuffer in{content.data(), content.size(), 0};
+	ZSTD_outBuffer out{frame.data(), frame.size(), 0};
+	if (window_log != 0) {
+		ZSTD_CCtx_setParameter(context, ZSTD_c_windowLog, window_log);
+		ZSTD_compressStream2(context, &out, &in, ZSTD_e_continue);
+	}
+	EXPECT_EQ(ZSTD_compressStream2(context, &out, &in, ZSTD_e_end), 0U);
+	ZSTD_freeCCtx(context);
+	frame.resize(out.pos);
+	return frame;
+}
+
+std::size_t map_frame_size(const Bytes &patch)
 {
 	const std::size_t at = header_size(patch);
-	const std::span<const std::byte> frame = std::span(patch).subspan(at);
-	Bytes content(static_cast<std::size_t>(ZSTD_getFrameContentSize(frame.data(), frame.size())));
-	EXPECT_EQ(ZSTD_decompress(content.data(), content.size(), frame.data(), frame.size()), content.size());
+	return ZSTD_findFrameCompressedSize(patch.data() + at, patch.size() - at);
+}
+
+// The patch with its map frame replaced by frame, whose first map_size bytes the header then states hold blocks
+// blocks.
+Bytes with_map_frame(const Bytes &patch, const Bytes &frame, std::uint64_t map_size, std::uint64_t blocks)
+{
+	const std::size_t chunks = header_size(patch) + map_frame_size(patch);
 	Header header = header_of(patch);
-	content.erase(content.begin(), content.begin() + static_cast<std::ptrdiff_t>(header.exe.map_size));
-	content.insert(content.begin(), map.begin(), map.end());
-	Bytes compressed(ZSTD_compressBound(content.size()));
-	ZSTD_CCtx *context = ZSTD_createCCtx();
-	ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, 1);
-	compressed.resize(
-		ZSTD_compress2(context, compressed.data(), compressed.size(), content.data(), content.size()));
-	ZSTD_freeCCtx(context);
-	header.exe.map_size = map.size();
+	header.exe.map_size = map_size;
 	header.exe.map_blocks = blocks;
-	header.window_log = std::max(header.window_log, static_cast<std::uint64_t>(std::bit_width(content.size())));
 	Bytes result = weld::detail::encode_header(header);
-	result.insert(result.end(), compressed.begin(), compressed.end());
+	result.insert(result.end(), frame.begin(), frame.end());
+	result.insert(result.end(), patch.begin() + static_cast<std::ptrdiff_t>(chunks), patch.end());
 	return result;
+}
+
+Bytes with_map(const Bytes &patch, const Bytes &map, std::uint64_t blocks)
+{
+	return with_map_frame(patch, frame_of(map), map.size(), blocks);
 }
 
 Bytes map_bytes(std::initializer_list<std::uint64_t> values)
@@ -275,6 +294,42 @@ TEST(ExeApply, MalformedMapsAreInvalid)
 		  ErrorCode::kInvalidPatch);
 }
 
+TEST(ExeApply, TheMapHasAFrameOfItsOwn)
+{
+	const Pair pair = make_pair("elf/exec");
+	const Header header = header_of(pair.patch);
+	Bytes map;
+	weld::detail::encode_map(kMap, map);
+	const auto result = [&](const Bytes &patch) {
+		return apply_everywhere(pair.old_data, patch, pair.new_data);
+	};
+	const auto with_frame = [&](const Bytes &frame) {
+		return with_map_frame(pair.patch, frame, map.size(), kMap.size());
+	};
+	EXPECT_EQ(result(with_frame(frame_of(map))), std::nullopt);
+	// The frame holds more than the map, or less.
+	Bytes longer = map;
+	longer.push_back(std::byte{0});
+	EXPECT_EQ(result(with_frame(frame_of(longer))), ErrorCode::kInvalidPatch);
+	EXPECT_EQ(result(with_frame(frame_of(Bytes(map.begin(), map.end() - 1)))), ErrorCode::kInvalidPatch);
+	// A frame without a checksum, and one with a larger window than the header states.
+	EXPECT_EQ(result(with_frame(frame_of(map, false))), ErrorCode::kInvalidPatch);
+	EXPECT_EQ(result(with_frame(frame_of(map, true, static_cast<int>(header.window_log) + 1))),
+		  ErrorCode::kInvalidPatch);
+	// The chunks' frame is missing, or the map and the chunks share one frame.
+	const std::size_t chunks = header_size(pair.patch) + map_frame_size(pair.patch);
+	EXPECT_EQ(result(Bytes(pair.patch.begin(), pair.patch.begin() + static_cast<std::ptrdiff_t>(chunks))),
+		  ErrorCode::kInvalidPatch);
+	const std::span<const std::byte> frame = std::span(pair.patch).subspan(chunks);
+	Bytes content(static_cast<std::size_t>(ZSTD_getFrameContentSize(frame.data(), frame.size())));
+	ASSERT_EQ(ZSTD_decompress(content.data(), content.size(), frame.data(), frame.size()), content.size());
+	content.insert(content.begin(), map.begin(), map.end());
+	Bytes shared = weld::detail::encode_header(header);
+	const Bytes one = frame_of(content);
+	shared.insert(shared.end(), one.begin(), one.end());
+	EXPECT_EQ(result(shared), ErrorCode::kInvalidPatch);
+}
+
 // Any well-formed map is a valid map: it only gives the copies another old to read, which the new hash catches.
 TEST(ExeApply, AnotherValidMapFailsTheNewHash)
 {
@@ -372,13 +427,19 @@ TEST(ExeApply, EveryTruncationAndBitFlipFailsOrRebuilds)
 	}
 }
 
-// old as kMap predicts it, with a few edits.
+// Uneven shifts cost the general patch more than kMap's, enough for the differ to keep an executable-aware patch
+// of pe/tables although the map's frame costs about 13 bytes.
+constexpr std::array<Block, 3> kUnevenMap = {{{.old_address = 0, .new_address = 0x10, .size = 0x1800},
+					      {.old_address = 0x1800, .new_address = 0x1923, .size = 0x1000},
+					      {.old_address = 0x400000, .new_address = 0x403456, .size = 0x10000}}};
+
+// old as kUnevenMap predicts it, with a few edits.
 Bytes predicted_new(const Bytes &old_data, std::uint32_t seed)
 {
 	const auto image = weld::detail::parse_image(old_data);
 	EXPECT_TRUE(image);
 	Bytes new_data = old_data;
-	weld::detail::apply_overlay(weld::detail::predict(*image, old_data, kMap), 0, new_data);
+	weld::detail::apply_overlay(weld::detail::predict(*image, old_data, kUnevenMap), 0, new_data);
 	return weld_test::mutate(new_data, seed, 3);
 }
 

@@ -16,6 +16,7 @@
 #include <expected>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 #endif
 
@@ -192,9 +193,6 @@ public:
 		others_ = {};
 		literals_ = {};
 	}
-
-	// Bytes that go in front of the first chunk.
-	void prefix(std::span<const std::byte> bytes) { body_.insert(body_.end(), bytes.begin(), bytes.end()); }
 
 	std::vector<std::byte> &body() { return body_; }
 	std::uint64_t max_chunk() const { return max_chunk_; }
@@ -400,9 +398,6 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 						    const EncodeOptions &options, const ExeEncoding *exe)
 {
 	BodyBuilder builder(old_data, new_data, options.chunk_size);
-	if (exe != nullptr) {
-		builder.prefix(exe->map);
-	}
 	std::uint64_t at = 0;
 	for (const Copy &copy : copies) {
 		builder.literal(at, copy.new_pos - at);
@@ -431,7 +426,19 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 		return frame;
 	}
 	builder.body() = {};
+	std::vector<std::byte> map_frame;
+	if (exe != nullptr) {
+		std::uint64_t map_window_log = 0;
+		std::expected<std::vector<std::byte>, Error> compressed =
+			compress(exe->map, options, frame->size(), map_window_log);
+		if (!compressed) {
+			return compressed;
+		}
+		map_frame = std::move(*compressed);
+		header.window_log = std::max(header.window_log, map_window_log);
+	}
 	std::vector<std::byte> patch = encode_header(header);
+	patch.insert(patch.end(), map_frame.begin(), map_frame.end());
 	patch.insert(patch.end(), frame->begin(), frame->end());
 	return patch;
 }

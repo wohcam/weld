@@ -125,8 +125,8 @@ public:
 	// The error behind the last failed next(), if reading failed rather than the value being malformed.
 	std::optional<Error> take_error() noexcept { return std::exchange(error_, std::nullopt); }
 
-	// Checks that the body and then the patch end here.
-	std::expected<void, Error> finish() noexcept
+	// Checks that the frame ends here, and goes on to the next one.
+	std::expected<void, Error> end_frame(const char *extra_data) noexcept
 	{
 		std::byte extra{};
 		while (!done_) {
@@ -135,9 +135,19 @@ public:
 				return step;
 			}
 			if (output.pos > 0) {
-				return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
-								  "the body has data after the last chunk"));
+				return std::unexpected(
+					make_error(ErrorCode::kInvalidPatch, input_.offset(), extra_data));
 			}
+		}
+		done_ = false;
+		return {};
+	}
+
+	// Checks that the body and then the patch end here.
+	std::expected<void, Error> finish() noexcept
+	{
+		if (std::expected<void, Error> ended = end_frame("the body has data after the last chunk"); !ended) {
+			return ended;
 		}
 		if (input_.fill()) {
 			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
@@ -1502,10 +1512,28 @@ struct GuardedOld {
 	}
 };
 
-// Reads the map at the front of the body through staging.
-std::expected<void, Error> read_map(Body &body, const PatchInput &input, const ExeGroup &exe,
-				    std::span<std::byte> staging, std::vector<Block> &map)
+std::expected<void, Error> check_frame(PatchInput &input, const Header &header) noexcept
 {
+	input.ensure(ZSTD_FRAMEHEADERSIZE_MAX);
+	if (input.failed()) {
+		return std::unexpected(input_error(input, ""));
+	}
+	const std::span<const std::byte> pending = input.pending();
+	ZSTD_frameHeader frame{};
+	if (ZSTD_getFrameHeader(&frame, pending.data(), pending.size()) != 0 || frame.frameType != ZSTD_frame ||
+	    frame.checksumFlag == 0 || frame.windowSize > (std::uint64_t{1} << header.window_log)) {
+		return std::unexpected(
+			make_error(ErrorCode::kInvalidPatch, input.offset(),
+				   "the body is not a zstd frame with a checksum that fits the stated window"));
+	}
+	return {};
+}
+
+// Reads the map from its frame through staging, and checks that the chunks' frame follows.
+std::expected<void, Error> read_map(Body &body, PatchInput &input, const Header &header, std::span<std::byte> staging,
+				    std::vector<Block> &map)
+{
+	const ExeGroup &exe = header.exe;
 	std::uint64_t left = exe.map_size;
 	std::size_t at = 0;
 	std::size_t have = 0;
@@ -1542,12 +1570,15 @@ std::expected<void, Error> read_map(Body &body, const PatchInput &input, const E
 		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
 						  "the map's blocks do not take up its size"));
 	}
-	return {};
+	if (std::expected<void, Error> ended = body.end_frame("the map's frame holds more than the map"); !ended) {
+		return ended;
+	}
+	return check_frame(input, header);
 }
 
 // Reads the map and finds where old as the map predicts it differs from old, before anything is written. scratch
 // stages the map, then holds the finder's taken-bytes bitmap.
-std::expected<void, Error> predict_old(Body &body, const PatchInput &input, const Header &header, ExeFile &old,
+std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Header &header, ExeFile &old,
 				       std::span<std::byte> scratch, std::vector<Block> &map,
 				       std::vector<OverlayField> &overlay) noexcept
 {
@@ -1556,7 +1587,7 @@ std::expected<void, Error> predict_old(Body &body, const PatchInput &input, cons
 	};
 	try {
 		map.reserve(static_cast<std::size_t>(header.exe.map_blocks));
-		if (std::expected<void, Error> result = read_map(body, input, header.exe, scratch, map); !result) {
+		if (std::expected<void, Error> result = read_map(body, input, header, scratch, map); !result) {
 			return result;
 		}
 		TableBudget budget(header.exe.table_entries);
@@ -1582,23 +1613,6 @@ std::expected<void, Error> predict_old(Body &body, const PatchInput &input, cons
 		}
 	} catch (const std::exception &) {
 		return failed(ErrorCode::kOutOfMemory, "out of memory");
-	}
-	return {};
-}
-
-std::expected<void, Error> check_frame(PatchInput &input, const Header &header) noexcept
-{
-	input.ensure(ZSTD_FRAMEHEADERSIZE_MAX);
-	if (input.failed()) {
-		return std::unexpected(input_error(input, ""));
-	}
-	const std::span<const std::byte> pending = input.pending();
-	ZSTD_frameHeader frame{};
-	if (ZSTD_getFrameHeader(&frame, pending.data(), pending.size()) != 0 || frame.frameType != ZSTD_frame ||
-	    frame.checksumFlag == 0 || frame.windowSize > (std::uint64_t{1} << header.window_log)) {
-		return std::unexpected(
-			make_error(ErrorCode::kInvalidPatch, input.offset(),
-				   "the body is not a zstd frame with a checksum that fits the stated window"));
 	}
 	return {};
 }

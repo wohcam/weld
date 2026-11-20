@@ -51,8 +51,9 @@ std::uint64_t zstd_memory(std::size_t body, const EncodeOptions &options, unsign
 // How many zstd workers the encoder runs for a body of this size while it holds held bytes besides zstd's.
 unsigned zstd_workers(std::size_t body, const EncodeOptions &options, std::uint64_t held) noexcept;
 
-// What makes a patch executable-aware: the header's exe group, whose map_size encode sets, the map that goes in
-// front of the chunks, and the hash of old as it is, where the chunks are coded against old as predicted.
+// What makes a patch executable-aware: the header's exe group, whose map_size encode sets, the map, which goes in a
+// frame of its own before the chunks' frame, and the hash of old as it is, where the chunks are coded against old as
+// predicted.
 struct ExeEncoding {
 	ExeGroup group;
 	std::span<const std::byte> map;

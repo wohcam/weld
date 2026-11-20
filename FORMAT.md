@@ -28,7 +28,7 @@ patch  = header body
 header = magic version flags old_size new_size old_hash new_hash
          window_log chunk_size control_size runs_size exe?
 exe    = exe_rules exe_format map_size map_blocks overlay_fields table_entries
-body   = one zstd frame
+body   = map_frame? frame
 ```
 
 | Field | Encoding | Meaning |
@@ -46,7 +46,7 @@ body   = one zstd frame
 | `runs_size` | uleb | No chunk has more `runs` bytes than this |
 | `exe_rules` | uleb | 1: the rules the new file is produced with (appendix "Executable rules 1") |
 | `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: old is an ELF64 x86-64 file |
-| `map_size` | uleb | Bytes of `map` at the front of the body |
+| `map_size` | uleb | Bytes of `map` |
 | `map_blocks` | uleb | Blocks in `map`; at most `map_size / 3` |
 | `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size / 4` |
 | `table_entries` | uleb | 8-byte units of memory the rules hold for old's headers and tables, counted as the appendix says |
@@ -55,25 +55,27 @@ An applier reads `magic`, `version` and `flags` first, and `exe_rules` before th
 A different `magic` makes the patch invalid; a `version`, `flags` or `exe_rules` value it does not
 know makes it unsupported. Either way it stops there.
 
-The body is a single zstd frame ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)). Its frame
-header has the content checksum flag set and states a window of at most `2^window_log` bytes.
-Skippable frames are not allowed. The patch ends where the frame ends.
+The body is a zstd frame ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)), with a frame of
+the map before it when the patch is executable-aware. Each frame header has the content checksum
+flag set and states a window of at most `2^window_log` bytes. Skippable frames are not allowed.
+The patch ends where the last frame ends.
 
 ## Body
 
-The frame decompresses to the map when the patch is executable-aware, then a sequence of chunks,
-and nothing after the last one. Together the chunks produce exactly `new_size` bytes of the new
-file, in order. When `new_size` is 0 there are no chunks.
+`map_frame` decompresses to exactly the map. `frame` decompresses to a sequence of chunks, and
+nothing after the last one. Together the chunks produce exactly `new_size` bytes of the new file,
+in order. When `new_size` is 0 there are no chunks.
 
 ```
-content = map? chunk*
-map     = block*
-block   = gap size shift_change
-chunk   = new_length control_length runs_length others_length control runs others literals
-control = entry*
-entry   = old_delta copy_length literal_length
-runs    = run*
-run     = zero_count other_count
+map_frame = map
+frame     = chunk*
+map       = block*
+block     = gap size shift_change
+chunk     = new_length control_length runs_length others_length control runs others literals
+control   = entry*
+entry     = old_delta copy_length literal_length
+runs      = run*
+run       = zero_count other_count
 ```
 
 | Field | Encoding | Meaning |
@@ -142,11 +144,12 @@ An applier treats each of these as an error and stops: a field that is not a val
 a header value out of its range; an `old_size` that is not the old file's size; an `old_hash` that
 does not match the old file, when it checks the old file; a frame without a checksum, with a
 larger window, or that zstd rejects; a map that does not hold `map_blocks` blocks in `map_size`
-bytes, with a block of size 0 or one that ends past 2^64; an old file that the rules cannot work
-old' out of within the header's counts; a chunk, entry or run that breaks a rule above;
-decompressed content after the last chunk or patch bytes after the frame; a patch that ends early;
-and a `new_hash` that does not match. `old_hash` is the hash of the old file itself, not of old'.
-It never writes more than `new_size` bytes. On any error, what it wrote is to be discarded.
+bytes, with a block of size 0 or one that ends past 2^64; a map frame that holds more or less than
+`map_size` bytes; an old file that the rules cannot work old' out of within the header's counts; a
+chunk, entry or run that breaks a rule above; decompressed content after the last chunk or patch
+bytes after the last frame; a patch that ends early; and a `new_hash` that does not match.
+`old_hash` is the hash of the old file itself, not of old'. It never writes more than `new_size`
+bytes. On any error, what it wrote is to be discarded.
 
 ## Memory
 
