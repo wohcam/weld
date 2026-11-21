@@ -151,12 +151,13 @@ TEST(ApplyErrors, Unsupported)
 {
 	const Pair pair = make_pair(3000, 2);
 	weld::detail::Header header = header_of(pair.patch);
-	header.version = 1;
+	header.version = 2;
 	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kUnsupported);
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
 	header = header_of(pair.patch);
 	header.flags = 4;
 	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kUnsupported);
+	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
 }
 
 TEST(ApplyErrors, Limits)

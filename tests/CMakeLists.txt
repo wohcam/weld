@@ -15,7 +15,7 @@ endif()
 
 add_subdirectory(unit)
 add_subdirectory(exe)
-add_test(NAME tool COMMAND "${CMAKE_COMMAND}" "-DWELD=$<TARGET_FILE:weld_tool>" "-DDATA=${CMAKE_CURRENT_SOURCE_DIR}/data"
+add_test(NAME tool COMMAND "${CMAKE_COMMAND}" "-DWELD=$<TARGET_FILE:weld_tool>" "-DVERSION=${PROJECT_VERSION}" "-DDATA=${CMAKE_CURRENT_SOURCE_DIR}/data"
 	"-DCORPUS=${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/tool" -P
 	"${CMAKE_CURRENT_SOURCE_DIR}/tool/run.cmake")
 if(weld_test_properties)
@@ -47,6 +47,13 @@ if(NOT (WELD_SANITIZERS OR WELD_FUZZ OR WELD_COVERAGE))
 	add_test(NAME consumer_install COMMAND "${CMAKE_COMMAND}" "-DINSTALL_FROM=${PROJECT_BINARY_DIR}"
 		"-DPREFIX=${consumer_dir}/prefix" "-DBUILD_TYPE=$<CONFIG>" -P "${consumer_script}")
 	set_tests_properties(consumer_install PROPERTIES FIXTURES_SETUP weld_consumer LABELS consumer)
+	include(GNUInstallDirs)
+	add_test(NAME consumer_cli COMMAND "${CMAKE_COMMAND}"
+		"-DWELD=${consumer_dir}/prefix/${CMAKE_INSTALL_BINDIR}/weld${CMAKE_EXECUTABLE_SUFFIX}"
+		"-DVERSION=${PROJECT_VERSION}" "-DDATA=${CMAKE_CURRENT_SOURCE_DIR}/data"
+		"-DCORPUS=${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus" "-DWORK=${consumer_dir}/cli"
+		-P "${CMAKE_CURRENT_SOURCE_DIR}/tool/run.cmake")
+	set_tests_properties(consumer_cli PROPERTIES FIXTURES_REQUIRED weld_consumer LABELS consumer)
 
 	set(consumers header_ninja)
 	if(WELD_BUILD_MODULE)

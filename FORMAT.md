@@ -1,7 +1,12 @@
-# The weld patch format, version 0
+# The weld patch format, version 1
 
-**Version 0 is unstable.** It changes without notice until weld 1.0 freezes it as version 1. A
-version 0 patch is only guaranteed to apply with the weld build that wrote it.
+Weld 1.0 reads and writes version 1. Later Weld readers must continue to apply valid v1 patches,
+including executable-aware patches with prediction rules 1. Encoders can improve while keeping
+that contract. Weld 1.0 returns `kUnsupported` for every other wire version.
+
+To recover a version 0 update, apply it with the build that wrote it and its original old file.
+With the original old and new files (or the recovered new file), run Weld 1.0's
+`weld diff old.bin new.bin update.weld` to produce a version 1 patch.
 
 A patch turns one file, the *old* file, into another, the *new* file. It is read strictly front
 to back, so it can be applied from a pipe or while it downloads. The old file is read at
@@ -34,8 +39,8 @@ body   = map_frame? frame
 | Field | Encoding | Meaning |
 |---|---|---|
 | `magic` | 4 bytes | `57 45 4C 44`, `WELD` in ASCII |
-| `version` | uleb | 0 |
-| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `runs_size`. Version 0 defines no other flag |
+| `version` | uleb | 1 |
+| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `runs_size`. All other bits are reserved |
 | `old_size` | uleb | Size of the old file in bytes |
 | `new_size` | uleb | Size of the new file in bytes |
 | `old_hash` | hash | Hash of the old file |
@@ -54,6 +59,11 @@ body   = map_frame? frame
 An applier reads `magic`, `version` and `flags` first, and `exe_rules` before the rest of `exe`.
 A different `magic` makes the patch invalid; a `version`, `flags` or `exe_rules` value it does not
 know makes it unsupported. Either way it stops there.
+
+`inspect` and `weld info` report the wire version, old and new sizes and hashes, the computed apply
+memory bound and whether bit 0 is set. For executable-aware patches they also report `exe_rules`,
+old's format, `map_blocks` and `overlay_fields`. Inspection reads the header. Applying the patch
+validates the body and checks the reconstructed bytes.
 
 The body is a zstd frame ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)), with a frame of
 the map before it when the patch is executable-aware. Each frame header has the content checksum

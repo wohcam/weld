@@ -21,7 +21,7 @@ import std;
 namespace weld::detail {
 
 inline constexpr std::array<std::byte, 4> kMagic{std::byte{'W'}, std::byte{'E'}, std::byte{'L'}, std::byte{'D'}};
-inline constexpr std::uint64_t kVersion = 0;
+inline constexpr std::uint64_t kVersion = 1;
 inline constexpr std::uint64_t kMinWindowLog = 10;
 inline constexpr std::uint64_t kMaxWindowLog = 31;
 inline constexpr std::size_t kPatchBufferSize = std::size_t{64} << 10;

@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
+
+- Frozen patch format v1, including executable prediction rules 1. Weld 1.0 reports
+  `kUnsupported` for v0 patches. Apply an old patch with its original Weld build or run
+  `weld diff` on the original inputs to regenerate it.
+- Permanent reader fixtures for four general pairs at two chunk sizes and three executable
+  pairs. Separate writer checks cover pinned zstd across compilers and thread counts.
 
 - Executable-aware patches for x64 Windows PE32+ images and Linux ELF64 files. `diff` also codes
   new against old with old's reference fields rewritten by an address map that the patch carries:
@@ -80,7 +86,6 @@
 - `weld::diff_file`, `weld::apply_file` and `weld::inspect_file`, which write through a temporary
   file and refuse to replace an existing output unless asked.
 - The `weld` command-line tool: `diff`, `apply` and `info`.
-- Patch format version 0 (unstable), described in `FORMAT.md`.
 - Fuzz targets and committed test patches.
 - Build scaffold: the `weld::weld` static library with its headers, the `weld::module` module,
   an installed CMake package, and `weld::version()`.

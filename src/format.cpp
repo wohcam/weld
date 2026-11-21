@@ -284,6 +284,7 @@ PatchInfo patch_info(const Header &header) noexcept
 						 : ExecutableFormat::kElf;
 		info.map_blocks = header.exe.map_blocks;
 		info.changed_fields = header.exe.overlay_fields;
+		info.executable_rules = header.exe.rules;
 	}
 	return info;
 }

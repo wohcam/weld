@@ -57,11 +57,18 @@ Visual Studio 2026 generator.
 `clang-coverage` writes the line coverage of `src/` to `build/clang-coverage/coverage/report.txt`
 and prints it in the `coverage_report` test.
 
-The `tool` test drives the command-line tool (`build/<preset>/tools/weld/weld`). The `Committed`
-data tests compare the patches weld makes for the pairs in `tests/data` with the committed `.weld`
-files, so every compiler and system must write the same bytes; after a deliberate format change,
-delete the `.weld` files, run the tests once to write them again, and rerun
-`tests/fuzz/make_corpus.py`.
+The `tool` and `consumer_cli` tests run the build-tree and installed tools. The `DataPairs` reader
+test applies every committed v1 fixture and compares all output bytes. The general pairs have
+default and 1 KiB chunk variants. The executable pairs use shifted PE32+, ELF64 PIE and ELF64
+ET_EXEC images. The v0 rejection test uses the pre-1.0 v0 format text patch.
+
+`writer_determinism` generates the same cases at 1, 2 and 32 requested threads in the build
+directory. Each compiler checks the same SHA-256 list in `tests/unit/writer.sha256`. To review a
+deliberate writer change, run `build/<preset>/tests/unit/weld_fixture_writer <scratch-dir> 1`
+and update the writer digests after comparing the outputs. Preserve the original v1 reader
+fixtures. To refresh the general fuzz seeds run `python tests/fuzz/make_corpus.py`. For executable
+seeds run `python tests/fuzz/make_exe_patches.py <weld_exe_predict> <weld_exe_patch>` using the
+development tools in a release build's `tests/exe` directory.
 
 ## Fuzzing
 
@@ -101,3 +108,18 @@ cmake --install build/msvc-release --prefix <prefix>
 installs the headers, `weld` and (with the module) `weld_module` and `weld.cppm`, the `weld` tool,
 and the CMake package `weld` with targets `weld::weld` and `weld::module`. A vcpkg port build (CMake 4.4,
 Ninja) gets the module with `import std` off.
+
+Point a downstream project's `CMAKE_PREFIX_PATH` at the installation and at the matching
+zstd and xxHash installations, or resolve the dependencies through the same vcpkg toolchain
+and triplet. Use one of the following targets:
+
+```cmake
+find_package(weld CONFIG REQUIRED)
+target_link_libraries(app PRIVATE weld::weld)    # #include <weld/weld.hpp>
+# For a Ninja consumer using import weld;
+# target_link_libraries(app PRIVATE weld::module)
+```
+
+Visual Studio generator projects use the headers. Match the installed library's MSVC runtime.
+Library consumers need zstd, xxHash and platform threads. GoogleTest is a build-time dependency
+of the tests.

@@ -362,6 +362,20 @@ TEST_F(Files, FailureLeavesNoFile)
 	EXPECT_FALSE(fs::exists(folder_ / "out.bin"));
 }
 
+TEST_F(Files, StageFourPatchIsUnsupportedAndPreservesDestination)
+{
+	const fs::path data = WELD_TEST_DATA_DIR;
+	const fs::path patch = data / "v0/text.weld";
+	const auto info = weld::inspect_file(patch);
+	ASSERT_FALSE(info);
+	EXPECT_EQ(info.error().code, ErrorCode::kUnsupported);
+	const auto applied = weld::apply_file(data / "text.old", patch, folder_ / "new.bin", {}, {.overwrite = true});
+	ASSERT_FALSE(applied);
+	EXPECT_EQ(applied.error().code, ErrorCode::kUnsupported);
+	EXPECT_EQ(read_file(folder_ / "new.bin"), new_data_);
+	EXPECT_EQ(entries(folder_), 2U);
+}
+
 TEST_F(Files, MissingInputs)
 {
 	const auto missing = weld::apply_file(folder_ / "none.bin", folder_ / "p.weld", folder_ / "out.bin");

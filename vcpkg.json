@@ -1,6 +1,6 @@
 {
   "name": "weld",
-  "version-semver": "0.0.0",
+  "version-semver": "1.0.0",
   "description": "Binary diff and patch library with its own patch format",
   "license": "MIT",
   "builtin-baseline": "9eec002df1cd109f8f104cd966a763daf9751489",

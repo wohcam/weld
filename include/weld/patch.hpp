@@ -40,6 +40,8 @@ WELD_EXPORT struct PatchInfo {
 	ExecutableFormat executable_format = ExecutableFormat::kNone;
 	std::uint64_t map_blocks = 0;
 	std::uint64_t changed_fields = 0;
+	// Wire prediction rules, or zero for a general patch.
+	std::uint64_t executable_rules = 0;
 };
 
 WELD_EXPORT struct ApplyOptions {

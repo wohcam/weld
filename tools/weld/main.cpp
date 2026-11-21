@@ -86,6 +86,7 @@ int info(const std::string &path)
 	std::println("apply memory      {}", info->memory);
 	std::println("executable-aware  {}", info->executable_aware ? "yes" : "no");
 	if (info->executable_aware) {
+		std::println("executable rules  {}", info->executable_rules);
 		std::println("old format        {}",
 			     info->executable_format == weld::ExecutableFormat::kPe ? "PE" : "ELF");
 		std::println("map blocks        {}", info->map_blocks);

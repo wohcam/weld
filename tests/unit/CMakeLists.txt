@@ -11,6 +11,18 @@ target_compile_definitions(weld_unit_tests PRIVATE WELD_TEST_VERSION="${PROJECT_
 set_target_properties(weld_unit_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 weld_target_defaults(weld_unit_tests)
 gtest_discover_tests(weld_unit_tests DISCOVERY_MODE PRE_TEST PROPERTIES ${weld_test_properties})
+
+add_executable(weld_fixture_writer fixture_writer.cpp)
+target_compile_definitions(weld_fixture_writer PRIVATE WELD_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data")
+target_include_directories(weld_fixture_writer PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(weld_fixture_writer PRIVATE weld::weld)
+set_target_properties(weld_fixture_writer PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+weld_target_defaults(weld_fixture_writer)
+add_test(NAME writer_determinism COMMAND "${CMAKE_COMMAND}" "-DWRITER=$<TARGET_FILE:weld_fixture_writer>"
+	"-DWORK=${CMAKE_CURRENT_BINARY_DIR}/writer-samples" -P "${CMAKE_CURRENT_SOURCE_DIR}/check_writer.cmake")
+if(weld_test_properties)
+	set_tests_properties(writer_determinism PROPERTIES ${weld_test_properties})
+endif()
 # The tests that apply patches, again through the build of zstd's decoder that this system does not pick by default.
 set(other_zstd bmi2)
 if(WIN32)

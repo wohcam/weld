@@ -66,7 +66,7 @@ void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::
 	ASSERT_TRUE(patch.has_value()) << what << ": " << patch.error().detail;
 	const auto info = weld::inspect(*patch);
 	ASSERT_TRUE(info.has_value()) << what << ": " << info.error().detail;
-	EXPECT_EQ(info->version, 0U);
+	EXPECT_EQ(info->version, 1U);
 	EXPECT_EQ(info->old_size, old_data.size());
 	EXPECT_EQ(info->new_size, new_data.size());
 	EXPECT_FALSE(info->executable_aware);
