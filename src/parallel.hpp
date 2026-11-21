@@ -345,14 +345,14 @@ private:
 	std::atomic<unsigned> phase_{0};
 };
 
-// Sorts items by key, on the workers when there are many. The keys must differ, so that the order does not depend
-// on how the work was split.
-template<class T, class Key> void sort_on(Workers *workers, std::span<T> items, const Key &key)
+// Sorts items by key, on the workers when there are many: a part of at least twice serial items splits in two. The
+// keys must differ, so that the order does not depend on how the work was split.
+template<class T, class Key>
+void sort_on(Workers *workers, std::span<T> items, const Key &key, std::size_t serial = std::size_t{1} << 15)
 {
-	constexpr std::size_t kSerial = std::size_t{1} << 15;
 	constexpr std::size_t kMaxParts = 128;
 	constexpr std::size_t kSamples = 9;
-	if (workers == nullptr || workers->count() == 1 || items.size() < 2 * kSerial) {
+	if (workers == nullptr || workers->count() == 1 || items.size() < 2 * serial) {
 		std::ranges::sort(items, {}, key);
 		return;
 	}
@@ -361,9 +361,15 @@ template<class T, class Key> void sort_on(Workers *workers, std::span<T> items, 
 	parts[0] = items;
 	std::size_t count = 1;
 	const std::size_t want = std::min<std::size_t>(kMaxParts, std::size_t{4} * workers->count());
-	while (count * 2 <= want && items.size() / count >= 2 * kSerial) {
+	while (count * 2 <= want && items.size() / count >= 2 * serial) {
 		workers->run(count, [&](std::size_t i) {
 			const std::span<T> part = parts[i];
+			// Repeated keys can leave a part small or empty, which is not split again.
+			if (part.size() < 2 * serial) {
+				halves[2 * i] = part;
+				halves[(2 * i) + 1] = {};
+				return;
+			}
 			std::array<std::remove_cvref_t<std::invoke_result_t<const Key &, const T &>>, kSamples> sample{};
 			for (std::size_t j = 0; j < kSamples; ++j) {
 				sample[j] = std::invoke(key, part[j * (part.size() - 1) / (kSamples - 1)]);

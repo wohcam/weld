@@ -32,6 +32,9 @@ constexpr std::uint64_t kUnwindSpan = 4 + (2 * 256) + 12;
 constexpr std::size_t kMaxPieces = 128;
 constexpr std::size_t kItemGrain = 2048;
 constexpr std::uint64_t kCodeGrain = std::uint64_t{32} << 10;
+// The finder's sorts split into parts of at least this many values: the applier's finder threads spin between jobs,
+// so a split pays for itself on far fewer values than sort_on assumes.
+constexpr std::size_t kSortGrain = 4096;
 // A cut in the code that is not at a function start is a guess at an instruction boundary. The sweep from before
 // the cut must meet the sweep from the guess within this many bytes of it, else the earlier piece sweeps on.
 constexpr std::uint64_t kMeet = 256;
@@ -214,7 +217,7 @@ public:
 				}
 				unwinds[e] = src.le(entry + 8, 4) & ~std::uint64_t{1};
 			});
-		sort_on(workers_, std::span(unwinds), [](std::uint64_t v) { return v; });
+		sort_on(workers_, std::span(unwinds), [](std::uint64_t v) { return v; }, kSortGrain);
 		const auto [first, last] = std::ranges::unique(unwinds);
 		unwinds.erase(first, last);
 		// The unwind infos in the rules' order, by RVA, as file offsets.
@@ -736,7 +739,7 @@ private:
 		});
 		// A PE file's exception directory is sorted by start, so its starts usually come in order already.
 		if (!std::ranges::is_sorted(starts)) {
-			sort_on(workers_, std::span(starts), [](std::uint64_t v) { return v; });
+			sort_on(workers_, std::span(starts), [](std::uint64_t v) { return v; }, kSortGrain);
 		}
 		const auto [first, last] = std::ranges::unique(starts);
 		starts.erase(first, last);

@@ -144,6 +144,24 @@ TEST(SortOn, SortsAsOneThreadDoes)
 	}
 }
 
+// Values with many repeats, split down to parts of a few values or not at all.
+TEST(SortOn, SplitsSmallPartsAsAskedAndSortsAsOneThreadDoes)
+{
+	weld::detail::Workers workers(6, weld::detail::Workers::Wait::kSpin);
+	for (const std::size_t serial : {std::size_t{1}, std::size_t{16}, std::size_t{4096}}) {
+		for (const std::uint64_t count : {0U, 1U, 7U, 5000U, 70000U}) {
+			std::vector<std::uint64_t> values(count);
+			for (std::uint64_t i = 0; i < count; ++i) {
+				values[i] = i * 7919 % 977;
+			}
+			std::vector<std::uint64_t> expected = values;
+			std::ranges::sort(expected);
+			weld::detail::sort_on(&workers, std::span(values), [](std::uint64_t v) { return v; }, serial);
+			EXPECT_EQ(values, expected) << serial << " " << count;
+		}
+	}
+}
+
 // The same keys through a spare buffer that holds a copy of them and the split's counts, through one a byte too small,
 // which sorts in place, and through one that starts off the keys' alignment.
 TEST(SortThrough, SortsAsOneThreadDoes)
