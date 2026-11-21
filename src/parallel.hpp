@@ -8,6 +8,7 @@ import std;
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -17,6 +18,7 @@ import std;
 #include <span>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #endif
 
@@ -388,8 +390,48 @@ void sort_on(Workers *workers, std::span<T> items, const Key &key, std::size_t s
 	workers->run(count, [&](std::size_t i) { std::ranges::sort(parts[i], {}, key); });
 }
 
-// As sort_on, through spare when it holds a copy of items and the counts of a split into ranges of keys: every pass
-// then runs on all the workers, where sort_on's first splits run on one or a few.
+// Sorts items by key, an unsigned integer, through scratch, which holds as many: a pass for each byte of the keys' bits
+// above the least of them, so that keys close together take few passes.
+template<class T, class Key> void radix_sort(std::span<T> items, T *scratch, const Key &key)
+{
+	using K = std::remove_cvref_t<std::invoke_result_t<const Key &, const T &>>;
+	static_assert(std::is_unsigned_v<K> && std::is_trivially_copyable_v<T>);
+	if (items.size() < 2) {
+		return;
+	}
+	K least = std::invoke(key, items[0]);
+	K most = least;
+	for (const T &x : items) {
+		least = std::min(least, std::invoke(key, x));
+		most = std::max(most, std::invoke(key, x));
+	}
+	T *from = items.data();
+	T *to = scratch;
+	for (int shift = 0; shift < std::bit_width(most - least); shift += 8) {
+		const auto digit = [&](const T &x) {
+			return static_cast<std::size_t>(((std::invoke(key, x) - least) >> shift) & 0xFFU);
+		};
+		std::array<std::size_t, 256> at{};
+		for (const T &x : std::span(from, items.size())) {
+			++at[digit(x)];
+		}
+		std::size_t total = 0;
+		for (std::size_t &n : at) {
+			total += std::exchange(n, total);
+		}
+		for (const T &x : std::span(from, items.size())) {
+			std::construct_at(to + at[digit(x)]++, x);
+		}
+		std::swap(from, to);
+	}
+	if (from != items.data()) {
+		std::ranges::copy(std::span(from, items.size()), items.begin());
+	}
+}
+
+// As sort_on, for unsigned keys, through spare when it holds a copy of items, and when there are many, the counts of
+// a split into ranges of keys: every pass then runs on all the workers, where sort_on's first splits run on one or a
+// few, and each range is sorted by radix_sort.
 template<class T, class Key>
 void sort_through(Workers *workers, std::span<T> items, std::span<std::byte> spare, const Key &key)
 {
@@ -402,18 +444,25 @@ void sort_through(Workers *workers, std::span<T> items, std::span<std::byte> spa
 	const std::size_t buckets = std::min<std::size_t>(kMaxParts, std::size_t{4} * chunks);
 	void *copy_at = spare.data();
 	std::size_t room = spare.size();
+	if (std::align(alignof(T), items.size_bytes(), copy_at, room) == nullptr) {
+		sort_on(workers, items, key);
+		return;
+	}
+	T *const copy = static_cast<T *>(copy_at);
 	void *counts_at = nullptr;
-	if (chunks > 1 && items.size() >= 2 * kSerial &&
-	    std::align(alignof(T), items.size_bytes(), copy_at, room) != nullptr) {
+	if (chunks > 1 && items.size() >= 2 * kSerial) {
 		counts_at = static_cast<std::byte *>(copy_at) + items.size_bytes();
 		room -= items.size_bytes();
 		counts_at = std::align(alignof(std::size_t), chunks * buckets * sizeof(std::size_t), counts_at, room);
 	}
 	if (counts_at == nullptr) {
-		sort_on(workers, items, key);
+		if (items.size() >= 2 * kSerial) {
+			sort_on(workers, items, key);
+		} else {
+			radix_sort(items, copy, key);
+		}
 		return;
 	}
-	T *const copy = static_cast<T *>(copy_at);
 	const std::span<std::size_t> counts(static_cast<std::size_t *>(counts_at), chunks * buckets);
 	std::ranges::uninitialized_fill(counts, std::size_t{0});
 	std::array<K, kMaxParts * kOversample> sample{};
@@ -459,8 +508,9 @@ void sort_through(Workers *workers, std::span<T> items, std::span<std::byte> spa
 	});
 	workers->run(buckets, [&](std::size_t b) {
 		const std::span<T> part(copy + starts[b], starts[b + 1] - starts[b]);
-		std::ranges::sort(part, {}, key);
-		std::ranges::copy(part, items.begin() + static_cast<std::ptrdiff_t>(starts[b]));
+		const auto at = items.begin() + static_cast<std::ptrdiff_t>(starts[b]);
+		radix_sort(part, std::to_address(at), key);
+		std::ranges::copy(part, at);
 	});
 }
 

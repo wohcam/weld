@@ -15,6 +15,9 @@
 - `apply` of an executable-aware patch finds old's reference fields on up to 16 threads and
   rewrites them through an overlay rather than a copy of old. The memory figure counts the map, the
   overlay and old's headers and tables.
+- That search takes less time, on Linux most: its threads spin for a while between its many short
+  jobs instead of sleeping, it cuts tables, code and sorts into smaller pieces, and it sorts the
+  overlay by radix. Patches and what apply writes are the same.
 - `DiffOptions::executable_aware` and `diff --no-exe` turn the mode off. `PatchInfo` and
   `weld info` show old's format, the map's blocks and how many fields apply rewrites.
 - Fuzz targets for the PE and ELF parsers and for executable-aware round trips.
