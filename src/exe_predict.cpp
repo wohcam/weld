@@ -11,7 +11,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -145,16 +144,59 @@ std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> n
 	return out;
 }
 
+namespace {
+
+// The last block of a non-empty map that starts at or before address, or the first when none does. The applier looks
+// one up for nearly every field it finds, at addresses in no order a branch predictor could learn, so the halving
+// picks a side without a branch.
+std::size_t block_of(std::span<const Block> map, std::uint64_t address) noexcept
+{
+	std::size_t first = 0;
+	for (std::size_t count = map.size(); count > 1;) {
+		const std::size_t half = count / 2;
+		first = map[first + half].old_address <= address ? first + half : first;
+		count -= half;
+	}
+	return first;
+}
+
+} // namespace
+
 std::uint64_t project(std::span<const Block> map, std::uint64_t address) noexcept
+{
+	return map.empty() ? address : address + shift(map[block_of(map, address)]);
+}
+
+namespace {
+
+// project(map, address), trying first block, the block that held the previous address, and the one after it, and
+// setting block to the one that holds this address.
+std::uint64_t project_near(std::span<const Block> map, std::uint64_t address, std::size_t &block) noexcept
 {
 	if (map.empty()) {
 		return address;
 	}
-	const auto next = std::ranges::upper_bound(map, address, {}, &Block::old_address);
-	return address + shift(next == map.begin() ? *next : *std::prev(next));
+	const auto holds = [&](std::size_t b) {
+		return map[b].old_address <= address && (b + 1 == map.size() || address < map[b + 1].old_address);
+	};
+	if (!holds(block)) {
+		block = block + 1 < map.size() && holds(block + 1) ? block + 1 : block_of(map, address);
+	}
+	return address + shift(map[block]);
 }
 
-namespace {
+// to_address(image, place), trying first section, the section that held the previous place, and setting it to the one
+// that holds this place when no two sections share file bytes.
+std::optional<std::uint64_t> address_near(const Image &image, std::uint64_t place, const Section *&section) noexcept
+{
+	if (image.by_offset.count == 0) {
+		return to_address(image, place);
+	}
+	if (section == nullptr || place - section->offset >= section->size) {
+		section = indexed_section(image, image.by_offset, place, [](const Section &x) { return x.offset; });
+	}
+	return section != nullptr ? std::optional(section->address + (place - section->offset)) : std::nullopt;
+}
 
 // project(map, address), searching from block, the block that held the previous address, and setting it to the block
 // that holds this one: forwards one block at a time, which costs the map's length in all when the addresses rise.
@@ -321,14 +363,18 @@ bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, s
 	const auto rewrite = [&](std::span<const Reference> batch) {
 		std::array<OverlayField, kReferenceBatch> changed{};
 		std::size_t count = 0;
+		// A batch holds fields of one piece in location order, so a field's own address mostly lies in the section
+		// and the block of the one before it.
+		const Section *section = nullptr;
+		std::size_t block = 0;
 		for (const Reference &r : batch) {
 			std::uint64_t anchor = r.bias;
 			if (r.pc_relative) {
-				const std::optional<std::uint64_t> at = to_address(old_image, r.location);
+				const std::optional<std::uint64_t> at = address_near(old_image, r.location, section);
 				if (!at) {
 					continue;
 				}
-				anchor = project(map, *at) + r.pc_offset;
+				anchor = project_near(map, *at, block) + r.pc_offset;
 			} else if (r.kind == Kind::kEhHdr) {
 				anchor = project(map, r.bias);
 			}

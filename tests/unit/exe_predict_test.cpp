@@ -14,6 +14,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <random>
 #include <span>
 #include <vector>
 
@@ -76,6 +77,31 @@ TEST(ExePredict, ProjectMovesAGapAsTheBlockBeforeIt)
 	EXPECT_EQ(weld::detail::project(map, 190), 200U);
 	EXPECT_EQ(weld::detail::project(map, 200), 150U);
 	EXPECT_EQ(weld::detail::project(map, 1000), 950U);
+}
+
+// project against the upper bound by its definition, on random maps of 1 to 40 blocks, some starting together.
+void check_projections(std::uint64_t seed)
+{
+	std::mt19937_64 rng(seed);
+	for (std::size_t size = 1; size <= 40; ++size) {
+		std::vector<Block> map;
+		std::uint64_t start = 0;
+		for (std::size_t i = 0; i < size; ++i) {
+			start += rng() % 4;
+			map.push_back({.old_address = start, .new_address = start + (rng() % 1000)});
+		}
+		for (std::uint64_t address = 0; address <= start + 2; ++address) {
+			const auto next = std::ranges::upper_bound(map, address, {}, &Block::old_address);
+			const Block &b = next == map.begin() ? *next : *std::prev(next);
+			EXPECT_EQ(weld::detail::project(map, address), address + (b.new_address - b.old_address))
+				<< size << " blocks, address " << address;
+		}
+	}
+}
+
+TEST(ExePredict, ProjectTakesTheLastBlockThatStartsAtOrBeforeTheAddress)
+{
+	check_projections(7);
 }
 
 // An image whose file offsets are its addresses, with absolute 4-byte references read from fixed places.
