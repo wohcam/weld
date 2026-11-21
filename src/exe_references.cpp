@@ -30,8 +30,8 @@ constexpr std::uint64_t kUnwindSpan = 4 + (2 * 256) + 12;
 
 // One view of the file is cut into at most this many pieces, of at least this many items or bytes each.
 constexpr std::size_t kMaxPieces = 128;
-constexpr std::size_t kItemGrain = 2048;
-constexpr std::uint64_t kCodeGrain = std::uint64_t{32} << 10;
+constexpr std::size_t kItemGrain = 512;
+constexpr std::uint64_t kCodeGrain = std::uint64_t{16} << 10;
 // The finder's sorts split into parts of at least this many values: the applier's finder threads spin between jobs,
 // so a split pays for itself on far fewer values than sort_on assumes.
 constexpr std::size_t kSortGrain = 4096;
@@ -475,7 +475,7 @@ private:
 
 	std::size_t pieces_wanted() const noexcept
 	{
-		return workers_ == nullptr ? 1 : std::min<std::size_t>(kMaxPieces, std::size_t{4} * workers_->count());
+		return workers_ == nullptr ? 1 : std::min<std::size_t>(kMaxPieces, std::size_t{8} * workers_->count());
 	}
 
 	// Runs piece(k, batch) for k from 0 to count - 1, on the workers when there are any, while the calling thread
