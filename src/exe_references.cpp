@@ -734,7 +734,10 @@ private:
 		for_all(fde_starts_.size(), [&](std::size_t i) {
 			starts[pdata_starts + i] = to_offset(image_, fde_starts_[i]).value_or(kNowhere);
 		});
-		sort_on(workers_, std::span(starts), [](std::uint64_t v) { return v; });
+		// A PE file's exception directory is sorted by start, so its starts usually come in order already.
+		if (!std::ranges::is_sorted(starts)) {
+			sort_on(workers_, std::span(starts), [](std::uint64_t v) { return v; });
+		}
 		const auto [first, last] = std::ranges::unique(starts);
 		starts.erase(first, last);
 		if (!starts.empty() && starts.back() == kNowhere) {
