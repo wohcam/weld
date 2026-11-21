@@ -1578,8 +1578,9 @@ std::expected<void, Error> read_map(Body &body, PatchInput &input, const Header 
 
 // Reads the map and finds where old as the map predicts it differs from old, before anything is written. scratch
 // stages the map, then holds the finder's taken-bytes bitmap. The finder's threads take tens of microseconds each to
-// start, so they start while the map is read, old parsed and the finder's first steps run; they end before it
-// returns, so that what starting them allocated is free again for the threads that start after it.
+// start, so they start while the map is read, old parsed and the finder's first steps run; they spin between the
+// finder's jobs, many of which are short; they end before it returns, so that what starting them allocated is free
+// again for the threads that start after it.
 std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Header &header, ExeFile &old,
 				       std::span<std::byte> scratch, unsigned threads, std::vector<Block> &map,
 				       std::vector<OverlayField> &overlay) noexcept
@@ -1590,7 +1591,7 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 	try {
 		const auto count = static_cast<unsigned>(
 			std::clamp<std::uint64_t>(old.size() / kFinderBytesPerThread, 1, threads));
-		Workers workers(count, std::defer_lock);
+		Workers workers(count, std::defer_lock, Workers::Wait::kSpin);
 		map.reserve(static_cast<std::size_t>(header.exe.map_blocks));
 		if (std::expected<void, Error> result = read_map(body, input, header, scratch, map); !result) {
 			return result;

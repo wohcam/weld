@@ -8,8 +8,8 @@ import std;
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -49,21 +49,45 @@ inline unsigned thread_count(int requested) noexcept
 	return hardware_threads();
 }
 
+// How many pauses a waiting thread that spins makes before it sleeps.
+inline constexpr int kSpins = 1 << 14;
+
+// Returns once value is no longer old: after up to spins pauses, then asleep.
+inline void await_change(const std::atomic<unsigned> &value, unsigned old, int spins) noexcept
+{
+	for (int spin = 0; spin < spins; ++spin) {
+		if (value.load(std::memory_order_acquire) != old) {
+			return;
+		}
+		spin_pause();
+	}
+	while (value.load(std::memory_order_acquire) == old) {
+		value.wait(old, std::memory_order_acquire);
+	}
+}
+
 // A group of threads that run one job at a time: run() hands out the indices of a job to the workers and the
 // caller, returns when every index is done, and rethrows the first exception. Results must go to storage that no
 // two indices share. When the system cannot start all the threads asked for, it runs on those that started.
 class Workers {
 public:
-	explicit Workers(unsigned threads) : failures_(std::max(1U, threads))
+	// kSpin: between jobs the threads, and the caller waiting for them, spin for a while before they sleep, when there
+	// are no more threads than hardware threads. On some systems each sleeping thread takes tens of microseconds to
+	// wake, which every job of a run of short ones would pay.
+	enum class Wait : std::uint8_t { kSleep, kSpin };
+
+	explicit Workers(unsigned threads, Wait wait = Wait::kSleep)
+		: failures_(std::max(1U, threads)), spins_(spins(threads, wait))
 	{
 		workers_.reserve(threads - 1);
 		for (std::size_t slot = 1; slot < threads && start(slot); ++slot) {
 		}
 	}
 
-	// As Workers(threads), but the threads start on a thread of their own while the caller goes on. Until the first
-	// run() of more than one index, which waits for them, count() is threads.
-	Workers(unsigned threads, std::defer_lock_t /*defer*/) : failures_(std::max(1U, threads))
+	// As Workers(threads, wait), but the threads start on a thread of their own while the caller goes on. Until the
+	// first run() of more than one index, which waits for them, count() is threads.
+	Workers(unsigned threads, std::defer_lock_t /*defer*/, Wait wait = Wait::kSleep)
+		: failures_(std::max(1U, threads)), spins_(spins(threads, wait))
 	{
 		workers_.reserve(threads - 1);
 		if (threads <= 1) {
@@ -88,11 +112,9 @@ public:
 	~Workers()
 	{
 		started();
-		{
-			const std::scoped_lock lock(mutex_);
-			stop_ = true;
-		}
-		wake_.notify_all();
+		stop_.store(true, std::memory_order_relaxed);
+		generation_.fetch_add(1, std::memory_order_release);
+		generation_.notify_all();
 	}
 
 	unsigned count() const noexcept
@@ -132,23 +154,21 @@ public:
 			}
 			return;
 		}
-		{
-			const std::scoped_lock lock(mutex_);
-			task_ = [&work](std::size_t i) {
-				work(i);
-			};
-			count_ = count;
-			next_.store(0);
-			std::ranges::fill(failures_, nullptr);
-			active_ = workers_.size();
-			++generation_;
-		}
-		wake_.notify_all();
+		context_ = &work;
+		call_ = [](const void *context, std::size_t i) {
+			(*static_cast<const Work *>(context))(i);
+		};
+		count_ = count;
+		next_.store(0, std::memory_order_relaxed);
+		std::ranges::fill(failures_, nullptr);
+		active_.store(static_cast<unsigned>(workers_.size()), std::memory_order_relaxed);
+		generation_.fetch_add(1, std::memory_order_release);
+		generation_.notify_all();
 		first();
 		take(0);
-		{
-			std::unique_lock lock(mutex_);
-			done_.wait(lock, [this] { return active_ == 0; });
+		for (unsigned left = active_.load(std::memory_order_acquire); left != 0;
+		     left = active_.load(std::memory_order_acquire)) {
+			await_change(active_, left, spins_);
 		}
 		for (const std::exception_ptr &failure : failures_) {
 			if (failure) {
@@ -158,6 +178,11 @@ public:
 	}
 
 private:
+	static int spins(unsigned threads, Wait wait) noexcept
+	{
+		return wait == Wait::kSpin && threads <= hardware_threads() ? kSpins : 0;
+	}
+
 	void started()
 	{
 		if (starter_.joinable()) {
@@ -171,7 +196,9 @@ private:
 		try {
 			// A worker added after earlier jobs must begin at the current generation. Starting it at zero
 			// could make it take an already completed job while the next job is being published.
-			workers_.emplace_back([this, slot, generation = generation_] { serve(slot, generation); });
+			workers_.emplace_back([this, slot, generation = generation_.load(std::memory_order_relaxed)] {
+				serve(slot, generation);
+			});
 			return true;
 		} catch (const std::exception &) {
 			return false;
@@ -182,7 +209,7 @@ private:
 	{
 		try {
 			for (std::size_t i = next_.fetch_add(1); i < count_; i = next_.fetch_add(1)) {
-				task_(i);
+				call_(context_, i);
 			}
 		} catch (...) {
 			failures_[slot] = std::current_exception();
@@ -190,37 +217,31 @@ private:
 		}
 	}
 
-	void serve(std::size_t slot, unsigned seen)
+	void serve(std::size_t slot, unsigned seen) noexcept
 	{
 		for (;;) {
-			{
-				std::unique_lock lock(mutex_);
-				wake_.wait(lock, [&] { return stop_ || generation_ != seen; });
-				if (stop_) {
-					return;
-				}
-				seen = generation_;
+			await_change(generation_, seen, spins_);
+			seen = generation_.load(std::memory_order_acquire);
+			if (stop_.load(std::memory_order_relaxed)) {
+				return;
 			}
 			take(slot);
-			{
-				const std::scoped_lock lock(mutex_);
-				if (--active_ == 0) {
-					done_.notify_one();
-				}
+			if (active_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+				active_.notify_one();
 			}
 		}
 	}
 
 	std::vector<std::exception_ptr> failures_;
-	std::mutex mutex_;
-	std::condition_variable wake_;
-	std::condition_variable done_;
-	std::function<void(std::size_t)> task_;
+	int spins_;
+	const void *context_ = nullptr;
+	void (*call_)(const void *, std::size_t) = nullptr;
 	std::size_t count_ = 0;
 	std::atomic<std::size_t> next_{0};
-	std::size_t active_ = 0;
-	unsigned generation_ = 0;
-	bool stop_ = false;
+	// The workers that have not finished the current job.
+	std::atomic<unsigned> active_{0};
+	std::atomic<unsigned> generation_{0};
+	std::atomic<bool> stop_{false};
 	unsigned planned_ = 0;
 	std::jthread starter_;
 	// Last, so that the threads join before the members they use are destroyed.
@@ -251,7 +272,7 @@ public:
 		step(0U);
 		for (unsigned left = pending_.load(std::memory_order_acquire); left != 0;
 		     left = pending_.load(std::memory_order_acquire)) {
-			await_change(pending_, left);
+			await_change(pending_, left, spins_);
 		}
 	}
 
@@ -264,7 +285,7 @@ public:
 			phase_.notify_all();
 			return;
 		}
-		await_change(phase_, phase);
+		await_change(phase_, phase, spins_);
 	}
 
 	// Runs body(team) on one thread of workers while up to size - 1 others serve as the team's members.
@@ -298,23 +319,10 @@ private:
 
 	explicit Team(unsigned size) noexcept : size_(size), spins_(size <= hardware_threads() ? kSpins : 0) {}
 
-	void await_change(const std::atomic<unsigned> &value, unsigned old) const noexcept
-	{
-		for (int spin = 0; spin < spins_; ++spin) {
-			if (value.load(std::memory_order_acquire) != old) {
-				return;
-			}
-			spin_pause();
-		}
-		while (value.load(std::memory_order_acquire) == old) {
-			value.wait(old, std::memory_order_acquire);
-		}
-	}
-
 	void serve(unsigned member) noexcept
 	{
 		for (unsigned seen = 0;;) {
-			await_change(round_, seen);
+			await_change(round_, seen, spins_);
 			seen = round_.load(std::memory_order_acquire);
 			if (stop_.load(std::memory_order_relaxed)) {
 				return;
@@ -325,8 +333,6 @@ private:
 			}
 		}
 	}
-
-	static constexpr int kSpins = 1 << 14;
 
 	unsigned size_;
 	int spins_;

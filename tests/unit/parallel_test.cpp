@@ -84,6 +84,42 @@ TEST(Workers, GrowAfterAThrowingJob)
 	EXPECT_EQ(completed.load(), 1024U);
 }
 
+// Pools whose threads spin between jobs run every index, whether started at once or on a thread of their own, and
+// are destroyed while their threads may still spin.
+TEST(Workers, SpinBetweenJobs)
+{
+	using weld::detail::Workers;
+	for (int round = 0; round < 200; ++round) {
+		Workers now(4, Workers::Wait::kSpin);
+		Workers deferred(4, std::defer_lock, Workers::Wait::kSpin);
+		for (Workers *workers : {&now, &deferred}) {
+			for (const std::size_t count : {std::size_t{64}, std::size_t{1}, std::size_t{1024}}) {
+				std::atomic<std::size_t> done{0};
+				workers->run(count, [&](std::size_t) { ++done; });
+				EXPECT_EQ(done.load(), count);
+			}
+		}
+	}
+}
+
+TEST(Workers, SpinningPoolRethrows)
+{
+	if (kThrowingStopsTheProcess) {
+		GTEST_SKIP() << "an exception stops the process in this build";
+	}
+	weld::detail::Workers workers(4, weld::detail::Workers::Wait::kSpin);
+	EXPECT_THROW(workers.run(64,
+				 [](std::size_t index) {
+					 if (index == 5) {
+						 throw std::runtime_error("worker failed");
+					 }
+				 }),
+		     std::runtime_error);
+	std::atomic<unsigned> completed{0};
+	workers.run(1024, [&](std::size_t) { ++completed; });
+	EXPECT_EQ(completed.load(), 1024U);
+}
+
 // Keys in a scrambled order over a narrow range and over a wide one, and keys that put a far larger one at every
 // place the sort samples, so that its first splits are lopsided.
 TEST(SortOn, SortsAsOneThreadDoes)
