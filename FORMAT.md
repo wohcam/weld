@@ -167,8 +167,9 @@ ahead of the copies and write behind them. For an executable-aware patch it adds
 block, 16 bytes per overlay field and 8 bytes per unit of `table_entries`; while it works old' out
 it also holds one bit per byte of old and a 1 MiB window it reads old through, in the chunk and
 source buffers it does not use yet, and adds only what does not fit in them: `ceil(old_size / 8)`
-plus 1 MiB, less twice `chunk_size` and less 1 MiB, when that is more than 0. It reports the total
-as the patch's memory need, and by default refuses a patch that needs more than 64 MiB.
+plus 1 MiB, less twice `chunk_size` and less 1 MiB, when that is more than 0. A sum or product
+above 2^64 - 1 counts as 2^64 - 1. It reports the total as the patch's memory need, and by default
+refuses a patch that needs more than 64 MiB.
 
 ## What weld writes
 
@@ -207,13 +208,14 @@ An address *maps* to the offset that the first section in header order (for ELF,
 allocated one) with a size of more than 0 gives it; an offset maps back to an address the same
 way.
 
-A directory is used when its size is more than 0 and its first and last addresses map to offsets
-of a range inside the file. The base relocation directory (index 5) holds blocks, read while 8
-bytes of it remain: a 4-byte page address and a 4-byte block size, which ends the table when it is
-under 8 or runs past the directory. Each 2-byte entry of type 10 (`DIR64`) names the page address
-plus its low 12 bits; that address is a *relocated place* when it maps to an offset with 8 bytes
-inside the file. The exception directory (index 3) holds 12-byte function entries, as many as fit
-in it.
+A directory is used when its index is below NumberOfRvaAndSizes, its size is more than 0, its first
+and last addresses map to offsets, and as many bytes as its size, from the first one's offset, lie
+inside the file; those bytes are the directory. The base relocation directory (index 5) holds
+blocks, read while 8 bytes of it remain: a 4-byte page address and a 4-byte block size, which ends
+the table when it is under 8 or runs past the directory. Each 2-byte entry of type 10 (`DIR64`)
+names the page address plus its low 12 bits; when that address maps to an offset with 8 bytes inside
+the file, the offset is a *relocated place*. The exception directory (index 3) holds 12-byte
+function entries, as many as fit in it.
 
 **ELF64 x86-64.** The file starts with `7F 45 4C 46`, byte 4 is 2, byte 5 is 1, and the 2 bytes at
 18 are 62. A file of type 2 (`ET_EXEC`, at 16) has *fixed addresses*. When there are program
@@ -227,18 +229,22 @@ code when it is `SHT_PROGBITS` with `SHF_EXECINSTR`, and *allocated* with `SHF_A
 and `.eh_frame_hdr` are the last sections of those names with a size of more than 0; with no
 `.eh_frame_hdr` section, the `PT_GNU_EH_FRAME` range stands for it when it lies inside the file.
 The relocation tables are the `SHT_RELA` sections with 24-byte entries and the `SHT_RELR` sections
-with 8-byte entries. The relocated places are the addresses every `SHT_RELR` entry relocates and
-the `r_offset` of every `R_X86_64_RELATIVE` (type 8) `SHT_RELA` entry, each when it maps to an
-offset with 8 bytes inside the file.
+with 8-byte entries. The relocated places come from the addresses every `SHT_RELR` entry
+relocates and the `r_offset` of every `R_X86_64_RELATIVE` (type 8) `SHT_RELA` entry: each that
+maps to an offset with 8 bytes inside the file gives that offset.
 
-For both formats the relocated places are then sorted, and repeated ones dropped.
+For both formats the relocated places, which are offsets, are then sorted, and repeated ones
+dropped.
 
 ### Reference fields
 
-A *field* is 4 or 8 bytes of old whose value is `sign * (target - anchor)` modulo 2^64. A field is
-found only when it lies inside the file and its target is one of the targets; for a PE code field,
-any address below SizeOfImage is. The rules find the fields in the order below, and keep a field
-only when none of its bytes belongs to a field kept before it.
+A *field* is 4 or 8 bytes of old whose value is `sign * (target - anchor)` modulo 2^64. A 4-byte
+value is sign-extended to 64 bits in pc-relative and `ehhdr` fields, and zero-extended in the
+others. A pc-relative field's anchor is counted from its own address: its offset mapped back to an
+address, without which the field is not found (an instruction's fields, below, are the exception).
+A field is found only when it lies inside the file and its target is one of the targets; for a PE
+code field, any address below SizeOfImage is. The rules find the fields in the order below, and
+keep a field only when none of its bytes belongs to a field kept before it.
 
 PE:
 
@@ -253,32 +259,44 @@ PE:
 ELF:
 
 1. `ehframe`: the records of `.eh_frame`, read while 8 bytes remain: a 4-byte length, where 0,
-   `FFFFFFFF` or a record past the section ends the walk, and a 4-byte id. A CIE (id 0) gives the
-   pointer encodings that its `z` augmentation lists after `R` and `L` (`P` is skipped). An FDE
-   (an id no larger than the FDE's distance from the start of the section) has its CIE pointer, a
-   negated pc-relative field whose anchor is its own address. When the CIE at that distance before
-   it came earlier and has FDE encoding 0x1B, and the FDE has at least 12 bytes: its `pc_begin`
-   (pc-relative, anchor its own address), and when the CIE is augmented and the LSDA pointer after
-   the augmentation length is not 0, the LSDA pointer: pc-relative for encoding 0x1B, anchor 0 for
-   0x03.
+   `FFFFFFFF` or a record past the section ends the walk, and a 4-byte id; the record is the
+   length's 4 bytes and `length` bytes after them. The id is read even when `length` is under 4;
+   nothing else past the record is read for it. A CIE (id 0) is read after its id and a version
+   byte, which is not checked: an augmentation string up to a 0 byte, two LEB128 numbers (each ends
+   at its first byte below 0x80) and one byte. When the string starts with `z`, a LEB128 length
+   follows, then one item for each of the string's letters after `z`, in order: `R` and `L` are one
+   byte each, the FDE and the LSDA pointer encodings; `P` is an encoding byte, then 4 bytes when its
+   low 4 bits are 3 or 0xB and 8 otherwise; any other letter, or the end of the record, ends the
+   reading. A CIE without `R` has FDE encoding 0, and one without `L` no LSDA encoding. An FDE is a
+   record whose id is not 0 and at most the distance from the start of the section to the id; other
+   records are passed over. An FDE's id is its CIE pointer, a negated pc-relative field whose anchor
+   is its own address. When a CIE starts `id` bytes before the FDE's id and has FDE encoding 0x1B,
+   and the FDE's length is at least 12: `pc_begin`, the 4 bytes after the id (pc-relative, anchor
+   its own address); and when the CIE's string starts with `z` and the 4 bytes after the LEB128
+   augmentation length that follows `pc_begin` and `pc_range` lie inside the record and are not 0,
+   the LSDA pointer there: pc-relative for LSDA encoding 0x1B, anchor 0 for 0x03.
 2. `abs64`: the 8 bytes at each relocated place, anchor 0.
 3. `rela`: `r_offset` and `r_addend` of every entry of the `SHT_RELA` sections, anchor 0.
 4. `ehhdr`: when `.eh_frame_hdr` has at least 12 bytes, version 1 and the encodings 0x1B, 0x03 and
    0x3B: `eh_frame_ptr` (pc-relative, anchor its own address), then both 4-byte fields of each table
-   entry, as many as its count and the section hold, signed, anchor the address of `.eh_frame_hdr`.
+   entry, as many as its count and the section hold, signed, anchor the address that the offset of
+   `.eh_frame_hdr` maps back to (no table fields when it maps back to none).
 
 Both formats:
 
 5. `rel32`, `rip32` and `abs32`: each code section with bytes in the file is swept from its
    start. At each offset one instruction is decoded from at most 15 bytes, which stop at the
-   section's end and at the next function start: the first field of each PE function entry and the
-   `pc_begin` of each ELF FDE above, mapped to offsets. Bytes that are not an instruction move the
-   sweep on by one. An instruction's rel32 or RIP-relative disp32 is a pc-relative field whose
-   anchor is the end of the instruction. In a file with fixed addresses, a 4-byte immediate and a
-   disp32 that is not RIP-relative are fields with anchor 0.
-6. `data64`, in a file with fixed addresses: the 8 bytes at each offset that is a multiple of 8
-   inside an allocated section that is not code and whose name does not start with `.eh_frame` or
-   `.rela`, anchor 0.
+   section's end and at the next function start. The function starts are the address in the first
+   field of every PE function entry and the address each `pc_begin` read above names, whether or
+   not those fields are kept, each mapped to an offset; an address that maps to none is not a
+   start. Bytes that are not an instruction move the sweep on by one. An instruction's address is
+   the swept section's address plus the instruction's distance from the section's start. Its rel32
+   or RIP-relative disp32 is a pc-relative field whose anchor is the end of the instruction. In a
+   file with fixed addresses, a 4-byte immediate and a disp32 that is not RIP-relative are fields
+   with anchor 0.
+6. `data64`, in a file with fixed addresses: each 8 bytes that start at an offset that is a
+   multiple of 8 and lie inside an allocated section that is not code and whose name does not
+   start with `.eh_frame` or `.rela`, anchor 0.
 
 The instruction decoder is weld's own, in `src/x86_decode.cpp`. Its tables are part of these
 rules: which bytes form an instruction, its length, and where its rel32, RIP-relative disp32,
@@ -289,17 +307,19 @@ rules: which bytes form an instruction, its length, and where its rel32, RIP-rel
 `project(a)` is `a` plus the shift of the last block that starts at or before `a`, or of the first
 block when all of them start after `a`; with no blocks it is `a`. A kept field's predicted value is
 `sign * (project(target) - anchor')`, where `anchor'` is `project` of the address the anchor is
-counted from (the field's own address for a pc-relative field, `.eh_frame_hdr` for `ehhdr`) plus
-the same offset as before; anchors of 0 and minus ImageBase stay as they are. A 4-byte field takes
-the low 4 bytes of its predicted value when the value fits: from -2^31 to 2^31 - 1 for pc-relative
-and `ehhdr` fields, up to 2^32 - 1 for the others; otherwise it keeps its bytes. old' is old with
-every kept field's predicted bytes and, in a PE file, the rebuilt base relocation table below;
-`overlay_fields` counts the fields and the table's words whose bytes change.
+counted from plus the same offset as before. For a pc-relative field that address is its offset
+mapped back to an address, an instruction's fields included, and a pc-relative field whose offset
+maps back to none keeps its bytes; for `ehhdr` it is the address of `.eh_frame_hdr` above; anchors
+of 0 and minus ImageBase stay as they are. A 4-byte field takes the low 4 bytes of its predicted
+value when the value fits: from -2^31 to 2^31 - 1 for pc-relative and `ehhdr` fields, up to
+2^32 - 1 for the others; otherwise it keeps its bytes. old' is old with every kept field's
+predicted bytes and, in a PE file, the rebuilt base relocation table below; `overlay_fields` counts
+the fields and the table's words whose bytes change.
 
 ### The base relocation table
 
 In a PE file whose base relocation directory is used, the rules rebuild that directory. Each
-relocated place's offset maps back to an address `a`, and the values `project(a)` modulo 2^32 are
+relocated place maps back to an address `a`, and the values `project(a)` modulo 2^32 are
 sorted, repeated ones kept. Values in a row with the same page, the value with its low 12 bits
 cleared, form a block: the page (4 bytes), the block's size in bytes (4 bytes, 8 plus 2 per
 entry), a 2-byte entry `A000` plus the low 12 bits for each value, and a 2-byte entry of 0 when
@@ -311,8 +331,10 @@ field.
 ### Table entries
 
 `table_entries` counts what the rules hold while they read old: 5 units per section header, 2 per
-program header (2 for a PE file's target range), 1 per relocated place before repeated ones are
-dropped (every `DIR64` entry of a PE file; every place an ELF `SHT_RELR` entry relocates and every
-`R_X86_64_RELATIVE` entry), 2 per PE function entry, and for ELF 2 per CIE, 1 per FDE and 1 per
-`pc_begin` read as a function start. A PE file whose base relocation directory is used adds 1 per
-relocated place after repeated ones are dropped, for the rebuilt table.
+program header (2 for a PE file's target range, even when it is empty), 1 per possible relocated
+place, whether it maps or not (every `DIR64` entry of a PE file; every place an ELF `SHT_RELR`
+entry relocates and every `R_X86_64_RELATIVE` entry), 2 per PE function entry, and for ELF 2 per
+CIE, 1 per FDE, and 1 per `pc_begin` read above whose own offset maps back to an address, counted
+before repeated starts and starts that map to no offset are dropped. A PE file whose base
+relocation directory is used adds 1 per relocated place after repeated ones are dropped, for the
+rebuilt table.
