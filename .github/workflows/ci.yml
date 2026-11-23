@@ -69,6 +69,56 @@ jobs:
       - run: cmake --version
       - run: cmake --workflow --preset ${{ matrix.preset }}
 
+  hygiene:
+    name: hygiene (format, layout, secrets)
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:44
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: wohcam/setup-fedora-toolchain@6c9c386c74cebf0c6fa0f845c1241dc012a7daeb # v1
+        with:
+          packages: clang-tools-extra cmake git python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Formatting check
+        run: |
+          git ls-files -z -- "include/*.hpp" "src/*.cpp" "src/*.hpp" "src/*.cppm" "tests/*.cpp" "tests/*.hpp" "tools/*.cpp" \
+            | xargs -0 clang-format --dry-run --Werror
+      - name: Layout and header hygiene check
+        run: cmake -DSOURCE_DIR="$PWD" -P tests/check_layout.cmake
+      - name: Secret scan
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys
+          patterns = [
+              ("private-key", re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
+              ("github-token", re.compile(rb"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b")),
+              ("github-pat", re.compile(rb"\bgithub_pat_[A-Za-z0-9_]{80,}\b")),
+              ("aws-key", re.compile(rb"\bAKIA[0-9A-Z]{16}\b")),
+              ("gcp-sa-key", re.compile(rb'"type"\s*:\s*"service_account"')),
+              ("google-api-key", re.compile(rb"\bAIza[0-9A-Za-z_-]{35}\b")),
+          ]
+          files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          hits = []
+          for raw in files:
+              if not raw:
+                  continue
+              path = raw.decode("utf-8", "surrogateescape")
+              with open(path, "rb") as f:
+                  data = f.read()
+              for name, rx in patterns:
+                  if rx.search(data):
+                      hits.append((path, name))
+          if hits:
+              for path, name in hits:
+                  print(f"secret-scan hit: {path}: {name}", file=sys.stderr)
+              sys.exit(1)
+          print(f"secret-scan clean ({len([f for f in files if f])} tracked files)")
+          PY
+
   linux:
     name: linux ${{ matrix.preset }} (CMake ${{ matrix.cmake }})
     runs-on: ubuntu-24.04
@@ -83,7 +133,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [gcc-debug, gcc-release, clang-debug, clang-release, clang-asan, clang-fuzz, clang-coverage]
+        preset: [gcc-debug, gcc-release, clang-debug, clang-release, clang-asan, clang-tsan, clang-fuzz, clang-coverage]
         cmake: [4.4.4]
         include:
           - preset: gcc-debug

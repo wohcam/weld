@@ -5,6 +5,8 @@ include(GoogleTest)
 set(weld_test_properties "")
 if(WELD_SANITIZERS MATCHES "address" OR WELD_FUZZ)
 	set(weld_test_properties ENVIRONMENT "ASAN_OPTIONS=allocator_may_return_null=1")
+elseif(WELD_SANITIZERS MATCHES "thread")
+	set(weld_test_properties ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1 allocator_may_return_null=1")
 endif()
 if(WELD_COVERAGE)
 	find_program(WELD_LLVM_PROFDATA NAMES llvm-profdata REQUIRED)
@@ -12,6 +14,9 @@ if(WELD_COVERAGE)
 	set(profiles "${PROJECT_BINARY_DIR}/coverage")
 	set(weld_test_properties ENVIRONMENT "LLVM_PROFILE_FILE=${profiles}/%p.profraw" FIXTURES_REQUIRED weld_coverage)
 endif()
+
+add_test(NAME layout_checks COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+	-P "${CMAKE_CURRENT_SOURCE_DIR}/check_layout.cmake")
 
 add_subdirectory(unit)
 add_subdirectory(exe)
@@ -48,6 +53,10 @@ if(NOT (WELD_SANITIZERS OR WELD_FUZZ OR WELD_COVERAGE))
 		"-DPREFIX=${consumer_dir}/prefix" "-DBUILD_TYPE=$<CONFIG>" -P "${consumer_script}")
 	set_tests_properties(consumer_install PROPERTIES FIXTURES_SETUP weld_consumer LABELS consumer)
 	include(GNUInstallDirs)
+	add_test(NAME consumer_layout COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+		"-DINSTALLED_INCLUDE=${consumer_dir}/prefix/${CMAKE_INSTALL_INCLUDEDIR}"
+		-P "${CMAKE_CURRENT_SOURCE_DIR}/check_layout.cmake")
+	set_tests_properties(consumer_layout PROPERTIES FIXTURES_REQUIRED weld_consumer LABELS consumer)
 	add_test(NAME consumer_cli COMMAND "${CMAKE_COMMAND}"
 		"-DWELD=${consumer_dir}/prefix/${CMAKE_INSTALL_BINDIR}/weld${CMAKE_EXECUTABLE_SUFFIX}"
 		"-DVERSION=${PROJECT_VERSION}" "-DDATA=${CMAKE_CURRENT_SOURCE_DIR}/data"

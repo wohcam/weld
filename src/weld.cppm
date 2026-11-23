@@ -29,6 +29,7 @@ import std;
 #undef WELD_EXPORT
 #define WELD_EXPORT export
 
+// MSVC emits C5244 on angle-bracket includes inside a module purview.
 extern "C++" {
 #include "weld/weld.hpp"
 }

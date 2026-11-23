@@ -53,6 +53,14 @@ if(WIN32)
 endif()
 target_link_libraries(weld PRIVATE zstd::libzstd xxHash::xxhash Threads::Threads)
 weld_target_defaults(weld)
+if(WELD_IPO_ENABLED)
+	set_property(TARGET weld PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+	if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
+		# Keep AVX2 codegen isolated to hash_avx2.cpp so LTO cannot hoist AVX2 instructions into baseline code.
+		set_property(SOURCE hash_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS
+			$<IF:$<CXX_COMPILER_ID:MSVC>,/GL-,-fno-lto>)
+	endif()
+endif()
 
 if(WELD_BUILD_MODULE)
 	add_library(weld_module STATIC)
@@ -89,6 +97,6 @@ endif()
 install(EXPORT weld-targets NAMESPACE weld:: DESTINATION "${config_dir}" ${module_export})
 configure_package_config_file("${PROJECT_SOURCE_DIR}/cmake/weld-config.cmake.in"
 	"${PROJECT_BINARY_DIR}/weld-config.cmake" INSTALL_DESTINATION "${config_dir}")
-write_basic_package_version_file("${PROJECT_BINARY_DIR}/weld-config-version.cmake" COMPATIBILITY SameMinorVersion)
+write_basic_package_version_file("${PROJECT_BINARY_DIR}/weld-config-version.cmake" COMPATIBILITY SameMajorVersion)
 install(FILES "${PROJECT_BINARY_DIR}/weld-config.cmake" "${PROJECT_BINARY_DIR}/weld-config-version.cmake"
 	DESTINATION "${config_dir}")

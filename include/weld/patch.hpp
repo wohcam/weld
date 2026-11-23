@@ -77,7 +77,8 @@ namespace detail {
 
 } // namespace detail
 
-// Reads and checks the patch header only.
+// Reads and checks the patch header only. Concurrent calls with distinct inputs and callables are safe; the
+// callable is borrowed for the call and invoked on the calling thread.
 WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> inspect(std::span<const std::byte> patch) noexcept;
 
 // NOLINTBEGIN(cppcoreguidelines-missing-std-forward): these keep only the callables' addresses, for the call.
@@ -88,6 +89,8 @@ WELD_EXPORT template<PatchSource Patch> [[nodiscard]] std::expected<PatchInfo, E
 
 // Writes the new file to out in order. On success out received exactly the new size; on error, what it received is
 // to be discarded. The callables are borrowed for the call and invoked on the calling thread, one at a time.
+// Concurrent calls with distinct inputs, outputs and callables are safe; callers must not mutate input buffers
+// during the call. Cancellation through options.stop is best-effort and may race normal completion.
 WELD_EXPORT template<OldSource Old, PatchSource Patch, Sink Out>
 [[nodiscard]] std::expected<void, Error> apply(Old &&old_file, Patch &&patch, Out &&out,
 					       const ApplyOptions &options = {}) noexcept
@@ -98,7 +101,9 @@ WELD_EXPORT template<OldSource Old, PatchSource Patch, Sink Out>
 WELD_EXPORT [[nodiscard]] std::expected<std::vector<std::byte>, Error>
 apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, const ApplyOptions &options = {}) noexcept;
 
-// Writes a patch from old_data to new_data to out, after checking that it applies.
+// Writes a patch from old_data to new_data to out, after checking that it applies. Concurrent calls with distinct
+// outputs and callables are safe; callers must not mutate input buffers during the call. Cancellation through
+// options.stop is best-effort and may race normal completion.
 WELD_EXPORT template<Sink Out>
 [[nodiscard]] std::expected<void, Error> diff(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 					      Out &&out, const DiffOptions &options = {}) noexcept

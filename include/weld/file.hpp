@@ -22,23 +22,26 @@ WELD_EXPORT struct FileOptions {
 	// right after cannot lose the file.
 	bool flush = false;
 	// Linux only, ignored elsewhere: apply_file reads the old file through a memory mapping, whose pages count as
-	// resident memory up to the old file's size. The first such call installs a SIGBUS handler for the process,
-	// which turns an old file truncated during apply into an error and hands every other SIGBUS to the handler that
-	// was in place before; a handler installed after it replaces it.
+	// resident memory up to the old file's size. The first such call installs a process-wide SIGBUS handler once
+	// (thread-safely) with thread-local fault guards, which turns an old file truncated during apply into an error
+	// and hands every other SIGBUS to the handler that was in place before; a handler installed after it replaces
+	// it.
 	bool map_old = true;
 };
 
+// Reads and checks the patch header from a file. Concurrent calls are safe.
 WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> inspect_file(const std::filesystem::path &patch) noexcept;
 
 // The output is written under a temporary name in its folder and renamed on success; on failure it is deleted. The
-// output must not be the old file or the patch.
+// output must not be the old file or the patch. Concurrent calls with distinct destination paths are safe;
+// cancellation through options.stop is best-effort and may race normal completion.
 WELD_EXPORT [[nodiscard]] std::expected<void, Error> apply_file(const std::filesystem::path &old_file,
 								const std::filesystem::path &patch,
 								const std::filesystem::path &new_file,
 								const ApplyOptions &options = {},
 								const FileOptions &file_options = {}) noexcept;
 
-// Maps both inputs into memory; the output follows the rules of apply_file.
+// Maps both inputs into memory; the output and concurrency rules follow apply_file.
 WELD_EXPORT [[nodiscard]] std::expected<void, Error> diff_file(const std::filesystem::path &old_file,
 							       const std::filesystem::path &new_file,
 							       const std::filesystem::path &patch,

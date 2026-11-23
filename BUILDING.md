@@ -38,6 +38,7 @@ cmake --workflow --preset gcc-debug
 | `gcc-debug`, `gcc-release` | GCC | Debug, Release |
 | `clang-debug`, `clang-release` | Clang | Debug with clang-tidy, Release |
 | `clang-asan` | Clang | Debug with AddressSanitizer and UndefinedBehaviorSanitizer |
+| `clang-tsan` | Clang | Release with ThreadSanitizer (module disabled) |
 | `clang-fuzz` | Clang | libFuzzer instrumentation with AddressSanitizer |
 | `clang-coverage` | Clang | Debug with source-based coverage |
 
@@ -50,9 +51,10 @@ Warnings are errors. Debug and fuzz builds turn on the standard library's precon
 `x64-windows-static` triplet does.
 
 Outside the sanitiser, fuzz and coverage presets, the `consumer_*` tests install the build into
-`build/<preset>/consumer/prefix` and build `tests/consumer` against it: with the headers and with
-`import weld` through Ninja, and in the MSVC presets also with the headers through the
-Visual Studio 2026 generator.
+`build/<preset>/consumer/prefix` and build `tests/consumer` against it: with the headers (including
+standalone compilation of each public header) and with `import weld` through Ninja, and in the MSVC
+presets also with the headers through the Visual Studio 2026 generator. `layout_checks` verifies
+header guards, public-surface isolation, include spelling and include-graph acyclicity.
 
 `clang-coverage` writes the line coverage of `src/` to `build/clang-coverage/coverage/report.txt`
 and prints it in the `coverage_report` test.
@@ -92,9 +94,10 @@ cd build/clang-fuzz/tests/fuzz
 | `WELD_IMPORT_STD` | on where `WELD_BUILD_MODULE` is, with CMake 4.5, except Windows sanitiser and fuzz builds | weld's own sources use `import std;` |
 | `WELD_CLANG_TIDY` | off | Run clang-tidy on weld's sources |
 | `WELD_HARDENED_STDLIB` | off | Standard library precondition checks |
-| `WELD_SANITIZERS` | empty | `address`, `undefined` |
+| `WELD_SANITIZERS` | empty | `address`, `undefined`, `thread` |
 | `WELD_FUZZ` | off | libFuzzer instrumentation (Clang, clang-cl) |
 | `WELD_COVERAGE` | off | Clang source-based coverage and the `coverage_report` test |
+| `WELD_IPO` | off | Interprocedural optimisation (`CheckIPOSupported`) in release builds |
 
 Turning `WELD_BUILD_MODULE` or `WELD_IMPORT_STD` on where its conditions do not hold stops the
 configure step. The header library builds either way.

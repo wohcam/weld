@@ -204,6 +204,18 @@
       }
     },
     {
+      "name": "clang-tsan",
+      "displayName": "Clang, release with ThreadSanitizer",
+      "inherits": [
+        "clang",
+        "release"
+      ],
+      "cacheVariables": {
+        "WELD_SANITIZERS": "thread",
+        "WELD_BUILD_MODULE": "OFF"
+      }
+    },
+    {
       "name": "clang-fuzz",
       "displayName": "Clang, libFuzzer and AddressSanitizer",
       "inherits": [
@@ -283,6 +295,10 @@
     {
       "name": "clang-asan",
       "configurePreset": "clang-asan"
+    },
+    {
+      "name": "clang-tsan",
+      "configurePreset": "clang-tsan"
     },
     {
       "name": "clang-fuzz",
@@ -371,6 +387,16 @@
     {
       "name": "clang-asan",
       "configurePreset": "clang-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clang-tsan",
+      "configurePreset": "clang-tsan",
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1 allocator_may_return_null=1"
+      },
       "output": {
         "outputOnFailure": true
       }
@@ -575,6 +601,23 @@
         {
           "type": "test",
           "name": "clang-asan"
+        }
+      ]
+    },
+    {
+      "name": "clang-tsan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "clang-tsan"
+        },
+        {
+          "type": "build",
+          "name": "clang-tsan"
+        },
+        {
+          "type": "test",
+          "name": "clang-tsan"
         }
       ]
     },
