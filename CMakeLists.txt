@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 4.4)
+cmake_minimum_required(VERSION 4.5)
 
 project(weld VERSION 1.0.0 DESCRIPTION "Binary diff and patch library with its own patch format" LANGUAGES CXX)
 

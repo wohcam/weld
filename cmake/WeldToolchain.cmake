@@ -19,20 +19,22 @@ if(CMAKE_GENERATOR MATCHES "^Ninja"
 			OR (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)))
 	set(weld_module_supported ON)
 endif()
+# CMake 4.5 advertises import std readiness by populating CMAKE_CXX_STDLIB_MODULES_JSON.
 # The MSVC STL's std module ignores _DISABLE_STL_ANNOTATION.
 set(weld_import_std_supported OFF)
-if(weld_module_supported AND CMAKE_VERSION VERSION_GREATER_EQUAL 4.5 AND NOT (MSVC AND (WELD_SANITIZERS OR WELD_FUZZ)))
+if(weld_module_supported AND CMAKE_CXX_STDLIB_MODULES_JSON AND NOT (MSVC AND (WELD_SANITIZERS OR WELD_FUZZ)))
 	set(weld_import_std_supported ON)
 endif()
 
 option(WELD_BUILD_MODULE "Build the weld module (Ninja generators only)" ${weld_module_supported})
-option(WELD_IMPORT_STD "Reach the standard library through import std (CMake 4.5 and Ninja)" ${weld_import_std_supported})
+option(WELD_IMPORT_STD "Reach the standard library through import std (Ninja generators with stdlib module metadata)" ${weld_import_std_supported})
 if(WELD_BUILD_MODULE AND NOT weld_module_supported)
 	message(FATAL_ERROR "WELD_BUILD_MODULE needs a Ninja generator and MSVC 19.51, Clang 22 or GCC 16")
 endif()
 if(WELD_IMPORT_STD AND NOT weld_import_std_supported)
-	message(FATAL_ERROR "WELD_IMPORT_STD needs CMake 4.5 and the conditions of WELD_BUILD_MODULE, and does not work"
-		" with the MSVC STL together with sanitizers or fuzzing")
+	message(FATAL_ERROR "WELD_IMPORT_STD needs the conditions of WELD_BUILD_MODULE and discovered stdlib module"
+		" metadata (CMAKE_CXX_STDLIB_MODULES_JSON), and does not work with the MSVC STL together with"
+		" sanitizers or fuzzing")
 endif()
 
 if(WELD_CLANG_TIDY)

@@ -1,9 +1,13 @@
+#if WELD_CONSUMER_IMPORT_STD
+import std;
+#else
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <vector>
+#endif
 
 import weld;
 

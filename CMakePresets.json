@@ -2,7 +2,7 @@
   "version": 6,
   "cmakeMinimumRequired": {
     "major": 4,
-    "minor": 4,
+    "minor": 5,
     "patch": 0
   },
   "configurePresets": [
@@ -211,8 +211,7 @@
         "release"
       ],
       "cacheVariables": {
-        "WELD_SANITIZERS": "thread",
-        "WELD_BUILD_MODULE": "OFF"
+        "WELD_SANITIZERS": "thread"
       }
     },
     {

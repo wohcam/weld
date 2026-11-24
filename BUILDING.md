@@ -3,11 +3,10 @@
 ## Requirements
 
 - Windows: Visual Studio 2026 with the C++ and ClangCL workloads (MSVC 14.51, clang-cl 22),
-  CMake 4.4 or newer, Ninja, and vcpkg at `%VCPKG_ROOT%`.
+  CMake 4.5 or newer, Ninja, and vcpkg at `%VCPKG_ROOT%`.
 - Linux: GCC 16 or Clang 22 with libstdc++ and its static library (the tool links it statically;
   `libstdc++-static` on Fedora), clang-tidy, compiler-rt and llvm (for the sanitiser, fuzz and
-  coverage presets), CMake 4.4 or newer, Ninja, and vcpkg at `$VCPKG_ROOT`.
-- CMake 4.5 for `import std`.
+  coverage presets), CMake 4.5 or newer, Ninja, and vcpkg at `$VCPKG_ROOT`.
 
 vcpkg installs zstd, xxHash and GoogleTest into the build folder from `vcpkg.json`.
 `third_party/zstd/` holds the decoder sources of the same zstd release, which the build compiles a
@@ -38,7 +37,7 @@ cmake --workflow --preset gcc-debug
 | `gcc-debug`, `gcc-release` | GCC | Debug, Release |
 | `clang-debug`, `clang-release` | Clang | Debug with clang-tidy, Release |
 | `clang-asan` | Clang | Debug with AddressSanitizer and UndefinedBehaviorSanitizer |
-| `clang-tsan` | Clang | Release with ThreadSanitizer (module disabled) |
+| `clang-tsan` | Clang | Release with ThreadSanitizer |
 | `clang-fuzz` | Clang | libFuzzer instrumentation with AddressSanitizer |
 | `clang-coverage` | Clang | Debug with source-based coverage |
 
@@ -91,7 +90,7 @@ cd build/clang-fuzz/tests/fuzz
 | `WELD_BUILD_TESTS` | on when weld is the top-level project | Build the tests |
 | `WELD_BUILD_TOOL` | on when weld is the top-level project | Build the `weld` tool (the tests build it too) |
 | `WELD_BUILD_MODULE` | on with a Ninja generator and MSVC 19.51, Clang 22 or GCC 16 | Build `weld::module` |
-| `WELD_IMPORT_STD` | on where `WELD_BUILD_MODULE` is, with CMake 4.5, except Windows sanitiser and fuzz builds | weld's own sources use `import std;` |
+| `WELD_IMPORT_STD` | on where `WELD_BUILD_MODULE` is and CMake discovers stdlib module metadata (`CMAKE_CXX_STDLIB_MODULES_JSON`), except Windows sanitiser and fuzz builds | weld's own sources use `import std;` |
 | `WELD_CLANG_TIDY` | off | Run clang-tidy on weld's sources |
 | `WELD_HARDENED_STDLIB` | off | Standard library precondition checks |
 | `WELD_SANITIZERS` | empty | `address`, `undefined`, `thread` |
@@ -109,8 +108,7 @@ cmake --install build/msvc-release --prefix <prefix>
 ```
 
 installs the headers, `weld` and (with the module) `weld_module` and `weld.cppm`, the `weld` tool,
-and the CMake package `weld` with targets `weld::weld` and `weld::module`. A vcpkg port build (CMake 4.4,
-Ninja) gets the module with `import std` off.
+and the CMake package `weld` with targets `weld::weld` and `weld::module`.
 
 Point a downstream project's `CMAKE_PREFIX_PATH` at the installation and at the matching
 zstd and xxHash installations, or resolve the dependencies through the same vcpkg toolchain

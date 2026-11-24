@@ -46,7 +46,7 @@ target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/inc
 	"${PROJECT_SOURCE_DIR}/include/weld/patch.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/version.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/weld.hpp")
-target_compile_features(weld PUBLIC $<IF:$<CXX_COMPILER_ID:MSVC>,cxx_std_23,cxx_std_26>)
+target_compile_features(weld PUBLIC cxx_std_23 PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,cxx_std_23,cxx_std_26>)
 target_compile_definitions(weld PRIVATE WELD_VERSION="${PROJECT_VERSION}" XXH_STATIC_LINKING_ONLY ZSTD_STATIC_LINKING_ONLY)
 if(WIN32)
 	target_compile_definitions(weld PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
