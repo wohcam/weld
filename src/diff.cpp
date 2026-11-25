@@ -66,27 +66,36 @@ template<class Index>
 std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Workers &workers, const DiffOptions &options)
 {
 	std::vector<Index> sa(packed.old_view.size());
-	if (packed.old_view.size() >= kParallelIndex) {
-		build_suffix_array<Index>(packed.old_view, sa, workers);
-	} else {
-		build_suffix_array<Index>(packed.old_view, sa);
+	{
+		if (packed.old_view.size() >= kParallelIndex) {
+			build_suffix_array<Index>(packed.old_view, sa, workers);
+		} else {
+			build_suffix_array<Index>(packed.old_view, sa);
+		}
 	}
-	const std::vector<Index> ranges = prefix_ranges<Index>(packed.old_view, sa, workers);
+	std::vector<Index> ranges;
+	{
+		ranges = prefix_ranges<Index>(packed.old_view, sa, workers);
+	}
 	const std::size_t blocks = (packed.new_view.size() + kSearchBlock - 1) / kSearchBlock;
 	std::vector<std::vector<Copy>> found(blocks);
 	held += (sa.size() + ranges.size()) * sizeof(Index);
-	std::atomic<std::size_t> next{0};
-	workers.run(threads_within(options.memory_budget, held, kSearchThreadMemory, workers.count()), [&](std::size_t) {
-		for (std::size_t block = next++; block < blocks && !options.stop.stop_requested(); block = next++) {
-			const std::size_t begin = block * kSearchBlock;
-			const auto part =
-				packed.new_view.subspan(begin, std::min(kSearchBlock, packed.new_view.size() - begin));
-			found[block] = match<Index>(packed.old_view, sa, ranges, part, nullptr, LiteralPricing::kPlain);
-			for (Copy &copy : found[block]) {
-				copy.new_pos += begin;
-			}
-		}
-	});
+	{
+		std::atomic<std::size_t> next{0};
+		workers.run(threads_within(options.memory_budget, held, kSearchThreadMemory, workers.count()),
+			    [&](std::size_t) {
+				    for (std::size_t block = next++; block < blocks && !options.stop.stop_requested();
+					 block = next++) {
+					    const std::size_t begin = block * kSearchBlock;
+					    const auto part = packed.new_view.subspan(
+						    begin, std::min(kSearchBlock, packed.new_view.size() - begin));
+					    found[block] = match<Index>(packed.old_view, sa, ranges, part, nullptr, LiteralPricing::kPlain);
+					    for (Copy &copy : found[block]) {
+						    copy.new_pos += begin;
+					    }
+				    }
+			    });
+	}
 	std::vector<Copy> copies;
 	for (const std::vector<Copy> &part : found) {
 		copies.insert(copies.end(), part.begin(), part.end());
@@ -97,11 +106,17 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 			      Workers &workers, const DiffOptions &options, unsigned restore_workers)
 {
-	const std::vector<Copy> blocks = match_blocks(old_data, new_data, workers);
+	std::vector<Copy> blocks;
+	{
+		blocks = match_blocks(old_data, new_data, workers);
+	}
 	if (options.stop.stop_requested()) {
 		return {};
 	}
-	const Packed packed = pack(old_data, new_data, blocks, workers);
+	Packed packed;
+	{
+		packed = pack(old_data, new_data, blocks, workers);
+	}
 	const std::uint64_t held =
 		(packed.old_bytes ? packed.old_view.size() : 0) + (packed.new_bytes ? packed.new_view.size() : 0);
 	std::vector<Copy> copies;
@@ -114,7 +129,9 @@ std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<con
 				 ? search_copies<std::uint32_t>(packed, held, workers, options)
 				 : search_copies<std::uint64_t>(packed, held, workers, options);
 	}
-	return unpack(std::move(copies), packed, blocks, old_data, new_data);
+	{
+		return unpack(std::move(copies), packed, blocks, old_data, new_data);
+	}
 }
 
 struct Compare {
@@ -176,19 +193,22 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 		return patch;
 	}
 
-	SpanSource source{*patch};
-	Compare compare{new_data};
-	ApplyOptions check;
-	check.memory_limit = std::numeric_limits<std::uint64_t>::max();
-	check.verify_old = false;
-	check.stop = options.stop;
-	ApplyThreads threads = apply_threads(patch->size());
-	threads.finder = std::min(threads.finder, requested_workers);
-	SpanOld old_file{old_data};
-	std::expected<void, Error> applied =
-		layout.check_buffers ? apply_buffered(old_reader(old_file), patch_reader(source), writer(compare),
-						      check, threads, *layout.check_buffers)
-				     : apply_in_memory(old_data, patch_reader(source), writer(compare), check, threads);
+	std::expected<void, Error> applied;
+	{
+		SpanSource source{*patch};
+		Compare compare{new_data};
+		ApplyOptions check;
+		check.memory_limit = std::numeric_limits<std::uint64_t>::max();
+		check.verify_old = false;
+		check.stop = options.stop;
+		ApplyThreads threads = apply_threads(patch->size());
+		threads.finder = std::min(threads.finder, requested_workers);
+		SpanOld old_file{old_data};
+		applied = layout.check_buffers
+				  ? apply_buffered(old_reader(old_file), patch_reader(source), writer(compare), check,
+						   threads, *layout.check_buffers)
+				  : apply_in_memory(old_data, patch_reader(source), writer(compare), check, threads);
+	}
 	if (!applied) {
 		if (applied.error().code == ErrorCode::kCancelled) {
 			return std::unexpected(std::move(applied.error()));
@@ -209,20 +229,28 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 {
 	ExeFile old_file(old_data);
 	TableBudget budget;
-	const std::expected<Image, ImageError> image = parse_image(old_file, budget);
+	std::expected<Image, ImageError> image = std::unexpected(ImageError::kUnknownFormat);
+	{
+		image = parse_image(old_file, budget);
+	}
 	if (!image) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the old file is not an executable"));
 	}
 	std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(old_data.size())));
 	std::vector<OverlayField> overlay;
 	Workers workers(thread_count(options.threads));
-	if (!predict(*image, old_file, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay,
-		     &workers)) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	{
+		if (!predict(*image, old_file, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay,
+			     &workers)) {
+			return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+		}
 	}
 	taken = {};
-	std::vector<std::byte> old_prime(old_data.begin(), old_data.end());
-	apply_overlay(overlay, 0, old_prime);
+	std::vector<std::byte> old_prime;
+	{
+		old_prime.assign(old_data.begin(), old_data.end());
+		apply_overlay(overlay, 0, old_prime);
+	}
 	std::vector<std::byte> map_bytes;
 	encode_map(map, map_bytes);
 	const Predicted predicted{.old_prime = old_prime,
@@ -250,16 +278,25 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	if (!best || !options.executable_aware || best->size() * kSkipBelow < new_data.size()) {
 		return best;
 	}
-	const std::expected<Image, ImageError> old_image = parse_image(old_data);
-	const std::expected<Image, ImageError> new_image = parse_image(new_data);
+	std::expected<Image, ImageError> old_image = std::unexpected(ImageError::kUnknownFormat);
+	std::expected<Image, ImageError> new_image = std::unexpected(ImageError::kUnknownFormat);
+	{
+		old_image = parse_image(old_data);
+		new_image = parse_image(new_data);
+	}
 	if (!old_image || !new_image || old_image->format != new_image->format) {
 		return best;
 	}
 	Workers workers(thread_count(options.threads));
-	const std::vector<Reference> old_refs = find_references(*old_image, old_data, &workers);
+	std::vector<Reference> old_refs;
+	{
+		old_refs = find_references(*old_image, old_data, &workers);
+	}
 	for (int candidate = 0; candidate < kCandidates; ++candidate) {
-		const std::vector<Block> map =
-			vote_map(*new_image, new_data, old_refs, entry_copies(copies, layout.chunk_size));
+		std::vector<Block> map;
+		{
+			map = vote_map(*new_image, new_data, old_refs, entry_copies(copies, layout.chunk_size));
+		}
 		std::expected<std::vector<std::byte>, Error> patch =
 			executable_patch(old_data, new_data, map, options, layout, &copies);
 		if (!patch) {

@@ -398,20 +398,24 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 						    const EncodeOptions &options, const ExeEncoding *exe)
 {
 	BodyBuilder builder(old_data, new_data, options.chunk_size);
-	std::uint64_t at = 0;
-	for (const Copy &copy : copies) {
-		builder.literal(at, copy.new_pos - at);
-		builder.copy(copy);
-		at = copy.new_pos + copy.length;
+	{
+		std::uint64_t at = 0;
+		for (const Copy &copy : copies) {
+			builder.literal(at, copy.new_pos - at);
+			builder.copy(copy);
+			at = copy.new_pos + copy.length;
+		}
+		builder.literal(at, new_data.size() - at);
+		builder.finish();
 	}
-	builder.literal(at, new_data.size() - at);
-	builder.finish();
 
 	Header header;
 	header.old_size = old_data.size();
 	header.new_size = new_data.size();
-	header.old_hash = exe != nullptr ? exe->old_hash : hash_of(old_data);
-	header.new_hash = hash_of(new_data);
+	{
+		header.old_hash = exe != nullptr ? exe->old_hash : hash_of(old_data);
+		header.new_hash = hash_of(new_data);
+	}
 	if (exe != nullptr) {
 		header.flags = kExecutableAware;
 		header.exe = exe->group;
@@ -421,7 +425,11 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 	header.control_size = builder.max_control();
 	header.runs_size = builder.max_runs();
 	const std::uint64_t held = builder.body().capacity() + copies.size_bytes();
-	std::expected<std::vector<std::byte>, Error> frame = compress(builder.body(), options, held, header.window_log);
+	std::expected<std::vector<std::byte>, Error> frame =
+		std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""));
+	{
+		frame = compress(builder.body(), options, held, header.window_log);
+	}
 	if (!frame) {
 		return frame;
 	}
@@ -430,7 +438,10 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 	if (exe != nullptr) {
 		std::uint64_t map_window_log = 0;
 		std::expected<std::vector<std::byte>, Error> compressed =
-			compress(exe->map, options, frame->size(), map_window_log);
+			std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""));
+		{
+			compressed = compress(exe->map, options, frame->size(), map_window_log);
+		}
 		if (!compressed) {
 			return compressed;
 		}

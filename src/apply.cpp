@@ -831,17 +831,19 @@ public:
 	std::expected<void, Error> run(const ApplyOptions &options) noexcept
 	{
 		std::expected<void, Error> decoded = decode(options);
-		if (behind_ != nullptr) {
-			if (std::expected<void, Error> written = behind_->finish(); !written) {
-				return written;
+		{
+			if (behind_ != nullptr) {
+				if (std::expected<void, Error> written = behind_->finish(); !written) {
+					return written;
+				}
 			}
-		}
-		if (!decoded) {
-			return decoded;
-		}
-		if ((behind_ != nullptr ? behind_->digest() : hasher_.digest()) != header_.new_hash) {
-			return std::unexpected(make_error(ErrorCode::kNewMismatch, body_.offset(),
-							  "the new file's hash does not match the patch"));
+			if (!decoded) {
+				return decoded;
+			}
+			if ((behind_ != nullptr ? behind_->digest() : hasher_.digest()) != header_.new_hash) {
+				return std::unexpected(make_error(ErrorCode::kNewMismatch, body_.offset(),
+								  "the new file's hash does not match the patch"));
+			}
 		}
 		return {};
 	}
@@ -857,20 +859,24 @@ private:
 				return result;
 			}
 		}
-		if (std::expected<void, Error> result = body_.finish(); !result) {
-			return result;
-		}
-		if (memory_ != nullptr) {
-			if (verify_old_ && !hash_memory()) {
-				return memory_failed();
+		{
+			if (std::expected<void, Error> result = body_.finish(); !result) {
+				return result;
 			}
-		} else if (std::expected<void, Error> result = hash_through(header_.old_size, header_.old_size);
-			   !result) {
-			return result;
 		}
-		if (verify_old_ && old_hasher_.digest() != header_.old_hash) {
-			return std::unexpected(make_error(ErrorCode::kOldMismatch, body_.offset(),
-							  "the old file's hash does not match the patch"));
+		{
+			if (memory_ != nullptr) {
+				if (verify_old_ && !hash_memory()) {
+					return memory_failed();
+				}
+			} else if (std::expected<void, Error> result = hash_through(header_.old_size, header_.old_size);
+				   !result) {
+				return result;
+			}
+			if (verify_old_ && old_hasher_.digest() != header_.old_hash) {
+				return std::unexpected(make_error(ErrorCode::kOldMismatch, body_.offset(),
+								  "the old file's hash does not match the patch"));
+			}
 		}
 		return {};
 	}
@@ -882,40 +888,50 @@ private:
 
 	std::expected<void, Error> chunk() noexcept
 	{
-		std::expected<ChunkSizes, Error> sizes = body_.chunk_header();
-		if (!sizes) {
-			return std::unexpected(std::move(sizes.error()));
-		}
-		const auto [length, control_length, runs_length, others_length] = *sizes;
-		if (length == 0 || length > header_.chunk_size || length > header_.new_size - produced_) {
-			return invalid("a chunk has a bad size");
-		}
-		if (control_length > header_.control_size || runs_length > header_.runs_size) {
-			return invalid("a chunk has more control or run bytes than the header allows");
-		}
-		const std::span<std::byte> control = buffers_.control.first(static_cast<std::size_t>(control_length));
-		if (std::expected<void, Error> result = body_.control(control.size()); !result) {
-			return result;
-		}
+		std::uint64_t length = 0;
+		std::uint64_t runs_length = 0;
+		std::uint64_t others_length = 0;
 		std::uint64_t copied = 0;
 		std::size_t count = 0;
-		Control entries(control, old_pos_, header_.old_size, length);
-		while (!entries.at_end()) {
-			const std::optional<Entry> entry = entries.next();
-			if (!entry) {
-				return invalid("a control entry is out of range");
+		{
+			std::expected<ChunkSizes, Error> sizes = body_.chunk_header();
+			if (!sizes) {
+				return std::unexpected(std::move(sizes.error()));
 			}
-			if (count == buffers_.jobs.size()) {
-				return invalid("a chunk has more control entries than its bytes allow");
+			const auto [chunk_length, control_length, chunk_runs, chunk_others] = *sizes;
+			length = chunk_length;
+			runs_length = chunk_runs;
+			others_length = chunk_others;
+			if (length == 0 || length > header_.chunk_size || length > header_.new_size - produced_) {
+				return invalid("a chunk has a bad size");
 			}
-			buffers_.jobs[count++] = {entry->old_pos, entry->copy, entry->literal, 0};
-			copied += entry->copy;
-		}
-		if (entries.room() != 0) {
-			return invalid("a chunk's control entries do not add up to its size");
-		}
-		if (others_length > copied) {
-			return invalid("a chunk has more difference bytes than copied bytes");
+			if (control_length > header_.control_size || runs_length > header_.runs_size) {
+				return invalid("a chunk has more control or run bytes than the header allows");
+			}
+			const std::span<std::byte> control =
+				buffers_.control.first(static_cast<std::size_t>(control_length));
+			if (std::expected<void, Error> result = body_.control(control.size()); !result) {
+				return result;
+			}
+			Control entries(control, old_pos_, header_.old_size, length);
+			while (!entries.at_end()) {
+				const std::optional<Entry> entry = entries.next();
+				if (!entry) {
+					return invalid("a control entry is out of range");
+				}
+				if (count == buffers_.jobs.size()) {
+					return invalid("a chunk has more control entries than its bytes allow");
+				}
+				buffers_.jobs[count++] = {entry->old_pos, entry->copy, entry->literal, 0};
+				copied += entry->copy;
+			}
+			if (entries.room() != 0) {
+				return invalid("a chunk's control entries do not add up to its size");
+			}
+			if (others_length > copied) {
+				return invalid("a chunk has more difference bytes than copied bytes");
+			}
+			old_pos_ = entries.old_pos();
 		}
 
 		const std::span<std::byte> runs_bytes = buffers_.runs.first(static_cast<std::size_t>(runs_length));
@@ -925,12 +941,14 @@ private:
 		if (behind_ != nullptr) {
 			behind_->wait_all();
 		}
-		if (std::expected<void, Error> result = body_.runs_and_data(runs_bytes.size(), data); !result) {
-			return result;
-		}
 		Runs runs(runs_bytes);
-		if (!runs.check(copied, others_length)) {
-			return invalid("a chunk's zero runs do not match its copies");
+		{
+			if (std::expected<void, Error> result = body_.runs_and_data(runs_bytes.size(), data); !result) {
+				return result;
+			}
+			if (!runs.check(copied, others_length)) {
+				return invalid("a chunk's zero runs do not match its copies");
+			}
 		}
 		if (memory_ == nullptr) {
 			// The back window lies in a buffer the previous chunk wrote over.
@@ -948,29 +966,31 @@ private:
 		const std::span<const std::byte> others = data.first(static_cast<std::size_t>(others_length));
 		std::size_t other_at = 0;
 		auto literal_at = static_cast<std::size_t>(others_length);
-		for (const Job &job : buffers_.jobs.first(count)) {
-			if (std::expected<void, Error> result = streaming_ ? stream(job, runs, others, other_at)
-									   : copy(job, runs, others, other_at);
-			    !result) {
-				return result;
-			}
-			for (auto left = static_cast<std::size_t>(job.literal); left > 0;) {
-				const std::size_t piece = std::min(left, slot_size_);
-				if (std::expected<void, Error> result = body_.data(literal_at + piece); !result) {
-					return result;
-				}
-				if (std::expected<void, Error> result = write(data.subspan(literal_at, piece));
+		{
+			for (const Job &job : buffers_.jobs.first(count)) {
+				if (std::expected<void, Error> result = streaming_ ? stream(job, runs, others, other_at)
+										   : copy(job, runs, others, other_at);
 				    !result) {
 					return result;
 				}
-				literal_at += piece;
-				left -= piece;
+				for (auto left = static_cast<std::size_t>(job.literal); left > 0;) {
+					const std::size_t piece = std::min(left, slot_size_);
+					if (std::expected<void, Error> result = body_.data(literal_at + piece);
+					    !result) {
+						return result;
+					}
+					if (std::expected<void, Error> result = write(data.subspan(literal_at, piece));
+					    !result) {
+						return result;
+					}
+					literal_at += piece;
+					left -= piece;
+				}
+			}
+			if (std::expected<void, Error> result = flush(); !result) {
+				return result;
 			}
 		}
-		if (std::expected<void, Error> result = flush(); !result) {
-			return result;
-		}
-		old_pos_ = entries.old_pos();
 		produced_ += length;
 		return {};
 	}
@@ -1593,11 +1613,16 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 			std::clamp<std::uint64_t>(old.size() / kFinderBytesPerThread, 1, threads));
 		Workers workers(count, std::defer_lock, Workers::Wait::kSpin);
 		map.reserve(static_cast<std::size_t>(header.exe.map_blocks));
-		if (std::expected<void, Error> result = read_map(body, input, header, scratch, map); !result) {
-			return result;
+		{
+			if (std::expected<void, Error> result = read_map(body, input, header, scratch, map); !result) {
+				return result;
+			}
 		}
 		TableBudget budget(header.exe.table_entries);
-		const std::expected<Image, ImageError> image = parse_image(old, budget);
+		std::expected<Image, ImageError> image = std::unexpected(ImageError::kUnknownFormat);
+		{
+			image = parse_image(old, budget);
+		}
 		if (old.failed()) {
 			return failed(ErrorCode::kIo, "reading the old file failed");
 		}
@@ -1610,8 +1635,11 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 		overlay.reserve(static_cast<std::size_t>(header.exe.overlay_fields));
 		const std::span<std::byte> taken = scratch.first(static_cast<std::size_t>(taken_bytes(old.size())));
 		std::ranges::fill(taken, std::byte{0});
-		const bool found =
-			predict(*image, old, map, taken, budget, header.exe.overlay_fields, overlay, &workers, scratch);
+		bool found = false;
+		{
+			found = predict(*image, old, map, taken, budget, header.exe.overlay_fields, overlay, &workers,
+					scratch);
+		}
 		if (old.failed()) {
 			return failed(ErrorCode::kIo, "reading the old file failed");
 		}
@@ -1646,22 +1674,25 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 {
 	std::array<std::byte, kHeaderBufferSize> header_buffer{};
 	PatchInput input(patch, header_buffer);
-	std::expected<Header, Error> header = decode_header(input);
-	if (!header) {
-		return std::unexpected(std::move(header.error()));
-	}
+	std::expected<Header, Error> header = std::unexpected(make_error(ErrorCode::kInvalidPatch, 0, ""));
 	std::uint64_t old_size = 0;
-	if (!old_file.size(old_file.context, old_size)) {
-		return std::unexpected(
-			make_error(ErrorCode::kIo, input.offset(), "reading the old file's size failed"));
-	}
-	if (header->old_size != old_size) {
-		return std::unexpected(make_error(ErrorCode::kOldMismatch, input.offset(),
-						  "the old file's size does not match the patch"));
-	}
-	if (memory_needed(*header) > options.memory_limit) {
-		return std::unexpected(
-			make_error(ErrorCode::kLimits, input.offset(), "the patch needs more memory than allowed"));
+	{
+		header = decode_header(input);
+		if (!header) {
+			return std::unexpected(std::move(header.error()));
+		}
+		if (!old_file.size(old_file.context, old_size)) {
+			return std::unexpected(
+				make_error(ErrorCode::kIo, input.offset(), "reading the old file's size failed"));
+		}
+		if (header->old_size != old_size) {
+			return std::unexpected(make_error(ErrorCode::kOldMismatch, input.offset(),
+							  "the old file's size does not match the patch"));
+		}
+		if (memory_needed(*header) > options.memory_limit) {
+			return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
+							  "the patch needs more memory than allowed"));
+		}
 	}
 
 	const std::size_t workspace_size = zstd_stream_size(std::size_t{1} << header->window_log);
@@ -1679,27 +1710,31 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	const std::uint64_t source_size = header->chunk_size + sizes.old_window;
 	const std::uint64_t finder = header->executable_aware() ? taken_bytes(old_size) + kFinderWindow : 0;
 	const std::size_t map_from = sizes.map_from;
-	if (!workspace.allocate(workspace_size, map_from) || !patch_buffer.allocate(kPatchBufferSize, map_from) ||
-	    !work.allocate(std::max(header->chunk_size + source_size, finder), map_from) ||
-	    !control.allocate(header->control_size, map_from) || !runs.allocate(header->runs_size, map_from) ||
-	    !out_buffer.allocate(sizes.output, map_from) || !jobs.allocate(job_count, map_from) ||
-	    !order.allocate(job_count, map_from)) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+	const ZstdDecoder &zstd = zstd_decoder();
+	ZSTD_DStream *stream = nullptr;
+	{
+		if (!workspace.allocate(workspace_size, map_from) ||
+		    !patch_buffer.allocate(kPatchBufferSize, map_from) ||
+		    !work.allocate(std::max(header->chunk_size + source_size, finder), map_from) ||
+		    !control.allocate(header->control_size, map_from) || !runs.allocate(header->runs_size, map_from) ||
+		    !out_buffer.allocate(sizes.output, map_from) || !jobs.allocate(job_count, map_from) ||
+		    !order.allocate(job_count, map_from)) {
+			return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+		}
+		input.rebind(patch_buffer.span());
+		stream = zstd.init_static(workspace.span().data(), workspace_size);
+		if (stream == nullptr || ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_windowLogMax,
+									 static_cast<int>(header->window_log))) != 0) {
+			return std::unexpected(
+				make_error(ErrorCode::kOutOfMemory, input.offset(), "zstd could not start"));
+		}
+		if (std::expected<void, Error> result = check_frame(input, *header); !result) {
+			return result;
+		}
 	}
 	const std::span<std::byte> chunk = work.span().first(static_cast<std::size_t>(header->chunk_size));
 	const std::span<std::byte> source = work.span().subspan(static_cast<std::size_t>(header->chunk_size),
 								static_cast<std::size_t>(source_size));
-	input.rebind(patch_buffer.span());
-
-	const ZstdDecoder &zstd = zstd_decoder();
-	ZSTD_DStream *stream = zstd.init_static(workspace.span().data(), workspace_size);
-	if (stream == nullptr ||
-	    ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_windowLogMax, static_cast<int>(header->window_log))) != 0) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "zstd could not start"));
-	}
-	if (std::expected<void, Error> result = check_frame(input, *header); !result) {
-		return result;
-	}
 	Body body(input, zstd, stream);
 	std::vector<Block> map;
 	std::vector<OverlayField> overlay;
