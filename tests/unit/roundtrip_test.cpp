@@ -1,6 +1,6 @@
-#include "encoder.hpp"
-#include "matcher.hpp"
-#include "memory_io.hpp"
+#include "format/encoder.hpp"
+#include "match/matcher.hpp"
+#include "engine/memory_io.hpp"
 #include "test_data.hpp"
 #include "test_threads.hpp"
 

@@ -12,7 +12,7 @@ vcpkg installs zstd, xxHash and GoogleTest into the build folder from `vcpkg.jso
 `third_party/zstd/` holds the decoder sources of the same zstd release, which the build compiles a
 second time for BMI2. When vcpkg's zstd moves to a new release, replace those files with the new
 release's copies, run `python third_party/zstd/names.py`, and update the version check in
-`src/zstd_decoder.cpp`.
+`src/format/zstd_decoder.cpp`.
 
 ## Presets
 

@@ -1,6 +1,6 @@
 // Writes the deterministic writer samples to a caller-selected directory.
 #include "fixture_data.hpp"
-#include "memory_io.hpp"
+#include "engine/memory_io.hpp"
 
 #include <weld/weld.hpp>
 

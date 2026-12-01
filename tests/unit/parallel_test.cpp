@@ -1,7 +1,7 @@
-#include "parallel.hpp"
+#include "core/parallel.hpp"
 
 #ifdef __linux__
-#include "memory_io.hpp"
+#include "engine/memory_io.hpp"
 
 #include <pthread.h>
 #include <sched.h>

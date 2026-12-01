@@ -3,7 +3,7 @@
 // The code bytes come from the raw bytes objdump prints, so the file itself is not read. A prefix objdump prints on
 // its own line joins the instruction after it; bytes objdump cannot decode are left out.
 
-#include "x86_decode.hpp"
+#include "exe/x86_decode.hpp"
 
 #include <algorithm>
 #include <array>

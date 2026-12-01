@@ -4,11 +4,11 @@
 // Copies are little-endian int64 triples (new offset, old offset, size), already cut at chunk boundaries; maps are
 // pairs (old address, new address).
 
-#include "exe_image.hpp"
-#include "exe_predict.hpp"
-#include "exe_references.hpp"
-#include "matcher.hpp"
-#include "parallel.hpp"
+#include "exe/exe_image.hpp"
+#include "exe/exe_predict.hpp"
+#include "exe/exe_references.hpp"
+#include "match/matcher.hpp"
+#include "core/parallel.hpp"
 
 #include <array>
 #include <charconv>

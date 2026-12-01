@@ -1,5 +1,5 @@
-#include "parallel.hpp"
-#include "suffix_array.hpp"
+#include "core/parallel.hpp"
+#include "match/suffix_array.hpp"
 #include "test_data.hpp"
 
 #include <gtest/gtest.h>

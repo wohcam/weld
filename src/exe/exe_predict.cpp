@@ -1,0 +1,440 @@
+#include "exe/exe_predict.hpp"
+
+#include "core/parallel.hpp"
+#include "core/types.hpp"
+#include "core/varint.hpp"
+#include "exe/exe_image.hpp"
+#include "exe/exe_references.hpp"
+
+#if !WELD_IMPORT_STD
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <vector>
+#endif
+
+namespace weld::detail {
+namespace {
+
+constexpr std::size_t kMinBlockVotes = 2;
+
+std::uint64_t shift(const Block &b) noexcept
+{
+	return b.new_address - b.old_address;
+}
+
+std::uint64_t sign_extend32(std::uint64_t v) noexcept
+{
+	return static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(v)));
+}
+
+} // namespace
+
+void encode_map(std::span<const Block> map, std::vector<std::byte> &out)
+{
+	std::uint64_t start = 0;
+	std::uint64_t moved = 0;
+	for (const Block &b : map) {
+		put_uleb(out, b.old_address - start);
+		put_uleb(out, zigzag(static_cast<std::int64_t>(shift(b) - moved)));
+		start = b.old_address;
+		moved = shift(b);
+	}
+}
+
+std::vector<Copy> entry_copies(std::span<const Copy> copies, std::uint64_t chunk_size)
+{
+	std::vector<Copy> out;
+	out.reserve(copies.size());
+	for (const Copy &c : copies) {
+		for (std::uint64_t done = 0; done < c.length;) {
+			const std::uint64_t at = c.new_pos + done;
+			const std::uint64_t part = std::min(c.length - done, chunk_size - (at % chunk_size));
+			out.push_back({.new_pos = at, .old_pos = c.old_pos + done, .length = part});
+			done += part;
+		}
+	}
+	return out;
+}
+
+std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> new_file,
+			    std::span<const Reference> old_refs, std::span<const Copy> copies)
+{
+	struct Vote {
+		std::uint64_t old_target;
+		std::uint64_t new_target;
+		auto operator<=>(const Vote &) const = default;
+	};
+	std::vector<Vote> votes;
+	for (const Copy &c : copies) {
+		auto r = std::ranges::lower_bound(old_refs, c.old_pos, {}, &Reference::location);
+		for (; r != old_refs.end() && r->location + r->width <= c.old_pos + c.length; ++r) {
+			const std::uint64_t at = c.new_pos + (r->location - c.old_pos);
+			if (r->width > new_file.size() || at > new_file.size() - r->width) {
+				continue;
+			}
+			std::uint64_t value = load_le(new_file, at, r->width);
+			std::uint64_t anchor = r->bias;
+			if (r->pc_relative || r->kind == Kind::kEhHdr) {
+				value = sign_extend32(value);
+			}
+			if (r->pc_relative) {
+				const std::optional<std::uint64_t> address = to_address(new_image, at);
+				if (!address) {
+					continue;
+				}
+				anchor = *address + r->pc_offset;
+			} else if (r->kind == Kind::kEhHdr) {
+				continue;
+			} else if (r->kind == Kind::kAbs64 && new_image.format == ExeFormat::kPe) {
+				anchor = std::uint64_t{0} - new_image.base;
+			}
+			const std::uint64_t target = r->negated ? anchor - value : value + anchor;
+			const bool valid = new_image.format == ExeFormat::kPe ? target < new_image.image_size
+									      : is_target(new_image, target);
+			if (valid) {
+				votes.push_back({.old_target = r->target, .new_target = target});
+			}
+		}
+	}
+	std::ranges::sort(votes);
+	struct Target {
+		std::uint64_t old_target;
+		std::uint64_t new_target;
+		std::size_t count;
+	};
+	std::vector<Target> targets;
+	for (std::size_t i = 0; i < votes.size();) {
+		const std::uint64_t old_target = votes[i].old_target;
+		std::uint64_t best = 0;
+		std::size_t best_count = 0;
+		while (i < votes.size() && votes[i].old_target == old_target) {
+			std::size_t j = i;
+			while (j < votes.size() && votes[j] == votes[i]) {
+				++j;
+			}
+			if (j - i > best_count) {
+				best_count = j - i;
+				best = votes[i].new_target;
+			}
+			i = j;
+		}
+		targets.push_back({.old_target = old_target, .new_target = best, .count = best_count});
+	}
+	std::vector<Block> out;
+	for (std::size_t run = 0; run < targets.size();) {
+		const std::uint64_t moved = targets[run].new_target - targets[run].old_target;
+		std::size_t end = run;
+		std::size_t count = 0;
+		while (end < targets.size() && targets[end].new_target - targets[end].old_target == moved) {
+			count += targets[end].count;
+			++end;
+		}
+		if (count >= kMinBlockVotes && (out.empty() || shift(out.back()) != moved)) {
+			const std::uint64_t first = targets[run].old_target;
+			out.push_back({.old_address = first, .new_address = first + moved});
+		}
+		run = end;
+	}
+	return out;
+}
+
+namespace {
+
+// The last block of a non-empty map that starts at or before address, or the first when none does. The applier looks
+// one up for nearly every field it finds, at addresses in no order a branch predictor could learn, so the halving
+// picks a side without a branch.
+std::size_t block_of(std::span<const Block> map, std::uint64_t address) noexcept
+{
+	std::size_t first = 0;
+	for (std::size_t count = map.size(); count > 1;) {
+		const std::size_t half = count / 2;
+		first = map[first + half].old_address <= address ? first + half : first;
+		count -= half;
+	}
+	return first;
+}
+
+} // namespace
+
+std::uint64_t project(std::span<const Block> map, std::uint64_t address) noexcept
+{
+	return map.empty() ? address : address + shift(map[block_of(map, address)]);
+}
+
+namespace {
+
+// project(map, address), trying first block, the block that held the previous address, and the one after it, and
+// setting block to the one that holds this address.
+std::uint64_t project_near(std::span<const Block> map, std::uint64_t address, std::size_t &block) noexcept
+{
+	if (map.empty()) {
+		return address;
+	}
+	const auto holds = [&](std::size_t b) {
+		return map[b].old_address <= address && (b + 1 == map.size() || address < map[b + 1].old_address);
+	};
+	if (!holds(block)) {
+		block = block + 1 < map.size() && holds(block + 1) ? block + 1 : block_of(map, address);
+	}
+	return address + shift(map[block]);
+}
+
+// to_address(image, place), trying first section, the section that held the previous place, and setting it to the one
+// that holds this place when no two sections share file bytes.
+std::optional<std::uint64_t> address_near(const Image &image, std::uint64_t place, const Section *&section) noexcept
+{
+	if (image.by_offset.count == 0) {
+		return to_address(image, place);
+	}
+	if (section == nullptr || place - section->offset >= section->size) {
+		section = indexed_section(image, image.by_offset, place, [](const Section &x) { return x.offset; });
+	}
+	return section != nullptr ? std::optional(section->address + (place - section->offset)) : std::nullopt;
+}
+
+// project(map, address), searching from block, the block that held the previous address, and setting it to the block
+// that holds this one: forwards one block at a time, which costs the map's length in all when the addresses rise.
+std::uint64_t project_from(std::span<const Block> map, std::uint64_t address, std::size_t &block) noexcept
+{
+	if (map.empty()) {
+		return address;
+	}
+	if (address < map[block].old_address) {
+		const std::span<const Block> before = map.first(block);
+		const auto next = std::ranges::upper_bound(before, address, {}, &Block::old_address);
+		block = next == before.begin() ? 0 : static_cast<std::size_t>(next - before.begin()) - 1;
+	}
+	while (block + 1 < map.size() && map[block + 1].old_address <= address) {
+		++block;
+	}
+	return address + shift(map[block]);
+}
+
+bool taken_any(std::span<const std::byte> taken, std::uint64_t at, unsigned width) noexcept
+{
+	const auto i = static_cast<std::size_t>(at >> 3U);
+	const unsigned mask = ((1U << width) - 1U) << (at & 7U);
+	const unsigned high = mask >> 8U;
+	return (std::to_integer<unsigned>(taken[i]) & mask & 0xFFU) != 0 ||
+	       (high != 0 && (std::to_integer<unsigned>(taken[i + 1]) & high) != 0);
+}
+
+// Sorts values that the map has left mostly in order: each goes back among those before it when it has at most kReach
+// to pass, and otherwise aside into spare, which is sorted and merged in at the end. So no order costs much more than
+// a sort, and an order with a few values far out of place costs little more than reading them.
+void sort_moved(std::vector<std::uint32_t> &values, std::vector<std::uint32_t> &spare)
+{
+	constexpr std::size_t kReach = 16;
+	if (std::ranges::is_sorted(values)) {
+		return;
+	}
+	std::size_t kept = 0;
+	for (std::size_t i = 0; i < values.size(); ++i) {
+		const std::uint32_t v = values[i];
+		std::size_t j = kept;
+		while (j > 0 && kept - j < kReach && values[j - 1] > v) {
+			--j;
+		}
+		if (j > 0 && values[j - 1] > v) {
+			if (spare.capacity() == 0) {
+				spare.reserve(values.size());
+			}
+			spare.push_back(v);
+			continue;
+		}
+		const auto at = values.begin() + static_cast<std::ptrdiff_t>(j);
+		std::move_backward(at, values.begin() + static_cast<std::ptrdiff_t>(kept),
+				   values.begin() + static_cast<std::ptrdiff_t>(kept + 1));
+		*at = v;
+		++kept;
+	}
+	std::ranges::sort(spare);
+	for (std::size_t a = kept, b = spare.size(), out = values.size(); b > 0;) {
+		values[--out] = a > 0 && values[a - 1] > spare[b - 1] ? values[--a] : spare[--b];
+	}
+}
+
+// Rebuilds a PE file's base relocation directory as the map predicts it: the relocated places, moved and sorted, as
+// DIR64 blocks from the directory's start. Each 4-byte word inside both the directory and the blocks that no kept
+// field touches takes the blocks' bytes, and those that change go in overlay. Returns false when the budget or
+// max_fields would be exceeded.
+bool rebuild_relocations(const Image &image, ExeFile &old, std::span<const Block> map, std::span<const std::byte> taken,
+			 TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay)
+{
+	const Range table = image.base_relocations;
+	if (table.size == 0) {
+		return true;
+	}
+	if (!budget.take(image.relocated.size(), TableBudget::kEntry)) {
+		return false;
+	}
+	// moved and the sort's spare hold up to 4 bytes per place each, the unit each place takes.
+	std::vector<std::uint32_t> moved;
+	moved.reserve(image.relocated.size());
+	std::size_t block = 0;
+	// Places come in offset order, so one lookup serves a run of them in one section when no two share file bytes.
+	const Section *section = nullptr;
+	for (const std::uint64_t place : image.relocated) {
+		if (section == nullptr || place - section->offset >= section->size) {
+			section = image.by_offset.count == 0
+					  ? nullptr
+					  : indexed_section(image, image.by_offset, place,
+							    [](const Section &x) { return x.offset; });
+		}
+		std::optional<std::uint64_t> at;
+		if (section != nullptr) {
+			at = section->address + (place - section->offset);
+		} else if (image.by_offset.count == 0) {
+			at = to_address(image, place);
+		}
+		if (at) {
+			moved.push_back(static_cast<std::uint32_t>(project_from(map, *at, block)));
+		}
+	}
+	std::vector<std::uint32_t> spare;
+	sort_moved(moved, spare);
+	bool clear = true;
+	for (std::uint64_t at = table.offset; at < table.offset + table.size && clear; at += 8) {
+		clear = !taken_any(taken, at,
+				   static_cast<unsigned>(std::min<std::uint64_t>(8, table.offset + table.size - at)));
+	}
+	// Every block is a whole number of words: 8 bytes, then entries padded to an even count.
+	const std::uint64_t room = table.size / 4;
+	std::uint64_t words = 0;
+	bool full = false;
+	FileView view = old.view(table.offset, table.size);
+	const auto put = [&](std::uint32_t value) {
+		const std::uint64_t at = table.offset + (4 * words++);
+		if (!clear && taken_any(taken, at, 4)) {
+			return;
+		}
+		if (!view.holds(at, 4)) {
+			view = old.view(at, table.offset + table.size - at);
+			if (!view.holds(at, 4)) {
+				// The view came from a read ahead for another view.
+				view = old.view(at, table.offset + table.size - at);
+			}
+		}
+		const std::span<const std::byte> was = view.bytes(at, 4);
+		if ((std::to_integer<std::uint32_t>(was[0]) | (std::to_integer<std::uint32_t>(was[1]) << 8U) |
+		     (std::to_integer<std::uint32_t>(was[2]) << 16U) |
+		     (std::to_integer<std::uint32_t>(was[3]) << 24U)) == value) {
+			return;
+		}
+		full = full || overlay.size() >= max_fields;
+		if (!full) {
+			overlay.push_back({.place = at << 1U, .value = value});
+		}
+	};
+	for (std::size_t i = 0; i < moved.size() && words < room && !full;) {
+		const std::uint32_t page = moved[i] & ~std::uint32_t{0xFFF};
+		std::size_t j = i;
+		while (j < moved.size() && (moved[j] & ~std::uint32_t{0xFFF}) == page) {
+			++j;
+		}
+		const std::uint64_t entries = (j - i + 1) & ~std::size_t{1};
+		put(page);
+		if (words < room) {
+			put(static_cast<std::uint32_t>(8 + (2 * entries)));
+		}
+		for (std::size_t k = i; k < j && words < room; k += 2) {
+			const std::uint32_t low = 0xA000U | (moved[k] & 0xFFFU);
+			put(k + 1 < j ? low | ((0xA000U | (moved[k + 1] & 0xFFFU)) << 16U) : low);
+		}
+		i = j;
+	}
+	return !full;
+}
+
+} // namespace
+
+bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
+	     TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay, Workers *workers,
+	     std::span<std::byte> spare)
+{
+	std::mutex mutex;
+	bool full = false;
+	const auto rewrite = [&](std::span<const Reference> batch) {
+		std::array<OverlayField, kReferenceBatch> changed{};
+		std::size_t count = 0;
+		// A batch holds fields of one piece in location order, so a field's own address mostly lies in the section
+		// and the block of the one before it.
+		const Section *section = nullptr;
+		std::size_t block = 0;
+		for (const Reference &r : batch) {
+			std::uint64_t anchor = r.bias;
+			if (r.pc_relative) {
+				const std::optional<std::uint64_t> at = address_near(old_image, r.location, section);
+				if (!at) {
+					continue;
+				}
+				anchor = project_near(map, *at, block) + r.pc_offset;
+			} else if (r.kind == Kind::kEhHdr) {
+				anchor = project(map, r.bias);
+			}
+			const std::uint64_t target = project(map, r.target);
+			std::uint64_t value = r.negated ? anchor - target : target - anchor;
+			if (r.width == 4) {
+				const bool is_signed = r.pc_relative || r.kind == Kind::kEhHdr;
+				const auto as_signed = static_cast<std::int64_t>(value);
+				const bool fits = is_signed ? as_signed >= std::numeric_limits<std::int32_t>::min() &&
+								      as_signed <=
+									      std::numeric_limits<std::int32_t>::max()
+							    : value <= std::numeric_limits<std::uint32_t>::max();
+				if (!fits) {
+					continue;
+				}
+				value &= std::numeric_limits<std::uint32_t>::max();
+			}
+			if (value != r.value) {
+				changed.at(count++) = {.place = (r.location << 1U) | (r.width == 8 ? 1U : 0U),
+						       .value = value};
+			}
+		}
+		const std::scoped_lock lock(mutex);
+		if (count > max_fields - std::min<std::uint64_t>(max_fields, overlay.size())) {
+			full = true;
+			return;
+		}
+		overlay.insert(overlay.end(), changed.begin(), changed.begin() + static_cast<std::ptrdiff_t>(count));
+	};
+	if (!for_each_reference(old_image, old, taken, budget, ReferenceSink(rewrite), workers) || full ||
+	    !rebuild_relocations(old_image, old, map, taken, budget, max_fields, overlay)) {
+		return false;
+	}
+	sort_through(workers, std::span(overlay), spare, &OverlayField::place);
+	return true;
+}
+
+std::vector<OverlayField> predict(const Image &old_image, std::span<const std::byte> old, std::span<const Block> map,
+				  Workers *workers)
+{
+	ExeFile view(old);
+	std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(old.size())));
+	TableBudget budget;
+	std::vector<OverlayField> overlay;
+	predict(old_image, view, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay, workers);
+	return overlay;
+}
+
+void apply_overlay(std::span<const OverlayField> overlay, std::uint64_t at, std::span<std::byte> bytes) noexcept
+{
+	const std::uint64_t end = at + bytes.size();
+	auto f = std::ranges::lower_bound(overlay, at < 7 ? 0 : at - 7, {}, &OverlayField::location);
+	for (; f != overlay.end() && f->location() < end; ++f) {
+		for (unsigned i = 0; i < f->width(); ++i) {
+			const std::uint64_t place = f->location() + i;
+			if (place >= at && place < end) {
+				bytes[place - at] = static_cast<std::byte>((f->value >> (8U * i)) & 0xFFU);
+			}
+		}
+	}
+}
+
+} // namespace weld::detail

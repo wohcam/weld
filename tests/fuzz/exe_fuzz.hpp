@@ -1,7 +1,7 @@
 #pragma once
 
-#include "exe_image.hpp"
-#include "exe_references.hpp"
+#include "exe/exe_image.hpp"
+#include "exe/exe_references.hpp"
 
 #include <cstddef>
 #include <cstdint>

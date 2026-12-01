@@ -1,5 +1,5 @@
 #include "test_data.hpp"
-#include "zstd_decoder.hpp"
+#include "format/zstd_decoder.hpp"
 
 #include <gtest/gtest.h>
 #include <zstd.h>

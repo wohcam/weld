@@ -1,9 +1,9 @@
 // Prints the reference fields weld finds in a PE or ELF file, per kind, and the time the parse and the search took.
 // usage: weld_refs_count [--threads N] <file>...
 
-#include "exe_image.hpp"
-#include "exe_references.hpp"
-#include "parallel.hpp"
+#include "exe/exe_image.hpp"
+#include "exe/exe_references.hpp"
+#include "core/parallel.hpp"
 
 #include <array>
 #include <charconv>

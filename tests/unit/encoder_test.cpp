@@ -1,5 +1,5 @@
-#include "encoder.hpp"
-#include "format.hpp"
+#include "format/encoder.hpp"
+#include "format/format.hpp"
 #include "test_data.hpp"
 
 #include <gtest/gtest.h>

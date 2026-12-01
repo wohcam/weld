@@ -8,33 +8,53 @@ find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-add_library(weld STATIC apply.cpp blocks.cpp cpu.cpp diff.cpp encoder.cpp exe_image.cpp exe_predict.cpp
-	exe_references.cpp file.cpp format.cpp hash.cpp matcher.cpp parallel.cpp suffix_array.cpp version.cpp x86_decode.cpp
-	zstd_decoder.cpp
-	$<IF:$<PLATFORM_ID:Windows>,file_win.cpp,file_posix.cpp>)
+add_library(weld STATIC
+	core/cpu.cpp
+	core/error.cpp
+	core/hash.cpp
+	core/parallel.cpp
+	core/varint.cpp
+	core/version.cpp
+	$<IF:$<PLATFORM_ID:Windows>,core/file_win.cpp,core/file_posix.cpp>
+	format/encoder.cpp
+	format/format.cpp
+	format/zstd_decoder.cpp
+	match/blocks.cpp
+	match/matcher.cpp
+	match/suffix_array.cpp
+	exe/exe_image.cpp
+	exe/exe_predict.cpp
+	exe/exe_references.cpp
+	exe/x86_decode.cpp
+	engine/apply.cpp
+	engine/diff.cpp
+	engine/file.cpp)
 add_library(weld::weld ALIAS weld)
-set_property(SOURCE hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
+target_include_directories(weld PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+set_property(SOURCE core/hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
-	target_sources(weld PRIVATE hash_avx2.cpp)
-	set_property(SOURCE cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_CPU_X86_64=1)
-	set_property(SOURCE hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_HASH_AVX2=1)
-	set_property(SOURCE hash_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
-	set_property(SOURCE hash_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS
+	target_sources(weld PRIVATE core/hash_avx2.cpp)
+	set_property(SOURCE core/cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_CPU_X86_64=1)
+	set_property(SOURCE core/hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_HASH_AVX2=1)
+	set_property(SOURCE core/hash_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
+	set_property(SOURCE core/hash_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS
 		$<IF:$<STREQUAL:${CMAKE_CXX_COMPILER_FRONTEND_VARIANT},MSVC>,/arch:AVX2,-mavx2>)
 	# MSVC emits BMI2 instructions only under /arch:AVX2, so its build of zstd also needs AVX2 and FMA. On Linux
 	# vcpkg's zstd has its own working BMI2 dispatch, so the second build is there only for tests that choose it.
-	set_property(SOURCE zstd_decoder.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_ZSTD_BMI2=1
+	set_property(SOURCE format/zstd_decoder.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_ZSTD_BMI2=1
 		WELD_ZSTD_BMI2_DEFAULT=$<BOOL:${WIN32}>)
 	if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-		set_property(SOURCE zstd_decoder.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_ZSTD_BMI2_AVX2=1)
-		set_property(SOURCE zstd_bmi2.cpp APPEND PROPERTY COMPILE_OPTIONS /arch:AVX2)
+		set_property(SOURCE format/zstd_decoder.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_ZSTD_BMI2_AVX2=1)
+		set_property(SOURCE format/zstd_bmi2.cpp APPEND PROPERTY COMPILE_OPTIONS /arch:AVX2)
 	else()
-		set_property(SOURCE zstd_bmi2.cpp APPEND PROPERTY COMPILE_OPTIONS -mbmi -mbmi2 -mlzcnt
+		set_property(SOURCE format/zstd_bmi2.cpp APPEND PROPERTY COMPILE_OPTIONS -mbmi -mbmi2 -mlzcnt
 			$<IF:$<STREQUAL:${CMAKE_CXX_COMPILER_FRONTEND_VARIANT},MSVC>,/w,-w>)
 	endif()
-	set_source_files_properties(zstd_bmi2.cpp PROPERTIES SKIP_LINTING ON)
+	set_source_files_properties(format/zstd_bmi2.cpp PROPERTIES SKIP_LINTING ON)
 	# zstd_bmi2.cpp compiles zstd's own sources, so it builds in a target that stays out of the compile database.
-	add_library(weld_zstd_bmi2 OBJECT zstd_bmi2.cpp)
+	add_library(weld_zstd_bmi2 OBJECT format/zstd_bmi2.cpp)
+	target_include_directories(weld_zstd_bmi2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+		"${PROJECT_SOURCE_DIR}/third_party/zstd")
 	target_compile_features(weld_zstd_bmi2 PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,cxx_std_23,cxx_std_26>)
 	target_compile_definitions(weld_zstd_bmi2 PRIVATE $<TARGET_PROPERTY:weld,COMPILE_DEFINITIONS>)
 	target_link_libraries(weld_zstd_bmi2 PRIVATE zstd::libzstd)
@@ -62,7 +82,7 @@ if(WELD_IPO_ENABLED)
 	set_property(TARGET weld PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 	if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
 		# Keep AVX2 codegen isolated to hash_avx2.cpp so LTO cannot hoist AVX2 instructions into baseline code.
-		set_property(SOURCE hash_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS
+		set_property(SOURCE core/hash_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS
 			$<IF:$<CXX_COMPILER_ID:MSVC>,/GL-,-fno-lto>)
 	endif()
 endif()

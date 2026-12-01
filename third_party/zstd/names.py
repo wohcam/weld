@@ -1,4 +1,4 @@
-"""Writes src/zstd_bmi2_names.hpp, which gives the second build of zstd's decoder names of its own.
+"""Writes src/format/zstd_bmi2_names.hpp, which gives the second build of zstd's decoder names of its own.
 
 Run it after replacing the files here with those of a new zstd release.
 """
@@ -18,5 +18,5 @@ api -= {'ZSTD_versionNumber', 'ZSTD_versionString', 'ZSTD_isError', 'ZSTD_getErr
 
 lines = ['#pragma once', '']
 lines += [f'#define {name} weld_bmi2_{name}' for name in sorted(api)]
-target = here.parent.parent / 'src' / 'zstd_bmi2_names.hpp'
+target = here.parent.parent / 'src' / 'format' / 'zstd_bmi2_names.hpp'
 target.write_bytes(('\n'.join(lines) + '\n').encode('ascii'))

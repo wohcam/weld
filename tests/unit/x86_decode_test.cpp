@@ -1,5 +1,5 @@
 #include "test_data.hpp"
-#include "x86_decode.hpp"
+#include "exe/x86_decode.hpp"
 
 #include <gtest/gtest.h>
 

@@ -1,6 +1,6 @@
-#include "blocks.hpp"
-#include "matcher.hpp"
-#include "parallel.hpp"
+#include "match/blocks.hpp"
+#include "match/matcher.hpp"
+#include "core/parallel.hpp"
 #include "test_data.hpp"
 
 #include <gtest/gtest.h>

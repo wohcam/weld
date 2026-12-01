@@ -1,0 +1,148 @@
+#pragma once
+
+#include "exe/exe_predict.hpp"
+#include "format/format.hpp"
+
+#include <weld/config.hpp> // IWYU pragma: export
+#include <weld/error.hpp>
+#include <weld/io.hpp>
+#include <weld/patch.hpp>
+
+#if WELD_IMPORT_STD
+import std;
+#else
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <optional>
+#include <span>
+#include <vector>
+#endif
+
+namespace weld::detail {
+
+struct SpanOld {
+	std::span<const std::byte> data;
+
+	std::uint64_t size() const noexcept { return data.size(); }
+	bool read(std::uint64_t offset, std::span<std::byte> buffer) const noexcept
+	{
+		if (offset > data.size() || buffer.size() > data.size() - offset) {
+			return false;
+		}
+		std::ranges::copy(data.subspan(static_cast<std::size_t>(offset), buffer.size()), buffer.begin());
+		return true;
+	}
+};
+
+struct SpanSource {
+	std::span<const std::byte> data;
+
+	std::optional<std::size_t> operator()(std::span<std::byte> buffer) noexcept
+	{
+		const std::size_t count = std::min(buffer.size(), data.size());
+		std::ranges::copy(data.first(count), buffer.begin());
+		data = data.subspan(count);
+		return count;
+	}
+};
+
+// Patches of fewer bytes are decompressed on the calling thread: a second thread takes about 0.1 ms to start and
+// stop, longer than their bodies take to decompress.
+inline constexpr std::uint64_t kPipelinedPatch = std::uint64_t{128} << 10;
+// The finder starts at most this many threads, which keeps what starting them allocates within kThreadAllowance, and
+// one per this many bytes of old. Every job of the finder wakes all of them, and from about 16 on that costs more
+// than they save, most of all in a virtual machine.
+inline constexpr unsigned kFinderThreads = 16;
+inline constexpr std::uint64_t kFinderBytesPerThread = std::uint64_t{64} << 10;
+// A writer thread pays for its start from new files of about 1 to 2 MiB on, and only while the patch is at least
+// 1 / kWriteBehindRatio of the new file. A sparser patch is mostly long copies, which leave the decoder too little to
+// do for the writes to overlap, and its bytes cost more to write from another core than they save.
+inline constexpr std::uint64_t kWriteBehindOutput = std::uint64_t{2} << 20;
+inline constexpr std::uint64_t kWriteBehindRatio = 100;
+
+// The threads apply_buffered and apply_in_memory use besides the calling one.
+struct ApplyThreads {
+	// zstd decompression on a second thread that works ahead of the copies; the patch reader then runs there.
+	bool decompress = false;
+	// The new file's writes and hash on a further thread, for new files of write_from to write_up_to bytes; the writer
+	// then runs there.
+	std::optional<std::uint64_t> write_from = std::nullopt;
+	std::uint64_t write_up_to = std::numeric_limits<std::uint64_t>::max();
+	// Threads, the calling one among them, that find old's reference fields for an executable-aware patch before the
+	// others start.
+	unsigned finder = 1;
+};
+
+// The threads for a patch of patch_size bytes: none on one hardware thread, where each side would spin while the
+// other cannot run, and no more than there are hardware threads.
+ApplyThreads apply_threads(std::uint64_t patch_size) noexcept;
+
+// The sizes of the applier's buffers. back_window is at most old_window and output.
+struct BufferSizes {
+	// The window that moves forward through old.
+	std::size_t old_window = kOldBufferSize;
+	// A short second window for copies away from the first; copies at least this long are read straight in.
+	std::size_t back_window = std::size_t{64} << 10;
+	std::size_t output = kOutputBufferSize;
+	// How much the decompressing thread delivers at a time.
+	std::size_t slice = std::size_t{64} << 10;
+	// On Linux, byte buffers of this size or more are mapped on their own with transparent huge pages: a fresh
+	// 4 KiB page can cost more to fault in than the copies through it.
+	std::size_t map_from = std::size_t{2} << 20;
+	// A chunk's copies are read as they are applied, in the order they come, when that reads at most this percentage
+	// of the old bytes that gathering them in old order first would read; 0 always gathers.
+	std::uint64_t stream_percent = 125;
+};
+
+// Small enough that inputs of a few KB, in chunks of 1 KB, cross every boundary of the chunks, windows and slices.
+inline constexpr BufferSizes kSmallBuffers{.old_window = 4096, .back_window = 256, .output = 1024, .slice = 512};
+// kSmallBuffers that gather every chunk, and that stream every chunk short of reading ten thousand times as much.
+inline constexpr BufferSizes kSmallGathered{.old_window = 4096,
+					    .back_window = 256,
+					    .output = 1024,
+					    .slice = 512,
+					    .stream_percent = 0};
+inline constexpr BufferSizes kSmallStreamed{.old_window = 4096,
+					    .back_window = 256,
+					    .output = 1024,
+					    .slice = 512,
+					    .stream_percent = 1'000'000};
+
+// apply with the given threads and buffer sizes. The patch reader and the writer must not need the calling thread
+// when they run on others.
+std::expected<void, Error> apply_buffered(OldReader old_file, PatchReader patch, Writer out,
+					  const ApplyOptions &options, const ApplyThreads &threads,
+					  const BufferSizes &sizes = {}) noexcept;
+
+// Runs read(context) and returns false instead of ending the process when read touches a page of mapped, a mapped
+// file, that cannot be read.
+using ReadGuard = bool (*)(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept;
+
+// Applies with the whole old file in memory, which copies then read in place instead of through buffers, on threads
+// like apply_buffered. When old_data is a mapped file, guard runs every read of it.
+std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
+					   const ApplyOptions &options, const ApplyThreads &threads,
+					   ReadGuard guard = nullptr, const BufferSizes &sizes = {}) noexcept;
+
+// How diff lays out and checks a patch.
+struct DiffLayout {
+	std::uint64_t chunk_size = kChunkSize;
+	// When set, the check reads old through buffers of these sizes instead of in place.
+	std::optional<BufferSizes> check_buffers;
+};
+
+std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old_data,
+						  std::span<const std::byte> new_data, const DiffOptions &options,
+						  const DiffLayout &layout) noexcept;
+
+// An executable-aware patch from old_data, an executable, to new_data, with the given address map. The chunks are
+// coded against old as the map predicts it.
+std::expected<std::vector<std::byte>, Error> diff_executable(std::span<const std::byte> old_data,
+							     std::span<const std::byte> new_data,
+							     std::span<const Block> map, const DiffOptions &options,
+							     const DiffLayout &layout = {}) noexcept;
+
+} // namespace weld::detail

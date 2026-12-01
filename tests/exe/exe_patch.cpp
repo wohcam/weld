@@ -3,10 +3,10 @@
 // usage: weld_exe_patch <old> <new> <map> <patch> [threads]
 // The map is little-endian int64 pairs (old address, new address).
 
-#include "exe_image.hpp"
-#include "exe_predict.hpp"
-#include "format.hpp"
-#include "memory_io.hpp"
+#include "exe/exe_image.hpp"
+#include "exe/exe_predict.hpp"
+#include "format/format.hpp"
+#include "engine/memory_io.hpp"
 
 #include <weld/weld.hpp>
 

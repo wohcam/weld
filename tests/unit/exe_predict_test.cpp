@@ -1,7 +1,7 @@
-#include "exe_image.hpp"
-#include "exe_predict.hpp"
-#include "exe_references.hpp"
-#include "matcher.hpp"
+#include "exe/exe_image.hpp"
+#include "exe/exe_predict.hpp"
+#include "exe/exe_references.hpp"
+#include "match/matcher.hpp"
 #include "test_data.hpp"
 
 #include <gtest/gtest.h>

@@ -1,0 +1,280 @@
+#pragma once
+
+#include <weld/config.hpp> // IWYU pragma: export
+#include <weld/io.hpp>
+
+#include "core/types.hpp" // IWYU pragma: export
+
+#if WELD_IMPORT_STD
+import std;
+#else
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <iterator>
+#include <limits>
+#include <optional>
+#include <span>
+#include <vector>
+#endif
+
+namespace weld::detail {
+
+// What the rules need of a section's name.
+enum class SectionName : std::uint8_t {
+	kOther,
+	kEhFrame,
+	kEhFrameHdr,
+	// Another name that starts with .eh_frame.
+	kEhFrameOther,
+	// A name that starts with .rela.
+	kRela,
+};
+
+struct Section {
+	std::uint64_t offset = 0;
+	// Bytes of the section in the file; 0 for ELF SHT_NOBITS.
+	std::uint64_t size = 0;
+	// RVA for PE, virtual address for ELF.
+	std::uint64_t address = 0;
+	std::uint64_t memory_size = 0;
+	SectionName name = SectionName::kOther;
+	bool code = false;
+	bool allocated = false;
+	// ELF SHT_RELA with 24-byte entries, and SHT_RELR with 8-byte entries.
+	bool rela = false;
+	bool relr = false;
+};
+
+struct Range {
+	std::uint64_t offset = 0;
+	std::uint64_t size = 0;
+};
+
+// The allocated sections with file bytes, sorted by their file offsets or their addresses, when there are at most
+// kIndexed of them and no two overlap; count is 0 otherwise. A lookup then finds the one section that holds a place
+// by halves, which is the first section in order that holds it.
+struct SectionIndex {
+	static constexpr std::size_t kIndexed = 64;
+
+	std::array<std::uint16_t, kIndexed> order{};
+	std::size_t count = 0;
+};
+
+// What the reference finder needs of a PE32+ x86-64 or ELF64 x86-64 file. Every file offset and size in it lies
+// inside the file, so a reader may use them without checking again.
+struct Image {
+	ExeFormat format = ExeFormat::kPe;
+	// PE ImageBase; 0 for ELF.
+	std::uint64_t base = 0;
+	// Addresses a target may have: PE [SizeOfHeaders, SizeOfImage), ELF the PT_LOAD ranges.
+	std::vector<Range> address_ranges;
+	// PE SizeOfImage. Code may also point at the headers: MSVC's switch code loads __ImageBase, RVA 0.
+	std::uint64_t image_size = 0;
+	// ELF ET_EXEC: code and data hold absolute addresses that no relocation records.
+	bool fixed_address = false;
+	std::vector<Section> sections;
+	// Sorted file offsets of 8-byte places the loader relocates: PE DIR64, ELF R_X86_64_RELATIVE and SHT_RELR.
+	std::vector<std::uint64_t> relocated;
+	// PE RUNTIME_FUNCTION entries, 12 bytes each.
+	Range pdata;
+	// The PE base relocation directory when it is used; size 0 otherwise.
+	Range base_relocations;
+	Range eh_frame;
+	Range eh_frame_hdr;
+	SectionIndex by_offset;
+	SectionIndex by_address;
+};
+
+enum class ImageError : std::uint8_t {
+	// Not a PE32+ x86-64 or ELF64 x86-64 file.
+	kUnknownFormat,
+	// A header or section lies outside the file.
+	kOutsideFile,
+	// The headers and tables need more memory than the budget allows.
+	kBudget,
+};
+
+// The memory the rules hold for a file's headers and tables, in 8-byte units that the rules fix per record, so that
+// a differ and an applier on any system count the same. take() refuses to go past the limit.
+class TableBudget {
+public:
+	static constexpr std::uint64_t kSection = 5;
+	static constexpr std::uint64_t kRange = 2;
+	static constexpr std::uint64_t kEntry = 1;
+	static constexpr std::uint64_t kCie = 2;
+
+	explicit TableBudget(std::uint64_t limit = std::numeric_limits<std::uint64_t>::max()) noexcept : limit_(limit)
+	{
+	}
+
+	bool take(std::uint64_t count, std::uint64_t units) noexcept
+	{
+		if (count > (limit_ - used_) / units) {
+			return false;
+		}
+		used_ += count * units;
+		return true;
+	}
+	std::uint64_t used() const noexcept { return used_; }
+
+private:
+	std::uint64_t limit_;
+	std::uint64_t used_ = 0;
+};
+
+// Bytes of a file from begin on, in memory. Readers check that the bytes they read lie in it.
+class FileView {
+public:
+	FileView(std::span<const std::byte> bytes, std::uint64_t begin) noexcept : bytes_(bytes), begin_(begin) {}
+
+	std::uint64_t begin() const noexcept { return begin_; }
+	std::uint64_t end() const noexcept { return begin_ + bytes_.size(); }
+	bool holds(std::uint64_t offset, std::uint64_t count) const noexcept
+	{
+		return offset >= begin_ && offset - begin_ <= bytes_.size() &&
+		       count <= bytes_.size() - (offset - begin_);
+	}
+	std::span<const std::byte> bytes(std::uint64_t offset, std::size_t count) const noexcept
+	{
+		return bytes_.subspan(static_cast<std::size_t>(offset - begin_), count);
+	}
+	std::byte at(std::uint64_t offset) const noexcept { return bytes_[static_cast<std::size_t>(offset - begin_)]; }
+	std::uint64_t le(std::uint64_t offset, unsigned width) const noexcept;
+
+private:
+	std::span<const std::byte> bytes_;
+	std::uint64_t begin_;
+};
+
+// A file as the rules read it: whole in memory, or through a window that a reader refills. A failed read leaves
+// zeros in the window and is reported by failed().
+class ExeFile {
+public:
+	// The longest read the rules make at once: an instruction.
+	static constexpr std::size_t kMaxRead = 15;
+	static constexpr std::uint64_t kWhole = std::numeric_limits<std::uint64_t>::max();
+
+	explicit ExeFile(std::span<const std::byte> file) noexcept : size_(file.size()), view_(file) {}
+	// window holds at least kMaxRead bytes.
+	ExeFile(OldReader reader, std::uint64_t size, std::span<std::byte> window) noexcept
+		: reader_(reader),
+		  size_(size),
+		  window_(window),
+		  half_(window.size() >= 4 * kMaxRead ? std::min(window.size() / 2, kSharedView) : 0)
+	{
+	}
+
+	std::uint64_t size() const noexcept { return size_; }
+	bool fits(std::uint64_t offset, std::uint64_t count) const noexcept
+	{
+		return offset <= size_ && count <= size_ - offset;
+	}
+	bool failed() const noexcept { return failed_; }
+
+	// count bytes at offset, at most kMaxRead of them; the caller has checked that they lie inside the file.
+	std::span<const std::byte> bytes(std::uint64_t offset, std::size_t count) noexcept
+	{
+		if (offset < begin_ || offset - begin_ > view_.size() || count > view_.size() - (offset - begin_)) {
+			load(offset, kSmallLoad);
+		}
+		return view_.subspan(static_cast<std::size_t>(offset - begin_), count);
+	}
+	std::byte at(std::uint64_t offset) noexcept { return bytes(offset, 1)[0]; }
+	// width bytes at offset, little-endian; the caller has checked that they lie inside the file.
+	std::uint64_t le(std::uint64_t offset, unsigned width) noexcept;
+	// The most bytes one view holds.
+	std::uint64_t view_size() const noexcept { return window_.empty() ? size_ : part(0).size(); }
+	bool in_memory() const noexcept { return window_.empty(); }
+	// As much of the file from offset on as one view holds, offset lying inside the file: the whole file in memory,
+	// or a part of the window filled from offset with up to most bytes, or the read ahead when it began at most
+	// kMaxRead bytes before offset. The view lasts until the next read other than read_ahead().
+	FileView view(std::uint64_t offset, std::uint64_t most = kWhole) noexcept;
+	// Fills the part of the window that the current view does not use from offset with up to most bytes, for a
+	// view() soon after, while the current view stays as it is. Nothing is read when the file is in memory or the
+	// window is too small to share.
+	void read_ahead(std::uint64_t offset, std::uint64_t most = kWhole) noexcept;
+
+private:
+	// A read of a few bytes fills only this much of the window: the parser's reads jump about the file, and
+	// refilling a window of many MiB for each would cost more than the reads.
+	static constexpr std::size_t kSmallLoad = std::size_t{64} << 10;
+	// A view of a window shared with a read ahead holds at most this much: the read of the next view overlaps the
+	// work on this one, and the first read of each run of views is not overlapped.
+	static constexpr std::size_t kSharedView = std::size_t{2} << 20;
+
+	std::span<std::byte> part(unsigned which) const noexcept
+	{
+		return half_ == 0 ? window_ : window_.subspan(which * half_, half_);
+	}
+	std::span<const std::byte> fill(std::span<std::byte> into, std::uint64_t offset, std::size_t most) noexcept;
+	void load(std::uint64_t offset, std::size_t most) noexcept;
+
+	OldReader reader_{};
+	std::uint64_t size_;
+	std::span<std::byte> window_;
+	// Bytes of each of the window's two parts when a read ahead shares it, else 0.
+	std::size_t half_ = 0;
+	unsigned current_ = 0;
+	std::span<const std::byte> view_;
+	std::uint64_t begin_ = 0;
+	std::span<const std::byte> ahead_;
+	std::uint64_t ahead_begin_ = 0;
+	bool failed_ = false;
+};
+
+// Parses the headers and the tables the finder reads. A table that points outside the file is left out.
+std::expected<Image, ImageError> parse_image(ExeFile &file, TableBudget &budget);
+std::expected<Image, ImageError> parse_image(std::span<const std::byte> file);
+
+std::optional<std::uint64_t> to_offset_in_order(const Image &image, std::uint64_t address) noexcept;
+std::optional<std::uint64_t> to_address_in_order(const Image &image, std::uint64_t offset) noexcept;
+
+// The section of the index whose range from start(section) holds place, if any.
+template<class Start>
+const Section *indexed_section(const Image &image, const SectionIndex &index, std::uint64_t place,
+			       const Start &start) noexcept
+{
+	const std::span<const std::uint16_t> order = std::span(index.order).first(index.count);
+	const auto next =
+		std::ranges::upper_bound(order, place, {}, [&](std::uint16_t i) { return start(image.sections[i]); });
+	if (next == order.begin()) {
+		return nullptr;
+	}
+	const Section &s = image.sections[*std::prev(next)];
+	return place - start(s) < s.size ? &s : nullptr;
+}
+
+// The file offset of an address inside a section's file bytes.
+inline std::optional<std::uint64_t> to_offset(const Image &image, std::uint64_t address) noexcept
+{
+	if (image.by_address.count == 0) {
+		return to_offset_in_order(image, address);
+	}
+	const Section *s =
+		indexed_section(image, image.by_address, address, [](const Section &x) { return x.address; });
+	return s != nullptr ? std::optional(s->offset + (address - s->address)) : std::nullopt;
+}
+
+// The address of a file offset inside an allocated section's file bytes.
+inline std::optional<std::uint64_t> to_address(const Image &image, std::uint64_t offset) noexcept
+{
+	if (image.by_offset.count == 0) {
+		return to_address_in_order(image, offset);
+	}
+	const Section *s = indexed_section(image, image.by_offset, offset, [](const Section &x) { return x.offset; });
+	return s != nullptr ? std::optional(s->address + (offset - s->offset)) : std::nullopt;
+}
+
+inline bool is_target(const Image &image, std::uint64_t address) noexcept
+{
+	return std::ranges::any_of(image.address_ranges,
+				   [&](const Range &r) { return address >= r.offset && address - r.offset < r.size; });
+}
+
+// width bytes at offset, little-endian; the caller has checked that they lie inside file.
+std::uint64_t load_le(std::span<const std::byte> file, std::uint64_t offset, unsigned width) noexcept;
+
+} // namespace weld::detail

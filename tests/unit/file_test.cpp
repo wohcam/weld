@@ -1,8 +1,8 @@
-#include "file_system.hpp"
+#include "core/file_system.hpp"
 #include "test_data.hpp"
 
 #ifdef __linux__
-#include "memory_io.hpp"
+#include "engine/memory_io.hpp"
 #include "test_threads.hpp"
 
 #include <fcntl.h>

@@ -1,7 +1,7 @@
-#include "exe_image.hpp"
-#include "exe_predict.hpp"
-#include "format.hpp"
-#include "memory_io.hpp"
+#include "exe/exe_image.hpp"
+#include "exe/exe_predict.hpp"
+#include "format/format.hpp"
+#include "engine/memory_io.hpp"
 #include "test_data.hpp"
 #include "test_threads.hpp"
 

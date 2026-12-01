@@ -1,7 +1,7 @@
-#include "exe_image.hpp"
-#include "exe_references.hpp"
-#include "memory_io.hpp"
-#include "parallel.hpp"
+#include "exe/exe_image.hpp"
+#include "exe/exe_references.hpp"
+#include "engine/memory_io.hpp"
+#include "core/parallel.hpp"
 #include "test_data.hpp"
 
 #include <weld/io.hpp>
