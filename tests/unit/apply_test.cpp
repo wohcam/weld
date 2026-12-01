@@ -1,6 +1,7 @@
 #include "format/encoder.hpp"
 #include "format/format.hpp"
 #include "core/hash.hpp"
+#include "core/memory.hpp"
 #include "match/matcher.hpp"
 #include "engine/memory_io.hpp"
 #include "core/parallel.hpp"
@@ -164,8 +165,19 @@ TEST(ApplyErrors, Limits)
 {
 	const Pair pair = make_pair(3000, 3);
 	const std::uint64_t memory = weld::inspect(pair.patch)->memory;
+	EXPECT_GE(weld::detail::default_apply_memory_limit(), std::uint64_t{64} << 20);
 	EXPECT_EQ(apply_error(pair.old_data, pair.patch, {.memory_limit = memory - 1}), ErrorCode::kLimits);
 	EXPECT_TRUE(weld::apply(pair.old_data, pair.patch, {.memory_limit = memory}).has_value());
+	EXPECT_TRUE(weld::apply(pair.old_data, pair.patch, {.memory_limit = std::uint64_t{64} << 20}).has_value());
+
+	weld::detail::Header large_window = header_of(pair.patch);
+	large_window.window_log = 26;
+	const Bytes over_64m = with_header(pair.patch, large_window);
+	EXPECT_GT(weld::inspect(over_64m)->memory, std::uint64_t{64} << 20);
+	EXPECT_EQ(apply_error(pair.old_data, over_64m, {.memory_limit = std::uint64_t{64} << 20}), ErrorCode::kLimits);
+	if (weld::detail::default_apply_memory_limit() >= weld::inspect(over_64m)->memory) {
+		EXPECT_TRUE(weld::apply(pair.old_data, over_64m).has_value());
+	}
 
 	weld::detail::Header header = header_of(pair.patch);
 	header.new_size = std::uint64_t{1} << 62;

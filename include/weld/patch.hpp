@@ -45,7 +45,8 @@ WELD_EXPORT struct PatchInfo {
 };
 
 WELD_EXPORT struct ApplyOptions {
-	std::uint64_t memory_limit = std::uint64_t{64} << 20;
+	// Heap bytes apply may allocate, or 0 for a safe share of physical memory.
+	std::uint64_t memory_limit = 0;
 	bool verify_old = true;
 	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};

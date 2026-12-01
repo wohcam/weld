@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <vector>
@@ -51,12 +52,19 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 			return count;
 		};
 	};
+	constexpr std::uint64_t kFuzzMemoryCap = std::uint64_t{64} << 20;
 	std::span<const std::byte> unread = patch;
-	const std::uint64_t new_size = weld::inspect(patch) ? weld::inspect(patch)->new_size : 0;
+	const std::expected<weld::PatchInfo, weld::Error> info = weld::inspect(patch);
+	const std::uint64_t new_size = info ? info->new_size : 0;
 	const bool compare = new_size <= (std::uint64_t{1} << 20);
 	std::vector<std::byte> streamed;
 	std::uint64_t written = 0;
-	const weld::ApplyOptions options{.verify_old = (static_cast<unsigned>(input[0]) & 1U) != 0};
+	const bool default_limit = (static_cast<unsigned>(input[0]) & 2U) != 0 && info &&
+				   info->memory <= kFuzzMemoryCap;
+	const weld::ApplyOptions options{
+		.memory_limit = default_limit ? 0 : kFuzzMemoryCap,
+		.verify_old = (static_cast<unsigned>(input[0]) & 1U) != 0,
+	};
 	const auto result = weld::apply(
 		Old{old_data}, reader(unread),
 		[&](std::span<const std::byte> out) {

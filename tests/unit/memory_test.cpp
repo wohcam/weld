@@ -1,5 +1,6 @@
-#include "exe/exe_predict.hpp"
+#include "core/memory.hpp"
 #include "engine/memory_io.hpp"
+#include "exe/exe_predict.hpp"
 #include "test_data.hpp"
 #include "test_threads.hpp"
 
@@ -19,6 +20,8 @@
 #include <limits>
 #include <new>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -122,26 +125,28 @@ TEST(ApplyMemory, AllocationsStayWithinTheHeader)
 		const auto info = weld::inspect(*patch);
 		ASSERT_TRUE(info.has_value());
 
-		for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
-			weld::detail::SpanOld old_file{old_data};
-			weld::detail::SpanSource source{*patch};
-			std::uint64_t written = 0;
-			auto sink = [&](std::span<const std::byte> data) {
-				written += data.size();
-				return true;
-			};
-			allocated() = 0;
-			counting() = true;
-			const auto result = weld::detail::apply_buffered(
-				weld::detail::old_reader(old_file), weld::detail::patch_reader(source),
-				weld::detail::writer(sink), {}, threads,
-				{.map_from = std::numeric_limits<std::size_t>::max()});
-			counting() = false;
-			ASSERT_TRUE(result.has_value()) << result.error().detail;
-			EXPECT_EQ(written, new_data.size());
-			EXPECT_LE(allocated().load(), info->memory)
-				<< size << (threads.decompress ? " decompressing ahead" : "")
-				<< (threads.write_from ? " writing behind" : "");
+		for (const std::uint64_t limit : {std::uint64_t{0}, std::uint64_t{64} << 20}) {
+			for (const weld::detail::ApplyThreads &threads : weld_test::kEveryThreading) {
+				weld::detail::SpanOld old_file{old_data};
+				weld::detail::SpanSource source{*patch};
+				std::uint64_t written = 0;
+				auto sink = [&](std::span<const std::byte> data) {
+					written += data.size();
+					return true;
+				};
+				allocated() = 0;
+				counting() = true;
+				const auto result = weld::detail::apply_buffered(
+					weld::detail::old_reader(old_file), weld::detail::patch_reader(source),
+					weld::detail::writer(sink), {.memory_limit = limit}, threads,
+					{.map_from = std::numeric_limits<std::size_t>::max()});
+				counting() = false;
+				ASSERT_TRUE(result.has_value()) << result.error().detail;
+				EXPECT_EQ(written, new_data.size());
+				EXPECT_LE(allocated().load(), info->memory)
+					<< size << (threads.decompress ? " decompressing ahead" : "")
+					<< (threads.write_from ? " writing behind" : "");
+			}
 		}
 		EXPECT_LE(info->memory, std::uint64_t{64} << 20) << size;
 	}
@@ -203,6 +208,59 @@ TEST(ApplyMemory, ExecutableAwareAllocationsStayWithinTheHeader)
 			}
 		}
 	}
+}
+
+void write_text_file(const std::filesystem::path &path, std::string_view content)
+{
+	std::filesystem::create_directories(path.parent_path());
+	std::ofstream out(path, std::ios::binary | std::ios::trunc);
+	out.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+TEST(ApplyMemory, PhysicalAndCgroupLimits)
+{
+	allocated() = 0;
+	counting() = true;
+	const std::uint64_t phys = weld::detail::physical_memory_bytes();
+	const std::uint64_t def_limit = weld::detail::default_apply_memory_limit();
+	counting() = false;
+	EXPECT_EQ(allocated().load(), 0U);
+	EXPECT_GT(phys, 0U);
+	EXPECT_GE(def_limit, std::uint64_t{64} << 20);
+
+	const std::filesystem::path sandbox = std::filesystem::temp_directory_path() / "weld_cgroup_memory_test";
+	std::filesystem::remove_all(sandbox);
+	const std::filesystem::path root = sandbox / "cgroup";
+	const std::string root_str = root.string();
+
+	EXPECT_EQ(weld::detail::cgroup_memory_limit(root_str, "0::/user.slice\n"), 0U);
+
+	write_text_file(root / "memory.max", "max\n");
+	write_text_file(root / "user.slice" / "memory.max", "268435456\n");
+	write_text_file(root / "user.slice" / "app.slice" / "memory.max", "max\n");
+	allocated() = 0;
+	counting() = true;
+	const std::uint64_t v2_parent = weld::detail::cgroup_memory_limit(root_str, "0::/user.slice/app.slice\n");
+	counting() = false;
+	EXPECT_EQ(allocated().load(), 0U);
+	EXPECT_EQ(v2_parent, 268'435'456U);
+
+	write_text_file(root / "user.slice" / "app.slice" / "memory.max", "134217728 \r\n");
+	EXPECT_EQ(weld::detail::cgroup_memory_limit(root_str, "0::/user.slice/app.slice\n"), 134'217'728U);
+
+	write_text_file(root / "memory" / "memory.limit_in_bytes", "9223372036854771712\n");
+	write_text_file(root / "memory" / "pods" / "p1" / "memory.limit_in_bytes", "67108864\n");
+	EXPECT_EQ(weld::detail::cgroup_memory_limit(root_str, "7:cpu,memory:/pods/p1\r\n0::/user.slice/app.slice\n"),
+		  67'108'864U);
+
+	write_text_file(sandbox / "memory.max", "33554432\n");
+	EXPECT_EQ(weld::detail::cgroup_memory_limit(root_str, "0::/../\n"), 0U);
+	EXPECT_EQ(weld::detail::cgroup_memory_limit(root_str, "0::/./user.slice\n"), 0U);
+
+	write_text_file(root / "memory.max", "100663296\n");
+	EXPECT_EQ(weld::detail::cgroup_memory_limit(root_str, ""), 100'663'296U);
+
+	std::filesystem::remove_all(sandbox);
 }
 
 } // namespace

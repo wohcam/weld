@@ -5,6 +5,7 @@
 #endif
 #include "core/error.hpp"
 #include "core/hash.hpp"
+#include "core/memory.hpp"
 #include "core/parallel.hpp"
 #include "core/types.hpp"
 #include "core/varint.hpp"
@@ -68,6 +69,9 @@ public:
 	// A byte array of map_from bytes or more is mapped on its own on Linux where it can be.
 	bool allocate(std::uint64_t count, [[maybe_unused]] std::size_t map_from) noexcept
 	{
+		if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+			return false;
+		}
 		size_ = static_cast<std::size_t>(count);
 #ifdef __linux__
 		if constexpr (std::is_same_v<T, std::byte>) {
@@ -1692,7 +1696,9 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 			return std::unexpected(make_error(ErrorCode::kOldMismatch, input.offset(),
 							  "the old file's size does not match the patch"));
 		}
-		if (memory_needed(*header) > options.memory_limit) {
+		const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit
+								      : default_apply_memory_limit();
+		if (memory_needed(*header) > limit) {
 			return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
 							  "the patch needs more memory than allowed"));
 		}

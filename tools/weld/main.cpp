@@ -30,7 +30,7 @@ Options:
   --level N         zstd level for diff, 1 to 22 (default 19)
   --window-log N    zstd window log for diff, 10 to 31 (default 23)
   --threads N       threads for diff, 0 for every core (default 0)
-  --memory MIB      memory budget for diff in MiB, 0 for none (default 0)
+  --memory MIB      memory budget or limit in MiB, 0 for default (default 0)
   --no-exe          diff codes executables the general way only
   --no-map-old      apply reads old without a memory mapping (Linux only)
   --version         print the version
@@ -41,6 +41,7 @@ struct Arguments {
 	std::string command;
 	std::vector<std::string> paths;
 	weld::DiffOptions diff;
+	weld::ApplyOptions apply;
 	weld::FileOptions file;
 };
 
@@ -130,7 +131,9 @@ int run(std::span<char *> argv)
 			if (i + 1 == argv.size() || !parse_int(argv[i + 1], mib) || mib < 0) {
 				return usage("--memory needs a number of MiB");
 			}
-			arguments.diff.memory_budget = static_cast<std::uint64_t>(mib) << 20;
+			const auto bytes = static_cast<std::uint64_t>(mib) << 20;
+			arguments.diff.memory_budget = bytes;
+			arguments.apply.memory_limit = bytes;
 			++i;
 		} else if (argument.starts_with("--")) {
 			return usage(std::format("unknown option {}", argument));
@@ -157,7 +160,7 @@ int run(std::span<char *> argv)
 		arguments.command == "diff" ? weld::diff_file(arguments.paths[0], arguments.paths[1],
 							      arguments.paths[2], arguments.diff, arguments.file)
 					    : weld::apply_file(arguments.paths[0], arguments.paths[1],
-							       arguments.paths[2], {}, arguments.file);
+							       arguments.paths[2], arguments.apply, arguments.file);
 	return result ? 0 : failure(result.error());
 }
 

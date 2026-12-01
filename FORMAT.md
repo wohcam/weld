@@ -178,8 +178,8 @@ block, 16 bytes per overlay field and 8 bytes per unit of `table_entries`; while
 it also holds one bit per byte of old and a 1 MiB window it reads old through, in the chunk and
 source buffers it does not use yet, and adds only what does not fit in them: `ceil(old_size / 8)`
 plus 1 MiB, less twice `chunk_size` and less 1 MiB, when that is more than 0. A sum or product
-above 2^64 - 1 counts as 2^64 - 1. It reports the total as the patch's memory need, and by default
-refuses a patch that needs more than 64 MiB.
+above 2^64 - 1 counts as 2^64 - 1. It reports the total as the patch's memory need, and refuses a
+patch that needs more than `ApplyOptions::memory_limit` (or a safe share of physical memory when `memory_limit` is 0).
 
 ## What weld writes
 

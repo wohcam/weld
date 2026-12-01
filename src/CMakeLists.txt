@@ -12,6 +12,7 @@ add_library(weld STATIC
 	core/cpu.cpp
 	core/error.cpp
 	core/hash.cpp
+	core/memory.cpp
 	core/parallel.cpp
 	core/varint.cpp
 	core/version.cpp
