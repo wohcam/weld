@@ -8,6 +8,7 @@
 #include "format/format.hpp"
 
 #include <weld/error.hpp>
+#include <weld/patch.hpp>
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
@@ -24,6 +25,11 @@
 
 namespace weld::detail {
 namespace {
+
+template<class T> void release(std::vector<T> &values) noexcept
+{
+	std::vector<T>{}.swap(values);
+}
 
 std::uint64_t load_word(const std::uint8_t *bytes) noexcept
 {
@@ -189,11 +195,11 @@ public:
 	void finish()
 	{
 		close_chunk();
-		control_ = {};
-		pairs_ = {};
-		runs_ = {};
-		others_ = {};
-		literals_ = {};
+		release(control_);
+		release(pairs_);
+		release(runs_);
+		release(others_);
+		release(literals_);
 	}
 
 	std::vector<std::byte> &body() { return body_; }
@@ -279,10 +285,11 @@ struct FreeCctx {
 };
 
 // The body is compressed as zstd jobs of a fixed size with a fixed overlap, so the frame does not depend on how
-// many workers ran them. zstd raises the job size to the overlap, a quarter of the window, so jobs are 512 KiB
-// only while the window is small. Each worker holds a context sized for the whole body, about 85 MB at level 19,
-// and eight workers finish a 14 MB body as fast as 32 do.
-constexpr std::size_t kJobSize = std::size_t{512} << 10;
+// many workers ran them. A 1 MiB floor keeps sub-MiB bodies in one job without splitting 2-4 MiB bodies into too few
+// parallel jobs.
+constexpr std::size_t kJobSize = std::size_t{1} << 20;
+// libzstd runs single-threaded without allocating MT buffers for inputs up to ZSTDMT_JOBSIZE_MIN (512 KiB).
+constexpr std::size_t kMtMinSize = std::size_t{512} << 10;
 constexpr int kOverlapLog = 7;
 constexpr unsigned kMaxWorkers = 8;
 
@@ -371,7 +378,7 @@ std::uint64_t zstd_memory(std::size_t body, const EncodeOptions &options, unsign
 	constexpr std::uint64_t kOverhead = std::uint64_t{64} << 10;
 	const ZSTD_compressionParameters parameters = frame_parameters(body, options);
 	const std::uint64_t context = ZSTD_estimateCCtxSize_usingCParams(parameters);
-	if (body <= kJobSize) {
+	if (body <= kMtMinSize) {
 		return context + kOverhead;
 	}
 	const std::uint64_t job = job_size(parameters);
@@ -395,11 +402,10 @@ unsigned zstd_workers(std::size_t body, const EncodeOptions &options, std::uint6
 	return workers;
 }
 
-std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> old_data,
-						    std::span<const std::byte> new_data, std::span<const Copy> copies,
-						    const EncodeOptions &options, const ExeEncoding *exe)
+PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+			    std::span<const Copy> copies, std::uint64_t chunk_size)
 {
-	BodyBuilder builder(old_data, new_data, options.chunk_size);
+	BodyBuilder builder(old_data, new_data, chunk_size);
 	{
 		std::uint64_t at = 0;
 		for (const Copy &copy : copies) {
@@ -410,39 +416,47 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 		builder.literal(at, new_data.size() - at);
 		builder.finish();
 	}
+	return {.body = std::move(builder.body()),
+		.max_chunk = builder.max_chunk(),
+		.max_control = builder.max_control(),
+		.max_runs = builder.max_runs()};
+}
 
+std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared, std::uint64_t old_size,
+							  std::uint64_t new_size, const Hash &old_hash,
+							  const Hash &new_hash, const EncodeOptions &options,
+							  const ExeEncoding *exe)
+{
 	Header header;
-	header.old_size = old_data.size();
-	header.new_size = new_data.size();
-	{
-		header.old_hash = exe != nullptr ? exe->old_hash : hash_of(old_data);
-		header.new_hash = hash_of(new_data);
-	}
+	header.old_size = old_size;
+	header.new_size = new_size;
+	header.old_hash = old_hash;
+	header.new_hash = new_hash;
 	if (exe != nullptr) {
 		header.flags = kExecutableAware;
 		header.exe = exe->group;
 		header.exe.map_size = exe->map.size();
 	}
-	header.chunk_size = builder.max_chunk();
-	header.control_size = builder.max_control();
-	header.runs_size = builder.max_runs();
-	const std::uint64_t held = builder.body().capacity() + copies.size_bytes();
+	header.chunk_size = prepared.max_chunk;
+	header.control_size = prepared.max_control;
+	header.runs_size = prepared.max_runs;
+	const std::uint64_t held = options.held + prepared.body.capacity();
 	std::expected<std::vector<std::byte>, Error> frame =
 		std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""));
 	{
-		frame = compress(builder.body(), options, held, header.window_log);
+		frame = compress(prepared.body, options, held, header.window_log);
 	}
 	if (!frame) {
 		return frame;
 	}
-	builder.body() = {};
+	release(prepared.body);
 	std::vector<std::byte> map_frame;
 	if (exe != nullptr) {
 		std::uint64_t map_window_log = 0;
 		std::expected<std::vector<std::byte>, Error> compressed =
 			std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""));
 		{
-			compressed = compress(exe->map, options, frame->size(), map_window_log);
+			compressed = compress(exe->map, options, options.held + frame->size(), map_window_log);
 		}
 		if (!compressed) {
 			return compressed;
@@ -454,6 +468,23 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 	patch.insert(patch.end(), map_frame.begin(), map_frame.end());
 	patch.insert(patch.end(), frame->begin(), frame->end());
 	return patch;
+}
+
+std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> old_data,
+						    std::span<const std::byte> new_data, std::span<const Copy> copies,
+						    const EncodeOptions &options, const ExeEncoding *exe)
+{
+	PreparedPatch prepared = prepare_patch(old_data, new_data, copies, options.chunk_size);
+	Hash old_hash{};
+	Hash new_hash{};
+	{
+		old_hash = exe != nullptr ? exe->old_hash : hash_of(old_data);
+		new_hash = hash_of(new_data);
+	}
+	EncodeOptions with_copies = options;
+	with_copies.held += copies.size_bytes();
+	return finish_patch(std::move(prepared), old_data.size(), new_data.size(), old_hash, new_hash, with_copies,
+			    exe);
 }
 
 } // namespace weld::detail

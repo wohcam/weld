@@ -125,6 +125,7 @@ TEST(ZstdMemory, WorkersFitTheBudget)
 	// At level 19 a 6 MB body keeps the 8 MiB window and goes in three jobs of 2 MiB.
 	constexpr std::size_t kBody = 6'000'000;
 	weld::detail::EncodeOptions options{.level = 19, .threads = 32};
+	EXPECT_EQ(weld::detail::zstd_workers(800'000, options, 0), 1U);
 	EXPECT_EQ(weld::detail::zstd_workers(kBody, options, 0), 3U);
 	options.memory_budget = 1;
 	EXPECT_EQ(weld::detail::zstd_workers(kBody, options, 0), 1U);

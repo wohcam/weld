@@ -26,6 +26,8 @@ import std;
 // only MSVC's front end, which accepts it, uses the intrinsic.
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <immintrin.h>
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
 #endif
 
 namespace weld::detail {
@@ -34,8 +36,12 @@ inline void spin_pause() noexcept
 {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 	_mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+	__yield();
 #elif defined(__x86_64__) || defined(__i386__)
 	__builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+	__asm__ volatile("yield");
 #endif
 }
 
@@ -52,16 +58,23 @@ inline unsigned thread_count(int requested) noexcept
 }
 
 // How many pauses a waiting thread that spins makes before it sleeps.
-inline constexpr int kSpins = 1 << 14;
+inline constexpr int kSpins = 1 << 11;
 
-// Returns once value is no longer old: after up to spins pauses, then asleep.
+inline void spin_step(int step) noexcept
+{
+	for (int p = 0; p < step; ++p) {
+		spin_pause();
+	}
+}
+
+// Returns once value is no longer old: after up to spins pauses with exponential backoff, then asleep.
 inline void await_change(const std::atomic<unsigned> &value, unsigned old, int spins) noexcept
 {
-	for (int spin = 0; spin < spins; ++spin) {
+	for (int done = 0, step = 1; done < spins; done += step, step = std::min(step * 2, 16)) {
 		if (value.load(std::memory_order_acquire) != old) {
 			return;
 		}
-		spin_pause();
+		spin_step(step);
 	}
 	while (value.load(std::memory_order_acquire) == old) {
 		value.wait(old, std::memory_order_acquire);

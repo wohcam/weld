@@ -2,6 +2,7 @@
 
 #include <weld/config.hpp> // IWYU pragma: export
 #include <weld/error.hpp>
+#include <weld/patch.hpp>
 
 #include "core/types.hpp"
 #include "format/format.hpp"
@@ -27,7 +28,15 @@ struct EncodeOptions {
 	// Memory the encoder may hold while it compresses, zstd's included, or 0 for no budget. It runs fewer zstd
 	// workers to fit, down to one.
 	std::uint64_t memory_budget = 0;
+	std::uint64_t held = 0;
 	std::uint64_t chunk_size = kChunkSize;
+};
+
+struct PreparedPatch {
+	std::vector<std::byte> body;
+	std::uint64_t max_chunk = 0;
+	std::uint64_t max_control = 0;
+	std::uint64_t max_runs = 0;
 };
 
 // New bytes of a copy and the old bytes they are coded against, of the same length.
@@ -59,6 +68,16 @@ struct ExeEncoding {
 	std::span<const std::byte> map;
 	Hash old_hash{};
 };
+
+// Builds the uncompressed chunk body from the copies the matcher found, without compressing it yet.
+PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+			    std::span<const Copy> copies, std::uint64_t chunk_size);
+
+// Compresses a prepared patch body and any executable map, and writes the final patch bytes.
+std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared, std::uint64_t old_size,
+							  std::uint64_t new_size, const Hash &old_hash,
+							  const Hash &new_hash, const EncodeOptions &options,
+							  const ExeEncoding *exe = nullptr);
 
 // Writes a whole patch from the copies the matcher found. The options must be in range.
 std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> old_data,

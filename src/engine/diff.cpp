@@ -26,6 +26,7 @@
 #include <exception>
 #include <expected>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <utility>
@@ -52,6 +53,12 @@ constexpr std::uint64_t kSearchThreadMemory = std::uint64_t{2} << 20;
 Error cancelled() noexcept
 {
 	return make_error(ErrorCode::kCancelled, 0, "cancelled");
+}
+
+// vec = {} resolves to operator=(initializer_list) and retains capacity; swap releases the allocation immediately.
+template<class T> void release(std::vector<T> &values) noexcept
+{
+	std::vector<T>{}.swap(values);
 }
 
 // As many threads as there are, or as fit the budget besides held bytes, down to one.
@@ -106,7 +113,8 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 }
 
 std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-			      Workers &workers, const DiffOptions &options, unsigned restore_workers)
+			      Workers &workers, const DiffOptions &options, unsigned restore_workers,
+			      std::uint64_t base_held)
 {
 	std::vector<Copy> blocks;
 	{
@@ -119,8 +127,8 @@ std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<con
 	{
 		packed = pack(old_data, new_data, blocks, workers);
 	}
-	const std::uint64_t held =
-		(packed.old_bytes ? packed.old_view.size() : 0) + (packed.new_bytes ? packed.new_view.size() : 0);
+	const std::uint64_t held = base_held + (packed.old_bytes ? packed.old_view.size() : 0) +
+				   (packed.new_bytes ? packed.new_view.size() : 0);
 	std::vector<Copy> copies;
 	if (!packed.old_view.empty() && !packed.new_view.empty()) {
 		if (restore_workers > 1 &&
@@ -151,17 +159,13 @@ struct Compare {
 
 // old as the chunks of an executable-aware patch read it, and what the patch states about it.
 struct Predicted {
-	std::span<const std::byte> old_prime;
-	ExeEncoding encoding;
+	std::vector<std::byte> old_prime;
+	std::vector<std::byte> map_bytes;
+	ExeGroup group;
 };
 
-// Writes the patch and, when found is set, hands back the copies its chunks were coded from.
-std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byte> old_data,
-							std::span<const std::byte> new_data, const DiffOptions &options,
-							const DiffLayout &layout, const Predicted *predicted,
-							std::vector<Copy> *found)
+std::expected<void, Error> validate_options(const DiffOptions &options) noexcept
 {
-	const std::span<const std::byte> source_data = predicted != nullptr ? predicted->old_prime : old_data;
 	if (options.level < 1 || options.level > ZSTD_maxCLevel()) {
 		return std::unexpected(
 			make_error(ErrorCode::kInvalidArgument, 0, "the compression level is out of range"));
@@ -175,35 +179,22 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	const bool defer_workers = old_data.size() <= kDeferWorkers && new_data.size() <= kDeferWorkers;
-	const unsigned requested_workers = thread_count(options.threads);
-	Workers workers(defer_workers ? 1U : requested_workers);
-	std::vector<Copy> copies =
-		find_copies(source_data, new_data, workers, options, defer_workers ? requested_workers : 1U);
-	if (options.stop.stop_requested()) {
-		return std::unexpected(cancelled());
-	}
-	std::expected<std::vector<std::byte>, Error> patch =
-		encode(source_data, new_data, copies,
-		       {.level = options.level,
-			.window_log = options.window_log,
-			.threads = workers.count(),
-			.memory_budget = options.memory_budget,
-			.chunk_size = layout.chunk_size},
-		       predicted != nullptr ? &predicted->encoding : nullptr);
-	if (!patch) {
-		return patch;
-	}
+	return {};
+}
 
+std::expected<void, Error> check_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+				       std::span<const std::byte> patch, const DiffOptions &options,
+				       const DiffLayout &layout, unsigned requested_workers) noexcept
+{
 	std::expected<void, Error> applied;
 	{
-		SpanSource source{*patch};
+		SpanSource source{patch};
 		Compare compare{new_data};
 		ApplyOptions check;
 		check.memory_limit = std::numeric_limits<std::uint64_t>::max();
 		check.verify_old = false;
 		check.stop = options.stop;
-		ApplyThreads threads = apply_threads(patch->size());
+		ApplyThreads threads = apply_threads(patch.size());
 		threads.finder = std::min(threads.finder, requested_workers);
 		SpanOld old_file{old_data};
 		applied = layout.check_buffers
@@ -218,36 +209,23 @@ std::expected<std::vector<std::byte>, Error> make_patch(std::span<const std::byt
 		return std::unexpected(
 			make_error(ErrorCode::kNewMismatch, 0, "the patch does not rebuild the new file"));
 	}
-	if (found != nullptr) {
-		*found = std::move(copies);
-	}
-	return patch;
+	return {};
 }
 
-std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const std::byte> old_data,
-							      std::span<const std::byte> new_data,
-							      std::span<const Block> map, const DiffOptions &options,
-							      const DiffLayout &layout, std::vector<Copy> *found)
+std::expected<Predicted, Error> build_predicted(const Image &image, std::span<const std::byte> old_data,
+						std::span<const Block> map, Workers &workers)
 {
 	ExeFile old_file(old_data);
 	TableBudget budget;
-	std::expected<Image, ImageError> image = std::unexpected(ImageError::kUnknownFormat);
-	{
-		image = parse_image(old_file, budget);
-	}
-	if (!image) {
-		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the old file is not an executable"));
-	}
 	std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(old_data.size())));
 	std::vector<OverlayField> overlay;
-	Workers workers(thread_count(options.threads));
 	{
-		if (!predict(*image, old_file, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay,
+		if (!predict(image, old_file, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay,
 			     &workers)) {
 			return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 		}
 	}
-	taken = {};
+	release(taken);
 	std::vector<std::byte> old_prime;
 	{
 		old_prime.assign(old_data.begin(), old_data.end());
@@ -255,60 +233,264 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 	}
 	std::vector<std::byte> map_bytes;
 	encode_map(map, map_bytes);
-	const Predicted predicted{.old_prime = old_prime,
-				  .encoding = {.group = {.format = static_cast<std::uint64_t>(image->format),
-							 .map_blocks = map.size(),
-							 .overlay_fields = overlay.size(),
-							 .table_entries = budget.used()},
-					       .map = map_bytes,
-					       .old_hash = hash_of(old_data)}};
-	return make_patch(old_data, new_data, options, layout, &predicted, found);
+	return Predicted{.old_prime = std::move(old_prime),
+			 .map_bytes = std::move(map_bytes),
+			 .group = {.format = static_cast<std::uint64_t>(image.format),
+				   .map_blocks = map.size(),
+				   .overlay_fields = overlay.size(),
+				   .table_entries = budget.used()}};
+}
+
+std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const std::byte> old_data,
+							      std::span<const std::byte> new_data,
+							      std::span<const Block> map, const DiffOptions &options,
+							      const DiffLayout &layout)
+{
+	if (std::expected<void, Error> valid = validate_options(options); !valid) {
+		return std::unexpected(std::move(valid.error()));
+	}
+	ExeFile old_file(old_data);
+	TableBudget parse_budget;
+	std::expected<Image, ImageError> image = std::unexpected(ImageError::kUnknownFormat);
+	{
+		image = parse_image(old_file, parse_budget);
+	}
+	if (!image) {
+		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the old file is not an executable"));
+	}
+	const unsigned requested_workers = thread_count(options.threads);
+	Workers workers(requested_workers);
+	std::expected<Predicted, Error> predicted = build_predicted(*image, old_data, map, workers);
+	if (!predicted) {
+		return std::unexpected(std::move(predicted.error()));
+	}
+	predicted->group.table_entries += parse_budget.used();
+	if (options.stop.stop_requested()) {
+		return std::unexpected(cancelled());
+	}
+	const std::uint64_t inputs_held = old_data.size() + new_data.size();
+	std::vector<Copy> copies = find_copies(predicted->old_prime, new_data, workers, options, 1U,
+					       inputs_held + predicted->old_prime.size());
+	if (options.stop.stop_requested()) {
+		return std::unexpected(cancelled());
+	}
+	PreparedPatch prepared = prepare_patch(predicted->old_prime, new_data, copies, layout.chunk_size);
+	release(predicted->old_prime);
+	release(copies);
+	Hash old_hash{};
+	Hash new_hash{};
+	{
+		old_hash = hash_of(old_data);
+		new_hash = hash_of(new_data);
+	}
+	const ExeEncoding exe{.group = predicted->group, .map = predicted->map_bytes, .old_hash = old_hash};
+	std::expected<std::vector<std::byte>, Error> patch = finish_patch(std::move(prepared), old_data.size(),
+									  new_data.size(), old_hash, new_hash,
+									  {.level = options.level,
+									   .window_log = options.window_log,
+									   .threads = workers.count(),
+									   .memory_budget = options.memory_budget,
+									   .held = inputs_held,
+									   .chunk_size = layout.chunk_size},
+									  &exe);
+	if (!patch) {
+		return patch;
+	}
+	if (std::expected<void, Error> checked =
+		    check_patch(old_data, new_data, *patch, options, layout, requested_workers);
+	    !checked) {
+		return std::unexpected(std::move(checked.error()));
+	}
+	return patch;
 }
 
 // Keeps the smallest of the general patch and, for executables, the executable-aware candidates, the earlier on a
 // tie. Each candidate's map comes from votes over the copies of the patch before it. A general patch under a
-// thousandth of new leaves too little to gain for the candidates' diffs to pay off.
+// thousandth of new leaves too little to gain for the candidates' diffs to pay off; when the first executable
+// candidate's raw body beats a non-trivial general raw body by more than five percent, compressing the general body
+// is skipped.
 std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byte> old_data,
 							std::span<const std::byte> new_data, const DiffOptions &options,
 							const DiffLayout &layout)
 {
 	constexpr int kCandidates = 2;
 	constexpr std::uint64_t kSkipBelow = 1000;
-	std::vector<Copy> copies;
-	std::expected<std::vector<std::byte>, Error> best =
-		make_patch(old_data, new_data, options, layout, nullptr, &copies);
-	if (!best || !options.executable_aware || best->size() * kSkipBelow < new_data.size()) {
-		return best;
+	constexpr std::uint64_t kFastCompressRawRatio = 150;
+	constexpr std::uint64_t kSkipC0MinRaw = std::uint64_t{32} << 10;
+	if (std::expected<void, Error> valid = validate_options(options); !valid) {
+		return std::unexpected(std::move(valid.error()));
 	}
+	const std::uint64_t inputs_held = old_data.size() + new_data.size();
+	const bool defer_workers = old_data.size() <= kDeferWorkers && new_data.size() <= kDeferWorkers;
+	const unsigned requested_workers = thread_count(options.threads);
+	Workers workers(defer_workers ? 1U : requested_workers);
+	std::vector<Copy> copies =
+		find_copies(old_data, new_data, workers, options, defer_workers ? requested_workers : 1U, inputs_held);
+	if (options.stop.stop_requested()) {
+		return std::unexpected(cancelled());
+	}
+	PreparedPatch c0_prep = prepare_patch(old_data, new_data, copies, layout.chunk_size);
+	const std::uint64_t c0_raw = c0_prep.body.size();
+
+	Hash old_hash{};
+	Hash new_hash{};
+	{
+		old_hash = hash_of(old_data);
+		new_hash = hash_of(new_data);
+	}
+
+	const auto compress_c0 = [&](std::uint64_t extra_held) -> std::expected<std::vector<std::byte>, Error> {
+		std::expected<std::vector<std::byte>, Error> res = finish_patch(std::move(c0_prep), old_data.size(),
+										new_data.size(), old_hash, new_hash,
+										{.level = options.level,
+										 .window_log = options.window_log,
+										 .threads = workers.count(),
+										 .memory_budget = options.memory_budget,
+										 .held = inputs_held + extra_held,
+										 .chunk_size = layout.chunk_size},
+										nullptr);
+		return res;
+	};
+
+	const auto finalize = [&](std::vector<std::byte> winner) -> std::expected<std::vector<std::byte>, Error> {
+		if (std::expected<void, Error> checked =
+			    check_patch(old_data, new_data, winner, options, layout, requested_workers);
+		    !checked) {
+			return std::unexpected(std::move(checked.error()));
+		}
+		return winner;
+	};
+
+	if (!options.executable_aware) {
+		release(copies);
+		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
+		return c0 ? finalize(std::move(*c0)) : c0;
+	}
+
+	std::optional<std::vector<std::byte>> best;
+	if (c0_raw < new_data.size() / kFastCompressRawRatio) {
+		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(copies.capacity() * sizeof(Copy));
+		if (!c0) {
+			return c0;
+		}
+		if (c0->size() * kSkipBelow < new_data.size()) {
+			release(copies);
+			return finalize(std::move(*c0));
+		}
+		best = std::move(*c0);
+	}
+
+	ExeFile old_exe_file(old_data);
+	TableBudget old_parse_budget;
 	std::expected<Image, ImageError> old_image = std::unexpected(ImageError::kUnknownFormat);
 	std::expected<Image, ImageError> new_image = std::unexpected(ImageError::kUnknownFormat);
 	{
-		old_image = parse_image(old_data);
+		old_image = parse_image(old_exe_file, old_parse_budget);
 		new_image = parse_image(new_data);
 	}
 	if (!old_image || !new_image || old_image->format != new_image->format) {
-		return best;
+		release(copies);
+		if (!best) {
+			std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
+			if (!c0) {
+				return c0;
+			}
+			best = std::move(*c0);
+		}
+		return finalize(std::move(*best));
 	}
-	Workers workers(thread_count(options.threads));
+
+	if (requested_workers > 1 && old_data.size() >= kFinderBytesPerThread) {
+		workers.grow(requested_workers);
+	}
 	std::vector<Reference> old_refs;
 	{
 		old_refs = find_references(*old_image, old_data, &workers);
 	}
+
+	std::vector<Block> prev_map;
+	bool have_prev_map = false;
 	for (int candidate = 0; candidate < kCandidates; ++candidate) {
+		if (options.stop.stop_requested()) {
+			return std::unexpected(cancelled());
+		}
 		std::vector<Block> map;
 		{
 			map = vote_map(*new_image, new_data, old_refs, entry_copies(copies, layout.chunk_size));
 		}
+		release(copies);
+		if (candidate + 1 == kCandidates) {
+			release(old_refs);
+		}
+		if (have_prev_map && map == prev_map) {
+			break;
+		}
+		prev_map = map;
+		have_prev_map = true;
+		std::expected<Predicted, Error> predicted = build_predicted(*old_image, old_data, map, workers);
+		if (!predicted) {
+			return std::unexpected(std::move(predicted.error()));
+		}
+		predicted->group.table_entries += old_parse_budget.used();
+		if (options.stop.stop_requested()) {
+			return std::unexpected(cancelled());
+		}
+		const std::uint64_t retained = (best ? best->capacity() : 0) +
+					       (old_refs.capacity() * sizeof(Reference)) + c0_prep.body.capacity();
+		copies = find_copies(predicted->old_prime, new_data, workers, options,
+				     defer_workers ? requested_workers : 1U,
+				     inputs_held + predicted->old_prime.size() + retained);
+		if (options.stop.stop_requested()) {
+			return std::unexpected(cancelled());
+		}
+		PreparedPatch cand_prep = prepare_patch(predicted->old_prime, new_data, copies, layout.chunk_size);
+		release(predicted->old_prime);
+		if (candidate + 1 == kCandidates) {
+			release(copies);
+		}
+		const std::uint64_t cand_raw = cand_prep.body.size() + predicted->map_bytes.size();
+
+		if (candidate == 0 && !best) {
+			if (c0_raw >= kSkipC0MinRaw && cand_raw < c0_raw - (c0_raw / 20)) {
+				release(c0_prep.body);
+			} else {
+				const std::uint64_t extra = (old_refs.capacity() * sizeof(Reference)) +
+							    (copies.capacity() * sizeof(Copy)) +
+							    cand_prep.body.capacity();
+				std::expected<std::vector<std::byte>, Error> c0 = compress_c0(extra);
+				if (!c0) {
+					return c0;
+				}
+				if (c0->size() * kSkipBelow < new_data.size()) {
+					return finalize(std::move(*c0));
+				}
+				best = std::move(*c0);
+			}
+		}
+
+		const std::uint64_t images_held =
+			(old_image->relocated.capacity() + new_image->relocated.capacity()) * sizeof(std::uint64_t);
+		const std::uint64_t encode_held = inputs_held + images_held + (best ? best->capacity() : 0) +
+						  (old_refs.capacity() * sizeof(Reference)) +
+						  (copies.capacity() * sizeof(Copy));
+		const ExeEncoding exe{.group = predicted->group, .map = predicted->map_bytes, .old_hash = old_hash};
 		std::expected<std::vector<std::byte>, Error> patch =
-			executable_patch(old_data, new_data, map, options, layout, &copies);
+			finish_patch(std::move(cand_prep), old_data.size(), new_data.size(), old_hash, new_hash,
+				     {.level = options.level,
+				      .window_log = options.window_log,
+				      .threads = workers.count(),
+				      .memory_budget = options.memory_budget,
+				      .held = encode_held,
+				      .chunk_size = layout.chunk_size},
+				     &exe);
 		if (!patch) {
 			return patch;
 		}
-		if (patch->size() < best->size()) {
-			best = std::move(patch);
+		if (!best || patch->size() < best->size()) {
+			best = std::move(*patch);
 		}
 	}
-	return best;
+	return finalize(std::move(*best));
 }
 
 } // namespace
@@ -330,7 +512,7 @@ std::expected<std::vector<std::byte>, Error> diff_executable(std::span<const std
 							     const DiffLayout &layout) noexcept
 {
 	try {
-		return executable_patch(old_data, new_data, map, options, layout, nullptr);
+		return executable_patch(old_data, new_data, map, options, layout);
 	} catch (const std::exception &) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}

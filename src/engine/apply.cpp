@@ -314,7 +314,6 @@ private:
 	};
 
 	static constexpr std::uint64_t kFailed = ~std::uint64_t{0};
-	static constexpr int kSpins = 1 << 14;
 
 	std::expected<ChunkSizes, Error> read_chunk_header() noexcept
 	{
@@ -351,7 +350,7 @@ private:
 	// tens of microseconds, as much as a small patch takes.
 	std::expected<std::uint64_t, Error> wait_for(std::uint64_t position) noexcept
 	{
-		for (int spin = 0;; ++spin) {
+		for (int done = 0, step = 1;;) {
 			const std::uint64_t delivered = delivered_.load(std::memory_order_acquire);
 			if (delivered == kFailed && failure_) {
 				return std::unexpected(std::move(*failure_));
@@ -359,8 +358,10 @@ private:
 			if (delivered >= position) {
 				return delivered;
 			}
-			if (spin < kSpins) {
-				spin_pause();
+			if (done < kSpins) {
+				spin_step(step);
+				done += step;
+				step = std::min(step * 2, 16);
 			} else {
 				delivered_.wait(delivered, std::memory_order_acquire);
 			}
@@ -427,10 +428,11 @@ private:
 		std::uint64_t delivered = 0;
 		for (;;) {
 			Request request;
-			for (int spin = 0; spin < kSpins && queued_.load(std::memory_order_acquire) == head_ &&
-					   !stopping_.load(std::memory_order_relaxed);
-			     ++spin) {
-				spin_pause();
+			for (int done = 0, step = 1;
+			     done < kSpins && queued_.load(std::memory_order_acquire) == head_ &&
+			     !stopping_.load(std::memory_order_relaxed);
+			     done += step, step = std::min(step * 2, 16)) {
+				spin_step(step);
 			}
 			{
 				std::unique_lock lock(mutex_);
@@ -537,11 +539,11 @@ public:
 	// Waits until the first count pieces are written.
 	void wait_done(std::uint64_t count) noexcept
 	{
-		for (int spin = 0; spin < kSpins; ++spin) {
+		for (int done = 0, step = 1; done < kSpins; done += step, step = std::min(step * 2, 16)) {
 			if (done_.load(std::memory_order_acquire) >= count) {
 				return;
 			}
-			spin_pause();
+			spin_step(step);
 		}
 		decoder_sleeps_.store(true, std::memory_order_seq_cst);
 		for (std::uint64_t done = done_.load(std::memory_order_seq_cst); done < count;
@@ -573,7 +575,6 @@ private:
 	};
 
 	static constexpr std::uint64_t kPieces = 64;
-	static constexpr int kSpins = 1 << 14;
 
 	void stop() noexcept
 	{
@@ -586,11 +587,11 @@ private:
 
 	void await(std::uint64_t count) noexcept
 	{
-		for (int spin = 0; spin < kSpins; ++spin) {
+		for (int done = 0, step = 1; done < kSpins; done += step, step = std::min(step * 2, 16)) {
 			if (queued_.load(std::memory_order_acquire) >= count) {
 				return;
 			}
-			spin_pause();
+			spin_step(step);
 		}
 		writer_sleeps_.store(true, std::memory_order_seq_cst);
 		for (std::uint64_t queued = queued_.load(std::memory_order_seq_cst); queued < count;
