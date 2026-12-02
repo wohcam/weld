@@ -73,6 +73,42 @@ TEST(MatchBlocks, NothingBelowABlock)
 	EXPECT_EQ(weld::detail::match_blocks(block, block, one), (std::vector<Copy>{{0, 0, block.size()}}));
 }
 
+TEST(MatchBlocks, PrefersCollinearContinuationOnPeriodicData)
+{
+	const Bytes period = random_bytes(256, 71);
+	Bytes old_data;
+	old_data.reserve(std::size_t{3} << 20);
+	while (old_data.size() < (std::size_t{3} << 20)) {
+		old_data.insert(old_data.end(), period.begin(), period.end());
+	}
+	Bytes new_data = old_data;
+	std::size_t mutated = 0;
+	for (std::size_t pos = 2000; pos < new_data.size(); pos += 300'000) {
+		new_data[pos] ^= std::byte{0x5A};
+		++mutated;
+		if (pos + 200 < new_data.size()) {
+			new_data[pos + 200] ^= std::byte{0x3C};
+			++mutated;
+		}
+	}
+	weld::detail::Workers one(1);
+	weld::detail::Workers four(4);
+	const std::vector<Copy> copies = weld::detail::match_blocks(old_data, new_data, one);
+	ASSERT_GT(copies.size(), 5U);
+	for (const Copy &copy : copies) {
+		EXPECT_EQ(copy.old_pos, copy.new_pos);
+	}
+	EXPECT_EQ(check_copies(old_data, new_data, copies), new_data.size() - mutated);
+	EXPECT_EQ(weld::detail::match_blocks(old_data, new_data, four), copies);
+
+	// New larger than old crosses chunks past old.size() without overflowing collinear checks.
+	Bytes longer_new = new_data;
+	longer_new.insert(longer_new.end(), period.begin(), period.end());
+	const Bytes short_old(old_data.begin(), old_data.begin() + (4 * weld::detail::kBlockSize));
+	const std::vector<Copy> short_copies = weld::detail::match_blocks(short_old, longer_new, four);
+	EXPECT_GT(check_copies(short_old, longer_new, short_copies), 0U);
+}
+
 TEST(Pack, LeavesOutTheBlocksAndMapsCopiesBack)
 {
 	const Bytes old_data = random_bytes(5000, 7);

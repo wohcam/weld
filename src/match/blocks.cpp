@@ -5,6 +5,7 @@
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +24,7 @@ constexpr std::uint64_t kMixer = 0xC2B2AE3D27D4EB4FULL;
 constexpr std::size_t kScanChunk = std::size_t{1} << 20;
 constexpr std::size_t kHashGroup = 1024;
 constexpr std::uint32_t kNone = ~std::uint32_t{0};
+constexpr std::uint8_t kCollinearMinCount = 16;
 constexpr std::uint64_t kMinOldFragment = 16;
 constexpr std::size_t kPackPiece = std::size_t{256} << 10;
 
@@ -63,6 +65,11 @@ std::uint64_t hash_block(std::span<const std::byte> data, std::size_t at) noexce
 // The aligned blocks of old by hash; the first block wins when two share a hash.
 class BlockTable {
 public:
+	struct Entry {
+		std::uint32_t block = kNone;
+		bool repeated = false;
+	};
+
 	BlockTable(std::span<const std::byte> old_data, Workers &workers)
 	{
 		const std::size_t count = old_data.size() / kBlockSize;
@@ -81,6 +88,7 @@ public:
 		mask_ = (std::size_t{1} << bits) - 1;
 		keys_.assign(mask_ + 1, 0);
 		values_.assign(mask_ + 1, kNone);
+		counts_.assign(mask_ + 1, 0);
 		const unsigned present_bits = std::clamp(bits + 5, 16U, 23U);
 		present_shift_ = 64 - present_bits;
 		present_.assign((std::size_t{1} << present_bits) / 64, 0);
@@ -94,19 +102,25 @@ public:
 			if (values_[slot] == kNone) {
 				keys_[slot] = hashes[block];
 				values_[slot] = static_cast<std::uint32_t>(block);
+				counts_[slot] = 1;
+			} else if (counts_[slot] < kCollinearMinCount) {
+				++counts_[slot];
 			}
 		}
 	}
 
-	std::uint32_t find(std::uint64_t hash) const noexcept
+	Entry find(std::uint64_t hash) const noexcept
 	{
 		const std::size_t bit = present_index(hash);
 		if (((present_[bit / 64] >> (bit % 64)) & 1U) == 0) {
-			return kNone;
+			return {};
 		}
 		for (std::size_t slot = index(hash);; slot = (slot + 1) & mask_) {
-			if (values_[slot] == kNone || keys_[slot] == hash) {
-				return values_[slot];
+			if (values_[slot] == kNone) {
+				return {};
+			}
+			if (keys_[slot] == hash) {
+				return {values_[slot], counts_[slot] >= kCollinearMinCount};
 			}
 		}
 	}
@@ -124,6 +138,7 @@ private:
 
 	std::vector<std::uint64_t> keys_;
 	std::vector<std::uint32_t> values_;
+	std::vector<std::uint8_t> counts_;
 	// Most positions of new match no block of old, and a bit per hash answers them without probing the table.
 	std::vector<std::uint64_t> present_;
 	unsigned shift_ = 0;
@@ -140,12 +155,29 @@ void scan_chunk(std::span<const std::byte> old_data, std::span<const std::byte> 
 	}
 	std::size_t pos = begin;
 	std::size_t last_end = begin;
+	std::size_t last_old_end = begin;
 	std::uint64_t hash = hash_block(new_data, pos);
 	for (;;) {
-		const std::uint32_t block = table.find(hash);
-		if (block != kNone) {
-			const std::size_t old_pos = static_cast<std::size_t>(block) * kBlockSize;
-			if (std::memcmp(&old_data[old_pos], &new_data[pos], kBlockSize) == 0) {
+		const BlockTable::Entry hit = table.find(hash);
+		if (hit.block != kNone) {
+			std::size_t old_pos = 0;
+			bool matched = false;
+			bool used_collinear = false;
+			const std::size_t advance = pos - last_end;
+			// On heavily repeated non-zero blocks (hash != 0), prefer the collinear continuation so
+			// periodic data stays on one stream without stripping rare duplicate blocks from packed old.
+			if (hit.repeated && hash != 0 && last_old_end <= old_data.size() &&
+			    advance <= old_data.size() - last_old_end &&
+			    old_data.size() - (last_old_end + advance) >= kBlockSize &&
+			    std::memcmp(&old_data[last_old_end + advance], &new_data[pos], kBlockSize) == 0) {
+				old_pos = last_old_end + advance;
+				matched = true;
+				used_collinear = true;
+			} else {
+				old_pos = static_cast<std::size_t>(hit.block) * kBlockSize;
+				matched = std::memcmp(&old_data[old_pos], &new_data[pos], kBlockSize) == 0;
+			}
+			if (matched) {
 				std::size_t start_new = pos;
 				std::size_t start_old = old_pos;
 				while (start_new > last_end && start_old > 0 &&
@@ -160,7 +192,49 @@ void scan_chunk(std::span<const std::byte> old_data, std::span<const std::byte> 
 						      new_data.subspan(pos + kBlockSize, end - pos - kBlockSize));
 				out.push_back({start_new, start_old, end_new - start_new});
 				last_end = end_new;
-				pos = end_new;
+				last_old_end = start_old + (end_new - start_new);
+				// Continue a repeated collinear stream across isolated 1-byte edits only when the
+				// stream resumes for at least a full block, so shifted tables stay untouched.
+				if (used_collinear) {
+					constexpr std::size_t kMaxEdits = 4;
+					constexpr std::size_t kMinPiece = 16;
+					std::array<Copy, kMaxEdits> pending{};
+					for (;;) {
+						std::size_t cur_new = last_end;
+						std::size_t cur_old = last_old_end;
+						std::size_t count = 0;
+						std::size_t total = 0;
+						while (count < kMaxEdits && cur_new + 1 < end &&
+						       cur_old + 1 < old_data.size() &&
+						       old_data[cur_old] != new_data[cur_new]) {
+							++cur_new;
+							++cur_old;
+							const std::size_t run =
+								common_prefix(old_data.subspan(cur_old),
+									      new_data.subspan(cur_new, end - cur_new));
+							if (run < kMinPiece) {
+								count = 0;
+								break;
+							}
+							pending[count++] = {cur_new, cur_old, run};
+							cur_new += run;
+							cur_old += run;
+							total += run;
+							if (total >= kBlockSize) {
+								break;
+							}
+						}
+						if (count == 0 || total < kBlockSize) {
+							break;
+						}
+						for (std::size_t i = 0; i < count; ++i) {
+							out.push_back(pending[i]);
+						}
+						last_end = cur_new;
+						last_old_end = cur_old;
+					}
+				}
+				pos = last_end;
 				if (pos + kBlockSize > end) {
 					return;
 				}
