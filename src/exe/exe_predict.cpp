@@ -37,6 +37,62 @@ std::uint64_t sign_extend32(std::uint64_t v) noexcept
 	return static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(v)));
 }
 
+// to_address(image, place), trying first section, the section that held the previous place, and setting it to the one
+// that holds this place when no two sections share file bytes.
+std::optional<std::uint64_t> address_near(const Image &image, std::uint64_t place, const Section *&section) noexcept
+{
+	if (image.by_offset.count == 0) {
+		return to_address(image, place);
+	}
+	if (section == nullptr || place - section->offset >= section->size) {
+		section = indexed_section(image, image.by_offset, place, [](const Section &x) { return x.offset; });
+	}
+	return section != nullptr ? std::optional(section->address + (place - section->offset)) : std::nullopt;
+}
+
+struct Vote {
+	std::uint64_t old_target = 0;
+	std::uint64_t new_target = 0;
+	auto operator<=>(const Vote &) const = default;
+};
+
+void collect_votes(const Image &new_image, std::span<const std::byte> new_file, std::span<const Reference> old_refs,
+		   std::span<const Copy> copies, std::vector<Vote> &votes)
+{
+	const Section *section = nullptr;
+	for (const Copy &c : copies) {
+		auto r = std::ranges::lower_bound(old_refs, c.old_pos, {}, &Reference::location);
+		for (; r != old_refs.end() && r->location + r->width <= c.old_pos + c.length; ++r) {
+			const std::uint64_t at = c.new_pos + (r->location - c.old_pos);
+			if (r->width > new_file.size() || at > new_file.size() - r->width) {
+				continue;
+			}
+			std::uint64_t value = load_le(new_file, at, r->width);
+			std::uint64_t anchor = r->bias;
+			if (r->pc_relative || r->kind == Kind::kEhHdr) {
+				value = sign_extend32(value);
+			}
+			if (r->pc_relative) {
+				const std::optional<std::uint64_t> address = address_near(new_image, at, section);
+				if (!address) {
+					continue;
+				}
+				anchor = *address + r->pc_offset;
+			} else if (r->kind == Kind::kEhHdr) {
+				continue;
+			} else if (r->kind == Kind::kAbs64 && new_image.format == ExeFormat::kPe) {
+				anchor = std::uint64_t{0} - new_image.base;
+			}
+			const std::uint64_t target = r->negated ? anchor - value : value + anchor;
+			const bool valid = new_image.format == ExeFormat::kPe ? target < new_image.image_size
+									      : is_target(new_image, target);
+			if (valid) {
+				votes.push_back({.old_target = r->target, .new_target = target});
+			}
+		}
+	}
+}
+
 } // namespace
 
 void encode_map(std::span<const Block> map, std::vector<std::byte> &out)
@@ -67,46 +123,55 @@ std::vector<Copy> entry_copies(std::span<const Copy> copies, std::uint64_t chunk
 }
 
 std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> new_file,
-			    std::span<const Reference> old_refs, std::span<const Copy> copies)
+			    std::span<const Reference> old_refs, std::span<const Copy> copies, Workers *workers)
 {
-	struct Vote {
-		std::uint64_t old_target;
-		std::uint64_t new_target;
-		auto operator<=>(const Vote &) const = default;
-	};
 	std::vector<Vote> votes;
-	for (const Copy &c : copies) {
-		auto r = std::ranges::lower_bound(old_refs, c.old_pos, {}, &Reference::location);
-		for (; r != old_refs.end() && r->location + r->width <= c.old_pos + c.length; ++r) {
-			const std::uint64_t at = c.new_pos + (r->location - c.old_pos);
-			if (r->width > new_file.size() || at > new_file.size() - r->width) {
-				continue;
-			}
-			std::uint64_t value = load_le(new_file, at, r->width);
-			std::uint64_t anchor = r->bias;
-			if (r->pc_relative || r->kind == Kind::kEhHdr) {
-				value = sign_extend32(value);
-			}
-			if (r->pc_relative) {
-				const std::optional<std::uint64_t> address = to_address(new_image, at);
-				if (!address) {
-					continue;
-				}
-				anchor = *address + r->pc_offset;
-			} else if (r->kind == Kind::kEhHdr) {
-				continue;
-			} else if (r->kind == Kind::kAbs64 && new_image.format == ExeFormat::kPe) {
-				anchor = std::uint64_t{0} - new_image.base;
-			}
-			const std::uint64_t target = r->negated ? anchor - value : value + anchor;
-			const bool valid = new_image.format == ExeFormat::kPe ? target < new_image.image_size
-									      : is_target(new_image, target);
-			if (valid) {
-				votes.push_back({.old_target = r->target, .new_target = target});
+	if (workers != nullptr && workers->count() > 1 && copies.size() >= 2 && !old_refs.empty()) {
+		std::uint64_t total_bytes = 0;
+		for (const Copy &c : copies) {
+			total_bytes += c.length;
+		}
+		const std::uint64_t target = std::max<std::uint64_t>(
+			std::uint64_t{64} << 10, total_bytes / (std::uint64_t{4} * workers->count()));
+		std::vector<std::size_t> cuts;
+		cuts.push_back(0);
+		std::uint64_t acc = 0;
+		for (std::size_t i = 0; i < copies.size(); ++i) {
+			acc += copies[i].length;
+			if (acc >= target && i + 1 < copies.size()) {
+				cuts.push_back(i + 1);
+				acc = 0;
 			}
 		}
+		cuts.push_back(copies.size());
+		const std::size_t pieces = cuts.size() - 1;
+		if (pieces > 1) {
+			std::vector<std::vector<Vote>> local(pieces);
+			workers->run(pieces, [&](std::size_t p) {
+				collect_votes(new_image, new_file, old_refs,
+					      copies.subspan(cuts[p], cuts[p + 1] - cuts[p]), local[p]);
+			});
+			std::vector<std::size_t> offsets(pieces + 1, 0);
+			for (std::size_t p = 0; p < pieces; ++p) {
+				offsets[p + 1] = offsets[p] + local[p].size();
+			}
+			votes.resize(offsets[pieces]);
+			workers->run(pieces, [&](std::size_t p) {
+				if (!local[p].empty()) {
+					std::ranges::copy(local[p],
+							  votes.begin() + static_cast<std::ptrdiff_t>(offsets[p]));
+				}
+				std::vector<Vote>{}.swap(local[p]);
+			});
+			sort_on(workers, std::span(votes), [](const Vote &v) { return v; });
+		} else {
+			collect_votes(new_image, new_file, old_refs, copies, votes);
+			std::ranges::sort(votes);
+		}
+	} else {
+		collect_votes(new_image, new_file, old_refs, copies, votes);
+		std::ranges::sort(votes);
 	}
-	std::ranges::sort(votes);
 	struct Target {
 		std::uint64_t old_target;
 		std::uint64_t new_target;
@@ -187,19 +252,6 @@ std::uint64_t project_near(std::span<const Block> map, std::uint64_t address, st
 		block = block + 1 < map.size() && holds(block + 1) ? block + 1 : block_of(map, address);
 	}
 	return address + shift(map[block]);
-}
-
-// to_address(image, place), trying first section, the section that held the previous place, and setting it to the one
-// that holds this place when no two sections share file bytes.
-std::optional<std::uint64_t> address_near(const Image &image, std::uint64_t place, const Section *&section) noexcept
-{
-	if (image.by_offset.count == 0) {
-		return to_address(image, place);
-	}
-	if (section == nullptr || place - section->offset >= section->size) {
-		section = indexed_section(image, image.by_offset, place, [](const Section &x) { return x.offset; });
-	}
-	return section != nullptr ? std::optional(section->address + (place - section->offset)) : std::nullopt;
 }
 
 // project(map, address), searching from block, the block that held the previous address, and setting it to the block

@@ -20,12 +20,15 @@
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <expected>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -77,7 +80,15 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 	std::vector<Index> sa(packed.old_view.size());
 	{
 		if (packed.old_view.size() >= kParallelIndex) {
-			build_suffix_array<Index>(packed.old_view, sa, workers);
+			// Pending writes, counts, group boundaries, and the aligned lane's bookkeeping.
+			constexpr std::uint64_t kSaThreadMemory =
+				(((2 * kSuffixBatch) + (6 * std::uint64_t{256})) * sizeof(Index)) + 128;
+			constexpr std::size_t kSaBytesPerThread = std::size_t{2} << 20;
+			const auto sa_cap = static_cast<unsigned>(std::min<std::size_t>(
+				workers.count(), std::max<std::size_t>(1, packed.old_view.size() / kSaBytesPerThread)));
+			const unsigned sa_threads = threads_within(
+				options.memory_budget, held + (sa.size() * sizeof(Index)), kSaThreadMemory, sa_cap);
+			build_suffix_array<Index>(packed.old_view, sa, workers, sa_threads);
 		} else {
 			build_suffix_array<Index>(packed.old_view, sa);
 		}
@@ -93,12 +104,13 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 		std::atomic<std::size_t> next{0};
 		workers.run(threads_within(options.memory_budget, held, kSearchThreadMemory, workers.count()),
 			    [&](std::size_t) {
+				    MatchScratch scratch(std::min(kSearchBlock, packed.new_view.size()));
 				    for (std::size_t block = next++; block < blocks && !options.stop.stop_requested();
 					 block = next++) {
 					    const std::size_t begin = block * kSearchBlock;
 					    const auto part = packed.new_view.subspan(
 						    begin, std::min(kSearchBlock, packed.new_view.size() - begin));
-					    found[block] = match<Index>(packed.old_view, sa, ranges, part);
+					    found[block] = match<Index>(packed.old_view, sa, ranges, part, &scratch);
 					    for (Copy &copy : found[block]) {
 						    copy.new_pos += begin;
 					    }
@@ -159,9 +171,17 @@ struct Compare {
 
 // old as the chunks of an executable-aware patch read it, and what the patch states about it.
 struct Predicted {
-	std::vector<std::byte> old_prime;
+	std::unique_ptr<std::byte[]> old_prime;
+	std::size_t old_prime_size = 0;
 	std::vector<std::byte> map_bytes;
 	ExeGroup group;
+
+	std::span<const std::byte> old_prime_span() const noexcept { return {old_prime.get(), old_prime_size}; }
+	void release_old_prime() noexcept
+	{
+		old_prime.reset();
+		old_prime_size = 0;
+	}
 };
 
 std::expected<void, Error> validate_options(const DiffOptions &options) noexcept
@@ -226,14 +246,30 @@ std::expected<Predicted, Error> build_predicted(const Image &image, std::span<co
 		}
 	}
 	release(taken);
-	std::vector<std::byte> old_prime;
+	std::unique_ptr<std::byte[]> old_prime;
 	{
-		old_prime.assign(old_data.begin(), old_data.end());
-		apply_overlay(overlay, 0, old_prime);
+		if (!old_data.empty()) {
+			old_prime = std::make_unique_for_overwrite<std::byte[]>(old_data.size());
+			if (old_data.size() >= (std::size_t{4} << 20) && workers.count() > 1) {
+				const std::size_t pieces = std::min<std::size_t>(
+					workers.count(), old_data.size() / (std::size_t{1} << 20));
+				workers.run(pieces, [&](std::size_t p) {
+					const std::size_t begin = p * old_data.size() / pieces;
+					const std::size_t end = (p + 1) * old_data.size() / pieces;
+					std::memcpy(old_prime.get() + begin, old_data.data() + begin, end - begin);
+					std::size_t hint = 0;
+					apply_overlay(overlay, begin, {old_prime.get() + begin, end - begin}, hint);
+				});
+			} else {
+				std::memcpy(old_prime.get(), old_data.data(), old_data.size());
+				apply_overlay(overlay, 0, {old_prime.get(), old_data.size()});
+			}
+		}
 	}
 	std::vector<std::byte> map_bytes;
 	encode_map(map, map_bytes);
 	return Predicted{.old_prime = std::move(old_prime),
+			 .old_prime_size = old_data.size(),
 			 .map_bytes = std::move(map_bytes),
 			 .group = {.format = static_cast<std::uint64_t>(image.format),
 				   .map_blocks = map.size(),
@@ -269,13 +305,14 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 		return std::unexpected(cancelled());
 	}
 	const std::uint64_t inputs_held = old_data.size() + new_data.size();
-	std::vector<Copy> copies = find_copies(predicted->old_prime, new_data, workers, options, 1U,
-					       inputs_held + predicted->old_prime.size());
+	std::vector<Copy> copies = find_copies(predicted->old_prime_span(), new_data, workers, options, 1U,
+					       inputs_held + predicted->old_prime_size);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	PreparedPatch prepared = prepare_patch(predicted->old_prime, new_data, copies, layout.chunk_size);
-	release(predicted->old_prime);
+	PreparedPatch prepared =
+		prepare_patch(predicted->old_prime_span(), new_data, copies, layout.chunk_size, &workers);
+	predicted->release_old_prime();
 	release(copies);
 	Hash old_hash{};
 	Hash new_hash{};
@@ -329,7 +366,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	PreparedPatch c0_prep = prepare_patch(old_data, new_data, copies, layout.chunk_size);
+	PreparedPatch c0_prep = prepare_patch(old_data, new_data, copies, layout.chunk_size, &workers);
 	const std::uint64_t c0_raw = c0_prep.body.size();
 
 	Hash old_hash{};
@@ -408,6 +445,13 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		old_refs = find_references(*old_image, old_data, &workers);
 	}
 
+	struct PendingCandidate {
+		PreparedPatch prepared;
+		std::vector<std::byte> map_bytes;
+		ExeGroup group;
+		unsigned slot = 0;
+	};
+	std::vector<PendingCandidate> pending;
 	std::vector<Block> prev_map;
 	bool have_prev_map = false;
 	for (int candidate = 0; candidate < kCandidates; ++candidate) {
@@ -416,7 +460,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		}
 		std::vector<Block> map;
 		{
-			map = vote_map(*new_image, new_data, old_refs, entry_copies(copies, layout.chunk_size));
+			map = vote_map(*new_image, new_data, old_refs, entry_copies(copies, layout.chunk_size),
+				       &workers);
 		}
 		release(copies);
 		if (candidate + 1 == kCandidates) {
@@ -435,16 +480,22 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
+		std::uint64_t pending_held = 0;
+		for (const PendingCandidate &p : pending) {
+			pending_held += p.prepared.body.capacity() + p.map_bytes.capacity();
+		}
 		const std::uint64_t retained = (best ? best->capacity() : 0) +
-					       (old_refs.capacity() * sizeof(Reference)) + c0_prep.body.capacity();
-		copies = find_copies(predicted->old_prime, new_data, workers, options,
+					       (old_refs.capacity() * sizeof(Reference)) + c0_prep.body.capacity() +
+					       pending_held;
+		copies = find_copies(predicted->old_prime_span(), new_data, workers, options,
 				     defer_workers ? requested_workers : 1U,
-				     inputs_held + predicted->old_prime.size() + retained);
+				     inputs_held + predicted->old_prime_size + retained);
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
-		PreparedPatch cand_prep = prepare_patch(predicted->old_prime, new_data, copies, layout.chunk_size);
-		release(predicted->old_prime);
+		PreparedPatch cand_prep =
+			prepare_patch(predicted->old_prime_span(), new_data, copies, layout.chunk_size, &workers);
+		predicted->release_old_prime();
 		if (candidate + 1 == kCandidates) {
 			release(copies);
 		}
@@ -468,6 +519,16 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			}
 		}
 
+		const bool defer_compress =
+			candidate + 1 == kCandidates ||
+			(workers.count() > 1 && (options.memory_budget == 0 || cand_prep.body.capacity() <= c0_raw));
+		if (defer_compress) {
+			pending.push_back({.prepared = std::move(cand_prep),
+					   .map_bytes = std::move(predicted->map_bytes),
+					   .group = predicted->group,
+					   .slot = static_cast<unsigned>(candidate + 1)});
+			continue;
+		}
 		const std::uint64_t images_held =
 			(old_image->relocated.capacity() + new_image->relocated.capacity()) * sizeof(std::uint64_t);
 		const std::uint64_t encode_held = inputs_held + images_held + (best ? best->capacity() : 0) +
@@ -488,6 +549,107 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		}
 		if (!best || patch->size() < best->size()) {
 			best = std::move(*patch);
+		}
+	}
+	release(copies);
+	release(old_refs);
+	old_image = std::unexpected(ImageError::kUnknownFormat);
+	new_image = std::unexpected(ImageError::kUnknownFormat);
+	if (!pending.empty()) {
+		if (options.stop.stop_requested()) {
+			return std::unexpected(cancelled());
+		}
+		const std::uint64_t base_held = inputs_held + (best ? best->capacity() : 0);
+		if (pending.size() == 2 && workers.count() > 1) {
+			const EncodeOptions probe{.level = options.level,
+						  .window_log = options.window_log,
+						  .threads = workers.count(),
+						  .chunk_size = layout.chunk_size};
+			const std::size_t body0 = pending[0].prepared.body.size();
+			const std::size_t body1 = pending[1].prepared.body.size();
+			const unsigned j0 = zstd_workers(body0, probe, 0);
+			const unsigned j1 = zstd_workers(body1, probe, 0);
+			const unsigned total_t = workers.count();
+			unsigned w0 = j0;
+			unsigned w1 = j1;
+			if (w0 + w1 > total_t) {
+				w0 = std::clamp<unsigned>(
+					static_cast<unsigned>((std::uint64_t{total_t} * j0) / (j0 + j1)), 1U,
+					std::min(j0, total_t - 1U));
+				w1 = std::min(j1, total_t - w0);
+			}
+			const std::uint64_t both_held =
+				base_held + pending[0].prepared.body.capacity() + pending[0].map_bytes.capacity() +
+				pending[1].prepared.body.capacity() + pending[1].map_bytes.capacity() +
+				ZSTD_compressBound(body0) + ZSTD_compressBound(body1);
+			bool parallel = true;
+			if (options.memory_budget != 0) {
+				while (both_held + zstd_memory(body0, probe, w0) + zstd_memory(body1, probe, w1) >
+				       options.memory_budget) {
+					if (w0 == 1 && w1 == 1) {
+						parallel = false;
+						break;
+					}
+					if (w0 >= w1 && w0 > 1) {
+						--w0;
+					} else {
+						--w1;
+					}
+				}
+			}
+			if (parallel) {
+				const std::array<unsigned, 2> slot_workers = {w0, w1};
+				std::array<std::expected<std::vector<std::byte>, Error>, 2> results = {
+					std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "")),
+					std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""))};
+				workers.run(2, [&](std::size_t i) {
+					const ExeEncoding exe{.group = pending[i].group,
+							      .map = pending[i].map_bytes,
+							      .old_hash = old_hash};
+					results[i] = finish_patch(std::move(pending[i].prepared), old_data.size(),
+								  new_data.size(), old_hash, new_hash,
+								  {.level = options.level,
+								   .window_log = options.window_log,
+								   .threads = slot_workers[i],
+								   .memory_budget = 0,
+								   .held = 0,
+								   .chunk_size = layout.chunk_size},
+								  &exe);
+				});
+				for (std::size_t i = 0; i < 2; ++i) {
+					if (!results[i]) {
+						return results[i];
+					}
+					if (!best || results[i]->size() < best->size()) {
+						best = std::move(*results[i]);
+					}
+				}
+				pending.clear();
+			}
+		}
+		for (std::size_t i = 0; i < pending.size(); ++i) {
+			std::uint64_t rest_held = 0;
+			for (std::size_t j = i + 1; j < pending.size(); ++j) {
+				rest_held += pending[j].prepared.body.capacity() + pending[j].map_bytes.capacity();
+			}
+			const ExeEncoding exe{.group = pending[i].group,
+					      .map = pending[i].map_bytes,
+					      .old_hash = old_hash};
+			std::expected<std::vector<std::byte>, Error> patch = finish_patch(
+				std::move(pending[i].prepared), old_data.size(), new_data.size(), old_hash, new_hash,
+				{.level = options.level,
+				 .window_log = options.window_log,
+				 .threads = workers.count(),
+				 .memory_budget = options.memory_budget,
+				 .held = inputs_held + (best ? best->capacity() : 0) + rest_held,
+				 .chunk_size = layout.chunk_size},
+				&exe);
+			if (!patch) {
+				return patch;
+			}
+			if (!best || patch->size() < best->size()) {
+				best = std::move(*patch);
+			}
 		}
 	}
 	return finalize(std::move(*best));

@@ -21,6 +21,8 @@ import std;
 
 namespace weld::detail {
 
+class Workers;
+
 struct EncodeOptions {
 	int level = 19;
 	int window_log = 23;
@@ -71,7 +73,7 @@ struct ExeEncoding {
 
 // Builds the uncompressed chunk body from the copies the matcher found, without compressing it yet.
 PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-			    std::span<const Copy> copies, std::uint64_t chunk_size);
+			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers = nullptr);
 
 // Compresses a prepared patch body and any executable map, and writes the final patch bytes.
 std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared, std::uint64_t old_size,

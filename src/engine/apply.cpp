@@ -1837,8 +1837,14 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 		return std::unexpected(make_error(code, map_end ? *map_end : input.offset(), what));
 	};
 	try {
-		const auto count = static_cast<unsigned>(
-			std::clamp<std::uint64_t>(old.size() / kFinderBytesPerThread, 1, threads));
+		const unsigned max_threads = old.in_memory() ? threads : std::min(threads, 16U);
+		auto count = static_cast<unsigned>(
+			std::clamp<std::uint64_t>(old.size() / kFinderBytesPerThread, 1, std::min(max_threads, 16U)));
+		if (max_threads > 16U && old.size() >= (std::uint64_t{4} << 20)) {
+			const auto extra = static_cast<unsigned>(
+				std::min<std::uint64_t>(old.size() / (std::uint64_t{2} << 20), max_threads - 16U));
+			count = std::min(max_threads, 16U + extra);
+		}
 		Workers workers(count, std::defer_lock, Workers::Wait::kSpin);
 		map.reserve(static_cast<std::size_t>(header.exe.map_blocks));
 		{
@@ -1993,10 +1999,12 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	std::uint64_t preload_size = 0;
 	if (memory != nullptr && header->executable_aware() && threads.decompress &&
 	    old_size >= (std::uint64_t{4} << 20)) {
+		constexpr std::uint64_t kExtraThreadHeadroom = std::uint64_t{8} << 10;
 		const std::uint64_t budgeted = std::max(header->chunk_size + header->chunk_size + kOldBufferSize,
 							taken_bytes(old_size) + kFinderWindow);
-		if (budgeted > work_size) {
-			preload_size = std::min<std::uint64_t>(budgeted - work_size, std::uint64_t{16} << 20);
+		if (budgeted > work_size + kExtraThreadHeadroom) {
+			preload_size = std::min<std::uint64_t>(budgeted - work_size - kExtraThreadHeadroom,
+							       std::uint64_t{16} << 20);
 		}
 	}
 	const std::size_t map_from = sizes.map_from;

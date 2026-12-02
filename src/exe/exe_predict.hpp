@@ -65,7 +65,8 @@ std::vector<Copy> entry_copies(std::span<const Copy> copies, std::uint64_t chunk
 // are named fewer than twice in all is left out, and so is one that moves as the block before it. old_refs is in
 // location order. The blocks are sorted by their starts.
 std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> new_file,
-			    std::span<const Reference> old_refs, std::span<const Copy> copies);
+			    std::span<const Reference> old_refs, std::span<const Copy> copies,
+			    Workers *workers = nullptr);
 
 // The new address of an old one: moved as the block that holds it, else as the block before it, else as the first.
 std::uint64_t project(std::span<const Block> map, std::uint64_t address) noexcept;

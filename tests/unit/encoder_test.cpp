@@ -1,3 +1,5 @@
+#include "core/parallel.hpp"
+#include "core/types.hpp"
 #include "format/encoder.hpp"
 #include "format/format.hpp"
 #include "test_data.hpp"
@@ -135,6 +137,31 @@ TEST(ZstdMemory, WorkersFitTheBudget)
 	options.threads = 1;
 	options.memory_budget = 0;
 	EXPECT_EQ(weld::detail::zstd_workers(kBody, options, 0), 1U);
+	options.threads = 32;
+	EXPECT_EQ(weld::detail::zstd_workers(std::size_t{32} << 20, options, 0), 16U);
+}
+
+TEST(PreparePatch, ParallelMatchesSerialAcrossChunkBoundaries)
+{
+	const Bytes old_data = weld_test::random_bytes(20'000, 101);
+	const Bytes new_data = weld_test::random_bytes(10'500, 202);
+	// Mix copies that end before, land on, straddle one, and span multiple 1024-byte chunk boundaries, plus gaps.
+	const std::vector<weld::detail::Copy> copies = {
+		{.new_pos = 100, .old_pos = 500, .length = 300},   {.new_pos = 800, .old_pos = 1200, .length = 600},
+		{.new_pos = 1400, .old_pos = 1800, .length = 648}, {.new_pos = 2048, .old_pos = 9000, .length = 3500},
+		{.new_pos = 7200, .old_pos = 100, .length = 1200}, {.new_pos = 9000, .old_pos = 4000, .length = 1500},
+	};
+	constexpr std::uint64_t kChunk = 1024;
+	const weld::detail::PreparedPatch serial = weld::detail::prepare_patch(old_data, new_data, copies, kChunk);
+	for (const unsigned threads : {2U, 4U, 16U}) {
+		weld::detail::Workers workers(threads);
+		const weld::detail::PreparedPatch parallel =
+			weld::detail::prepare_patch(old_data, new_data, copies, kChunk, &workers);
+		EXPECT_EQ(parallel.body, serial.body) << threads;
+		EXPECT_EQ(parallel.max_chunk, serial.max_chunk) << threads;
+		EXPECT_EQ(parallel.max_control, serial.max_control) << threads;
+		EXPECT_EQ(parallel.max_runs, serial.max_runs) << threads;
+	}
 }
 
 } // namespace

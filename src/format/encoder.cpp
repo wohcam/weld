@@ -2,6 +2,7 @@
 
 #include "core/error.hpp"
 #include "core/hash.hpp"
+#include "core/parallel.hpp"
 #include "core/types.hpp"
 #include "core/varint.hpp"
 #include "format/encoder.hpp"
@@ -156,8 +157,9 @@ private:
 
 class BodyBuilder {
 public:
-	BodyBuilder(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::uint64_t chunk_size)
-		: old_(old_data), new_(new_data), chunk_size_(chunk_size)
+	BodyBuilder(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::uint64_t chunk_size,
+		    std::uint64_t start_old_pos = 0)
+		: old_(old_data), new_(new_data), chunk_size_(chunk_size), old_pos_(start_old_pos)
 	{
 	}
 
@@ -291,7 +293,7 @@ constexpr std::size_t kJobSize = std::size_t{1} << 20;
 // libzstd runs single-threaded without allocating MT buffers for inputs up to ZSTDMT_JOBSIZE_MIN (512 KiB).
 constexpr std::size_t kMtMinSize = std::size_t{512} << 10;
 constexpr int kOverlapLog = 7;
-constexpr unsigned kMaxWorkers = 8;
+constexpr unsigned kMaxWorkers = 32;
 
 // The frame parameters zstd derives from the options for a body of this size.
 ZSTD_compressionParameters frame_parameters(std::size_t body, const EncodeOptions &options) noexcept
@@ -403,19 +405,98 @@ unsigned zstd_workers(std::size_t body, const EncodeOptions &options, std::uint6
 }
 
 PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-			    std::span<const Copy> copies, std::uint64_t chunk_size)
+			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers)
 {
-	BodyBuilder builder(old_data, new_data, chunk_size);
-	{
-		std::uint64_t at = 0;
-		for (const Copy &copy : copies) {
-			builder.literal(at, copy.new_pos - at);
-			builder.copy(copy);
-			at = copy.new_pos + copy.length;
+	if (workers != nullptr && workers->count() > 1 && chunk_size > 0 && new_data.size() > chunk_size) {
+		const auto num_chunks = static_cast<std::size_t>((new_data.size() + chunk_size - 1) / chunk_size);
+		struct ChunkPlan {
+			std::uint64_t begin = 0;
+			std::uint64_t end = 0;
+			std::uint64_t start_old_pos = 0;
+			std::size_t first_copy = 0;
+		};
+		std::vector<ChunkPlan> plans(num_chunks);
+		std::size_t idx = 0;
+		std::uint64_t last_old_pos = 0;
+		for (std::size_t c = 0; c < num_chunks; ++c) {
+			const std::uint64_t begin = static_cast<std::uint64_t>(c) * chunk_size;
+			const std::uint64_t end = std::min<std::uint64_t>(new_data.size(), begin + chunk_size);
+			while (idx < copies.size() &&
+			       (copies[idx].length == 0 || copies[idx].new_pos + copies[idx].length <= begin)) {
+				if (copies[idx].length > 0) {
+					last_old_pos = copies[idx].old_pos + copies[idx].length;
+				}
+				++idx;
+			}
+			const std::uint64_t start_old_pos =
+				idx < copies.size() && copies[idx].new_pos < begin
+					? copies[idx].old_pos + (begin - copies[idx].new_pos)
+					: last_old_pos;
+			plans[c] = {.begin = begin, .end = end, .start_old_pos = start_old_pos, .first_copy = idx};
 		}
-		builder.literal(at, new_data.size() - at);
-		builder.finish();
+		struct ChunkResult {
+			std::vector<std::byte> body;
+			std::uint64_t max_chunk = 0;
+			std::uint64_t max_control = 0;
+			std::uint64_t max_runs = 0;
+		};
+		std::vector<ChunkResult> results(num_chunks);
+		workers->run(num_chunks, [&](std::size_t c) {
+			const ChunkPlan &plan = plans[c];
+			BodyBuilder builder(old_data, new_data, chunk_size, plan.start_old_pos);
+			std::uint64_t at = plan.begin;
+			for (std::size_t k = plan.first_copy; k < copies.size() && copies[k].new_pos < plan.end; ++k) {
+				const Copy &copy = copies[k];
+				if (copy.length == 0) {
+					continue;
+				}
+				const std::uint64_t clip_begin = std::max(copy.new_pos, at);
+				const std::uint64_t clip_end = std::min(copy.new_pos + copy.length, plan.end);
+				if (clip_begin > at) {
+					builder.literal(at, clip_begin - at);
+				}
+				if (clip_end > clip_begin) {
+					const std::uint64_t skip = clip_begin - copy.new_pos;
+					builder.copy({.new_pos = clip_begin,
+						      .old_pos = copy.old_pos + skip,
+						      .length = clip_end - clip_begin});
+				}
+				at = clip_end;
+			}
+			if (plan.end > at) {
+				builder.literal(at, plan.end - at);
+			}
+			builder.finish();
+			results[c] = {.body = std::move(builder.body()),
+				      .max_chunk = builder.max_chunk(),
+				      .max_control = builder.max_control(),
+				      .max_runs = builder.max_runs(),
+			};
+		});
+		PreparedPatch out;
+		std::size_t total_body = 0;
+		for (const ChunkResult &r : results) {
+			total_body += r.body.size();
+			out.max_chunk = std::max(out.max_chunk, r.max_chunk);
+			out.max_control = std::max(out.max_control, r.max_control);
+			out.max_runs = std::max(out.max_runs, r.max_runs);
+		}
+		out.body.reserve(total_body);
+		for (ChunkResult &r : results) {
+			out.body.insert(out.body.end(), r.body.begin(), r.body.end());
+			release(r.body);
+		}
+		return out;
 	}
+	BodyBuilder builder(old_data, new_data, chunk_size);
+	std::uint64_t at = 0;
+	for (const Copy &copy : copies) {
+		builder.literal(at, copy.new_pos - at);
+		builder.copy(copy);
+		at = copy.new_pos + copy.length;
+	}
+	builder.literal(at, new_data.size() - at);
+	builder.finish();
 	return {.body = std::move(builder.body()),
 		.max_chunk = builder.max_chunk(),
 		.max_control = builder.max_control(),
