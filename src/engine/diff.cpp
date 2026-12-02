@@ -98,7 +98,7 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 					    const std::size_t begin = block * kSearchBlock;
 					    const auto part = packed.new_view.subspan(
 						    begin, std::min(kSearchBlock, packed.new_view.size() - begin));
-					    found[block] = match<Index>(packed.old_view, sa, ranges, part, nullptr, LiteralPricing::kPlain);
+					    found[block] = match<Index>(packed.old_view, sa, ranges, part);
 					    for (Copy &copy : found[block]) {
 						    copy.new_pos += begin;
 					    }
