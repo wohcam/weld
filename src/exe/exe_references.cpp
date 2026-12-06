@@ -47,11 +47,45 @@ std::int64_t sign_extend32(std::uint64_t v) noexcept
 	return static_cast<std::int32_t>(static_cast<std::uint32_t>(v));
 }
 
-// The taken-bytes bitmap. Pieces that run at once can meet inside one of its bytes, so it is then read and set
-// atomically.
-class Taken {
+// The taken-bytes bitmap for one piece covering [lo, hi). Interior bitmap bytes belong exclusively to this piece and
+// use plain loads/stores; only the boundary bytes that can share a byte with a neighbour piece use atomic operations.
+class TakenSlice {
 public:
-	Taken(std::span<std::byte> bits, bool shared) noexcept : bits_(bits), shared_(shared) {}
+	TakenSlice(std::span<std::byte> bits, bool shared, std::uint64_t lo = 0, std::uint64_t hi = 0) noexcept
+		: bits_(bits),
+		  shared_(shared),
+		  safe_lo_(shared ? static_cast<std::size_t>((lo + 7) >> 3U) : 0),
+		  safe_hi_(shared ? static_cast<std::size_t>(hi >> 3U) : bits.size())
+	{
+	}
+
+	bool claim(std::uint64_t at, unsigned width) noexcept
+	{
+		const auto i = static_cast<std::size_t>(at >> 3U);
+		const unsigned mask = ((1U << width) - 1U) << (at & 7U);
+		const unsigned lo_mask = mask & 0xFFU;
+		const unsigned hi_mask = mask >> 8U;
+		if (!shared_ || (i >= safe_lo_ && (hi_mask == 0 ? i < safe_hi_ : i + 1 < safe_hi_))) {
+			const auto lo = std::to_integer<unsigned>(bits_[i]);
+			if ((lo & lo_mask) != 0) {
+				return false;
+			}
+			if (hi_mask != 0) {
+				const auto hi = std::to_integer<unsigned>(bits_[i + 1]);
+				if ((hi & hi_mask) != 0) {
+					return false;
+				}
+				bits_[i + 1] = static_cast<std::byte>(hi | hi_mask);
+			}
+			bits_[i] = static_cast<std::byte>(lo | lo_mask);
+			return true;
+		}
+		if (any(at, width)) {
+			return false;
+		}
+		mark(at, width);
+		return true;
+	}
 
 	bool any(std::uint64_t at, unsigned width) const noexcept
 	{
@@ -72,16 +106,18 @@ public:
 	}
 
 private:
+	bool owned(std::size_t i) const noexcept { return !shared_ || (i >= safe_lo_ && i < safe_hi_); }
+
 	unsigned get(std::size_t i) const noexcept
 	{
 		return std::to_integer<unsigned>(
-			shared_ ? std::atomic_ref<std::byte>(bits_[i]).load(std::memory_order_relaxed) : bits_[i]);
+			owned(i) ? bits_[i] : std::atomic_ref<std::byte>(bits_[i]).load(std::memory_order_relaxed));
 	}
 
 	void set(std::size_t i, unsigned mask) noexcept
 	{
 		const auto bits = static_cast<std::byte>(mask);
-		if (!shared_) {
+		if (owned(i)) {
 			bits_[i] |= bits;
 			return;
 		}
@@ -93,6 +129,8 @@ private:
 
 	std::span<std::byte> bits_;
 	bool shared_;
+	std::size_t safe_lo_;
+	std::size_t safe_hi_;
 };
 
 // The fields one thread finds, handed to the sink a batch at a time.
@@ -191,7 +229,7 @@ public:
 		  file_(file),
 		  size_(file.size()),
 		  workers_(workers != nullptr && workers->count() > 1 ? workers : nullptr),
-		  taken_(taken, workers_ != nullptr),
+		  taken_(taken),
 		  budget_(budget),
 		  found_(found)
 	{
@@ -210,10 +248,10 @@ public:
 		each(
 			unwinds.size(), [&](std::size_t e) { return pdata + (std::uint64_t{12} * e); },
 			[&](std::size_t e) { return pdata + (std::uint64_t{12} * e) + 12; }, kAnywhere,
-			[&](auto &src, std::size_t e, Batch &out) {
+			[&](auto &src, std::size_t e, Batch &out, TakenSlice &taken) {
 				const std::uint64_t entry = pdata + (std::uint64_t{12} * e);
 				for (unsigned k = 0; k < 3; ++k) {
-					absolute(src, out, entry + (std::uint64_t{4} * k), 4, Kind::kPdata, 0);
+					absolute(src, out, taken, entry + (std::uint64_t{4} * k), 4, Kind::kPdata, 0);
 				}
 				unwinds[e] = src.le(entry + 8, 4) & ~std::uint64_t{1};
 			});
@@ -242,18 +280,19 @@ public:
 				fields = std::max(fields, reach(unwinds[i - 1], view));
 				return unwinds[i] >= fields;
 			},
-			[&](auto &src, std::size_t i, Batch &out) {
+			[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
 				const std::uint64_t o = unwinds[i];
 				const std::uint64_t flags = src.le(o, 1) >> 3U;
 				const std::uint64_t codes = src.le(o + 2, 1);
 				const std::uint64_t after = o + 4 + (2 * ((codes + 1) & ~std::uint64_t{1}));
 				if ((flags & kUnwindChained) != 0) {
 					for (unsigned k = 0; k < 3; ++k) {
-						absolute(src, out, after + (std::uint64_t{4} * k), 4, Kind::kUnwind, 0);
+						absolute(src, out, taken, after + (std::uint64_t{4} * k), 4,
+							 Kind::kUnwind, 0);
 					}
 				} else if ((flags & kUnwindHandlers) != 0) {
-					absolute(src, out, after, 4, Kind::kUnwind, 0);
-					absolute(src, out, after + 4, 4, Kind::kUnwind, 0);
+					absolute(src, out, taken, after, 4, Kind::kUnwind, 0);
+					absolute(src, out, taken, after + 4, 4, Kind::kUnwind, 0);
 				}
 			});
 		return true;
@@ -270,10 +309,10 @@ public:
 				static_cast<std::size_t>(s.size / 24),
 				[&](std::size_t i) { return s.offset + (std::uint64_t{24} * i); },
 				[&](std::size_t i) { return s.offset + (std::uint64_t{24} * i) + 24; }, kAnywhere,
-				[&](auto &src, std::size_t i, Batch &out) {
+				[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
 					const std::uint64_t r = s.offset + (std::uint64_t{24} * i);
-					absolute(src, out, r, 8, Kind::kRela, 0);
-					absolute(src, out, r + 16, 8, Kind::kRela, 0);
+					absolute(src, out, taken, r, 8, Kind::kRela, 0);
+					absolute(src, out, taken, r + 16, 8, Kind::kRela, 0);
 				});
 		}
 		const Range hdr = image_.eh_frame_hdr;
@@ -283,7 +322,8 @@ public:
 		}
 		{
 			Batch out(found_);
-			pc_relative(file_, out, hdr.offset + 4, Kind::kEhHdr, false);
+			TakenSlice taken(taken_, false);
+			pc_relative(file_, out, taken, hdr.offset + 4, Kind::kEhHdr, false);
 			out.flush();
 		}
 		const std::optional<std::uint64_t> base = to_address(image_, hdr.offset);
@@ -295,7 +335,7 @@ public:
 		each(
 			static_cast<std::size_t>(count), [&](std::size_t i) { return table + (std::uint64_t{8} * i); },
 			[&](std::size_t i) { return table + (std::uint64_t{8} * i) + 8; }, kAnywhere,
-			[&](auto &src, std::size_t i, Batch &out) {
+			[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
 				for (unsigned k = 0; k < 2; ++k) {
 					const std::uint64_t at =
 						table + (std::uint64_t{8} * i) + (std::uint64_t{4} * k);
@@ -303,11 +343,12 @@ public:
 					const std::uint64_t target =
 						*base + static_cast<std::uint64_t>(sign_extend32(value));
 					if (is_target(image_, target)) {
-						keep(out, {.location = at,
-							   .target = target,
-							   .bias = *base,
-							   .value = value,
-							   .kind = Kind::kEhHdr});
+						keep(out, taken,
+						     {.location = at,
+						      .target = target,
+						      .bias = *base,
+						      .value = value,
+						      .kind = Kind::kEhHdr});
 					}
 				}
 			});
@@ -360,8 +401,9 @@ public:
 				const std::uint64_t body = o + 4;
 				const std::uint64_t next = body + file_.le(o, 4);
 				Batch out(found_);
+				TakenSlice taken(taken_, false);
 				Gather starts(fde_starts_, mutex);
-				fde(file_, cies, body, next, file_.le(body, 4), out, starts);
+				fde(file_, cies, body, next, file_.le(body, 4), out, taken, starts);
 				out.flush();
 				starts.flush();
 				o = next;
@@ -382,11 +424,12 @@ public:
 			run(
 				pieces,
 				[&](std::size_t k, Batch &out) {
+					TakenSlice taken(taken_, workers_ != nullptr, cuts[k], cuts[k + 1]);
 					Gather starts(fde_starts_, mutex);
 					for (std::uint64_t at = cuts[k]; at < cuts[k + 1];) {
 						const std::uint64_t body = at + 4;
 						const std::uint64_t next = body + view.le(at, 4);
-						fde(view, cies, body, next, view.le(body, 4), out, starts);
+						fde(view, cies, body, next, view.le(body, 4), out, taken, starts);
 						at = next;
 					}
 					starts.flush();
@@ -444,9 +487,9 @@ public:
 				static_cast<std::size_t>(end >= first ? (end - first) / kWidth : 0),
 				[&](std::size_t i) { return first + (std::uint64_t{kWidth} * i); },
 				[&](std::size_t i) { return first + (std::uint64_t{kWidth} * i) + kWidth; }, kAnywhere,
-				[&](auto &src, std::size_t i, Batch &out) {
-					absolute(src, out, first + (std::uint64_t{kWidth} * i), kWidth, Kind::kData64,
-						 0);
+				[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
+					absolute(src, out, taken, first + (std::uint64_t{kWidth} * i), kWidth,
+						 Kind::kData64, 0);
 				});
 		}
 	}
@@ -567,7 +610,8 @@ private:
 			const std::size_t last = here.last;
 			if (last == first) {
 				Batch out(found_);
-				item(file_, first, out);
+				TakenSlice taken(taken_, false);
+				item(file_, first, out, taken);
 				out.flush();
 				++first;
 				continue;
@@ -590,8 +634,11 @@ private:
 			run(
 				pieces,
 				[&](std::size_t k, Batch &out) {
+					const std::uint64_t slice_lo = lo(cuts[k]);
+					const std::uint64_t slice_hi = k + 1 < pieces ? lo(cuts[k + 1]) : size_;
+					TakenSlice taken(taken_, workers_ != nullptr, slice_lo, slice_hi);
 					for (std::size_t i = cuts[k]; i < cuts[k + 1]; ++i) {
-						item(view, i, out);
+						item(view, i, out, taken);
 					}
 				},
 				[&] {
@@ -613,8 +660,8 @@ private:
 			places.size(), [&](std::size_t i) { return places[i]; },
 			[&](std::size_t i) { return places[i] + 8; },
 			[&](std::size_t i, const FileView &) { return places[i] - places[i - 1] >= 8; },
-			[&](auto &src, std::size_t i, Batch &out) {
-				absolute(src, out, places[i], 8, Kind::kAbs64, bias);
+			[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
+				absolute(src, out, taken, places[i], 8, Kind::kAbs64, bias);
 			});
 	}
 
@@ -641,12 +688,12 @@ private:
 
 	template<class Src>
 	void fde(Src &src, std::span<const Cie> cies, std::uint64_t body, std::uint64_t next, std::uint64_t id,
-		 Batch &out, Gather &starts)
+		 Batch &out, TakenSlice &taken, Gather &starts)
 	{
 		if (id == 0 || id > body - image_.eh_frame.offset) {
 			return;
 		}
-		pc_relative(src, out, body, Kind::kEhFrame, true);
+		pc_relative(src, out, taken, body, Kind::kEhFrame, true);
 		const std::uint64_t cie_at = body - id;
 		const auto c = std::ranges::lower_bound(cies, cie_at, {}, &Cie::offset);
 		if (c == cies.end() || c->offset != cie_at || c->fde != kPcRelSdata4 || body + 12 > next) {
@@ -655,28 +702,28 @@ private:
 		if (const std::optional<std::uint64_t> address = to_address(image_, body + 4)) {
 			starts.add(*address + static_cast<std::uint64_t>(sign_extend32(src.le(body + 4, 4))));
 		}
-		pc_relative(src, out, body + 4, Kind::kEhFrame, false);
+		pc_relative(src, out, taken, body + 4, Kind::kEhFrame, false);
 		const std::uint64_t p = skip_leb(src, body + 12, next);
 		if (c->augmented && p + 4 <= next && src.le(p, 4) != 0) {
 			if (c->lsda == kPcRelSdata4) {
-				pc_relative(src, out, p, Kind::kEhFrame, false);
+				pc_relative(src, out, taken, p, Kind::kEhFrame, false);
 			} else if (c->lsda == kUdata4) {
-				absolute(src, out, p, 4, Kind::kEhFrame, 0);
+				absolute(src, out, taken, p, 4, Kind::kEhFrame, 0);
 			}
 		}
 	}
 
-	void keep(Batch &out, const Reference &r)
+	static void keep(Batch &out, TakenSlice &taken, const Reference &r)
 	{
-		if (taken_.any(r.location, r.width)) {
+		if (!taken.claim(r.location, r.width)) {
 			return;
 		}
-		taken_.mark(r.location, r.width);
 		out.add(r);
 	}
 
 	template<class Src>
-	void absolute(Src &src, Batch &out, std::uint64_t location, unsigned width, Kind kind, std::uint64_t bias)
+	void absolute(Src &src, Batch &out, TakenSlice &taken, std::uint64_t location, unsigned width, Kind kind,
+		      std::uint64_t bias)
 	{
 		if (!fits(location, width)) {
 			return;
@@ -684,17 +731,19 @@ private:
 		const std::uint64_t value = src.le(location, width);
 		const std::uint64_t target = value + bias;
 		if (is_target(image_, target)) {
-			keep(out, {.location = location,
-				   .target = target,
-				   .bias = bias,
-				   .value = value,
-				   .width = static_cast<std::uint8_t>(width),
-				   .kind = kind});
+			keep(out, taken,
+			     {.location = location,
+			      .target = target,
+			      .bias = bias,
+			      .value = value,
+			      .width = static_cast<std::uint8_t>(width),
+			      .kind = kind});
 		}
 	}
 
 	// A pc-relative sdata4 field: target = its own address + value.
-	template<class Src> void pc_relative(Src &src, Batch &out, std::uint64_t location, Kind kind, bool negated)
+	template<class Src>
+	void pc_relative(Src &src, Batch &out, TakenSlice &taken, std::uint64_t location, Kind kind, bool negated)
 	{
 		const std::optional<std::uint64_t> address = to_address(image_, location);
 		if (!address || !fits(location, 4)) {
@@ -704,12 +753,13 @@ private:
 		const std::int64_t offset = sign_extend32(value);
 		const std::uint64_t target = *address + static_cast<std::uint64_t>(negated ? -offset : offset);
 		if (is_target(image_, target)) {
-			keep(out, {.location = location,
-				   .target = target,
-				   .value = value,
-				   .kind = kind,
-				   .pc_relative = true,
-				   .negated = negated});
+			keep(out, taken,
+			     {.location = location,
+			      .target = target,
+			      .value = value,
+			      .kind = kind,
+			      .pc_relative = true,
+			      .negated = negated});
 		}
 	}
 
@@ -730,7 +780,7 @@ private:
 		each(
 			pdata_starts, [&](std::size_t e) { return pdata + (std::uint64_t{12} * e); },
 			[&](std::size_t e) { return pdata + (std::uint64_t{12} * e) + 4; }, kAnywhere,
-			[&](auto &src, std::size_t e, Batch &) {
+			[&](auto &src, std::size_t e, Batch &, TakenSlice &) {
 				starts[e] =
 					to_offset(image_, src.le(pdata + (std::uint64_t{12} * e), 4)).value_or(kNowhere);
 			});
@@ -798,16 +848,17 @@ private:
 					++next;
 				}
 				const std::uint64_t until = next < pieces ? cuts[next].from : stop;
+				TakenSlice taken(taken_, workers_ != nullptr, cuts[k].from, until);
 				std::uint64_t end = 0;
 				if (fixed_address) {
 					end = walk(view, s, starts, cuts[k].from, until,
 						   [&](std::uint64_t at, const Instruction &insn) {
-							   instruction<true>(view, s, at, insn, out);
+							   instruction<true>(view, s, at, insn, out, taken);
 						   });
 				} else {
 					end = walk(view, s, starts, cuts[k].from, until,
 						   [&](std::uint64_t at, const Instruction &insn) {
-							   instruction<false>(view, s, at, insn, out);
+							   instruction<false>(view, s, at, insn, out, taken);
 						   });
 				}
 				if (next == pieces) {
@@ -991,7 +1042,8 @@ private:
 	}
 
 	template<bool FixedAddress>
-	void instruction(const FileView &view, const Section &s, std::uint64_t pos, const Instruction &insn, Batch &out)
+	void instruction(const FileView &view, const Section &s, std::uint64_t pos, const Instruction &insn, Batch &out,
+			 TakenSlice &taken)
 	{
 		if (insn.field != 0) {
 			const std::uint64_t address = s.address + (pos - s.offset);
@@ -999,20 +1051,21 @@ private:
 			const std::uint64_t target =
 				address + insn.length + static_cast<std::uint64_t>(sign_extend32(value));
 			if (code_target(target)) {
-				keep(out, {.location = pos + insn.field,
-					   .target = target,
-					   .value = value,
-					   .pc_offset = static_cast<std::uint8_t>(insn.length - insn.field),
-					   .kind = insn.branch ? Kind::kRel32 : Kind::kRip32,
-					   .pc_relative = true});
+				keep(out, taken,
+				     {.location = pos + insn.field,
+				      .target = target,
+				      .value = value,
+				      .pc_offset = static_cast<std::uint8_t>(insn.length - insn.field),
+				      .kind = insn.branch ? Kind::kRel32 : Kind::kRip32,
+				      .pc_relative = true});
 			}
 		}
 		if constexpr (FixedAddress) {
 			if (insn.immediate_size == 4) {
-				absolute(view, out, pos + insn.immediate, 4, Kind::kAbs32, 0);
+				absolute(view, out, taken, pos + insn.immediate, 4, Kind::kAbs32, 0);
 			}
 			if (insn.displacement32 != 0) {
-				absolute(view, out, pos + insn.displacement32, 4, Kind::kAbs32, 0);
+				absolute(view, out, taken, pos + insn.displacement32, 4, Kind::kAbs32, 0);
 			}
 		}
 	}
@@ -1062,7 +1115,7 @@ private:
 	ExeFile &file_;
 	std::uint64_t size_;
 	Workers *workers_;
-	Taken taken_;
+	std::span<std::byte> taken_;
 	TableBudget &budget_;
 	const ReferenceSink &found_;
 	std::vector<std::uint64_t> fde_starts_;
