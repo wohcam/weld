@@ -10,8 +10,10 @@ import std;
 #else
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <iterator>
 #include <limits>
@@ -125,6 +127,44 @@ private:
 	std::uint64_t used_ = 0;
 };
 
+// width bytes at offset, little-endian; the caller has checked that they lie inside file.
+inline std::uint64_t load_le(std::span<const std::byte> file, std::uint64_t offset, unsigned width) noexcept
+{
+	const std::byte *bytes = file.data() + static_cast<std::size_t>(offset);
+	if (width == 4) {
+		std::uint32_t value = 0;
+		std::memcpy(&value, bytes, sizeof value);
+		if constexpr (std::endian::native == std::endian::big) {
+			value = std::byteswap(value);
+		}
+		return value;
+	}
+	if (width == 8) {
+		std::uint64_t value = 0;
+		std::memcpy(&value, bytes, sizeof value);
+		if constexpr (std::endian::native == std::endian::big) {
+			value = std::byteswap(value);
+		}
+		return value;
+	}
+	if (width == 2) {
+		std::uint16_t value = 0;
+		std::memcpy(&value, bytes, sizeof value);
+		if constexpr (std::endian::native == std::endian::big) {
+			value = std::byteswap(value);
+		}
+		return value;
+	}
+	if (width == 1) {
+		return std::to_integer<std::uint64_t>(*bytes);
+	}
+	std::uint64_t value = 0;
+	for (unsigned i = 0; i < width; ++i) {
+		value |= std::to_integer<std::uint64_t>(bytes[i]) << (8U * i);
+	}
+	return value;
+}
+
 // Bytes of a file from begin on, in memory. Readers check that the bytes they read lie in it.
 class FileView {
 public:
@@ -142,7 +182,10 @@ public:
 		return bytes_.subspan(static_cast<std::size_t>(offset - begin_), count);
 	}
 	std::byte at(std::uint64_t offset) const noexcept { return bytes_[static_cast<std::size_t>(offset - begin_)]; }
-	std::uint64_t le(std::uint64_t offset, unsigned width) const noexcept;
+	std::uint64_t le(std::uint64_t offset, unsigned width) const noexcept
+	{
+		return load_le(bytes_, offset - begin_, width);
+	}
 
 private:
 	std::span<const std::byte> bytes_;
@@ -184,7 +227,10 @@ public:
 	}
 	std::byte at(std::uint64_t offset) noexcept { return bytes(offset, 1)[0]; }
 	// width bytes at offset, little-endian; the caller has checked that they lie inside the file.
-	std::uint64_t le(std::uint64_t offset, unsigned width) noexcept;
+	std::uint64_t le(std::uint64_t offset, unsigned width) noexcept
+	{
+		return load_le(bytes(offset, width), 0, width);
+	}
 	// The most bytes one view holds.
 	std::uint64_t view_size() const noexcept { return window_.empty() ? size_ : part(0).size(); }
 	bool in_memory() const noexcept { return window_.empty(); }
@@ -273,8 +319,5 @@ inline bool is_target(const Image &image, std::uint64_t address) noexcept
 	return std::ranges::any_of(image.address_ranges,
 				   [&](const Range &r) { return address >= r.offset && address - r.offset < r.size; });
 }
-
-// width bytes at offset, little-endian; the caller has checked that they lie inside file.
-std::uint64_t load_le(std::span<const std::byte> file, std::uint64_t offset, unsigned width) noexcept;
 
 } // namespace weld::detail

@@ -354,21 +354,6 @@ std::expected<Image, ImageError> parse_elf(ExeFile &file, TableBudget &budget)
 
 } // namespace
 
-std::uint64_t FileView::le(std::uint64_t offset, unsigned width) const noexcept
-{
-	return load_le(bytes_, offset - begin_, width);
-}
-
-std::uint64_t ExeFile::le(std::uint64_t offset, unsigned width) noexcept
-{
-	const std::span<const std::byte> b = bytes(offset, width);
-	std::uint64_t v = 0;
-	for (unsigned i = 0; i < width; ++i) {
-		v |= std::to_integer<std::uint64_t>(b[i]) << (8U * i);
-	}
-	return v;
-}
-
 FileView ExeFile::view(std::uint64_t offset, std::uint64_t most) noexcept
 {
 	if (window_.empty()) {
@@ -412,15 +397,6 @@ void ExeFile::load(std::uint64_t offset, std::size_t most) noexcept
 {
 	view_ = fill(part(current_), offset, most);
 	begin_ = offset;
-}
-
-std::uint64_t load_le(std::span<const std::byte> file, std::uint64_t offset, unsigned width) noexcept
-{
-	std::uint64_t v = 0;
-	for (unsigned i = 0; i < width; ++i) {
-		v |= std::to_integer<std::uint64_t>(file[offset + i]) << (8U * i);
-	}
-	return v;
 }
 
 std::expected<Image, ImageError> parse_image(ExeFile &file, TableBudget &budget)
