@@ -1101,10 +1101,19 @@ private:
 	std::span<const std::uint32_t> old_order(std::size_t count) const noexcept
 	{
 		const std::span<std::uint32_t> order = buffers_.order.first(count);
+		bool sorted = true;
+		std::uint64_t prev = 0;
 		for (std::size_t i = 0; i < count; ++i) {
 			order[i] = static_cast<std::uint32_t>(i);
+			const std::uint64_t pos = buffers_.jobs[i].old_pos;
+			if (pos < prev) {
+				sorted = false;
+			}
+			prev = pos;
 		}
-		std::ranges::sort(order, {}, [&](std::uint32_t i) { return buffers_.jobs[i].old_pos; });
+		if (!sorted) {
+			std::ranges::sort(order, {}, [&](std::uint32_t i) { return buffers_.jobs[i].old_pos; });
+		}
 		return order;
 	}
 
