@@ -73,6 +73,9 @@ struct Image {
 	std::uint64_t base = 0;
 	// Addresses a target may have: PE [SizeOfHeaders, SizeOfImage), ELF the PT_LOAD ranges.
 	std::vector<Range> address_ranges;
+	// Bounding interval [target_lo, target_lo + target_span) covering address_ranges for O(1) rejection.
+	std::uint64_t target_lo = 0;
+	std::uint64_t target_span = 0;
 	// PE SizeOfImage. Code may also point at the headers: MSVC's switch code loads __ImageBase, RVA 0.
 	std::uint64_t image_size = 0;
 	// ELF ET_EXEC: code and data hold absolute addresses that no relocation records.
@@ -316,6 +319,14 @@ inline std::optional<std::uint64_t> to_address(const Image &image, std::uint64_t
 
 inline bool is_target(const Image &image, std::uint64_t address) noexcept
 {
+	if (image.target_span != 0) {
+		if (address - image.target_lo >= image.target_span) {
+			return false;
+		}
+		if (image.address_ranges.size() == 1) {
+			return true;
+		}
+	}
 	return std::ranges::any_of(image.address_ranges,
 				   [&](const Range &r) { return address >= r.offset && address - r.offset < r.size; });
 }

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -404,6 +405,21 @@ std::expected<Image, ImageError> parse_image(ExeFile &file, TableBudget &budget)
 	std::expected<Image, ImageError> image = file.fits(0, 4) && file.le(0, 2) == 0x5A4D ? parse_pe(file, budget)
 											    : parse_elf(file, budget);
 	if (image) {
+		if (!image->address_ranges.empty()) {
+			std::uint64_t lo = std::numeric_limits<std::uint64_t>::max();
+			std::uint64_t hi = 0;
+			for (const Range &r : image->address_ranges) {
+				if (r.size == 0) {
+					continue;
+				}
+				lo = std::min(lo, r.offset);
+				hi = std::max(hi, r.offset + r.size);
+			}
+			if (hi > lo) {
+				image->target_lo = lo;
+				image->target_span = hi - lo;
+			}
+		}
 		std::vector<std::uint64_t> &places = image->relocated;
 		if (!std::ranges::is_sorted(places)) {
 			std::ranges::sort(places);
