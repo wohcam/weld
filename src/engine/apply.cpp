@@ -2053,7 +2053,8 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	}
 	WriteBehind behind(out);
 	const bool writes_behind = threads.write_from && header->new_size >= *threads.write_from &&
-				   header->new_size <= threads.write_up_to && behind.start();
+				   (header->executable_aware() || header->new_size <= threads.write_up_to) &&
+				   behind.start();
 	Decoder decoder(old_file, memory, guard, out, writes_behind ? &behind : nullptr, body_stream, *header,
 			{.chunk = chunk,
 			 .control = control.span(),
