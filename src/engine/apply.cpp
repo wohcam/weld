@@ -1369,10 +1369,10 @@ private:
 	std::span<std::byte> slot() const noexcept { return buffers_.out.subspan(slot_ * slot_size_, slot_size_); }
 
 	// Turns the bytes of old from position on into those of old as predicted. The old hash has taken them already.
-	void predicted(std::uint64_t position, std::span<std::byte> bytes) const noexcept
+	void predicted(std::uint64_t position, std::span<std::byte> bytes) noexcept
 	{
 		if (!buffers_.overlay.empty()) {
-			apply_overlay(buffers_.overlay, position, bytes);
+			apply_overlay(buffers_.overlay, position, bytes, overlay_hint_);
 		}
 	}
 
@@ -1512,6 +1512,7 @@ private:
 	std::uint64_t produced_ = 0;
 	std::uint64_t old_pos_ = 0;
 	std::size_t out_fill_ = 0;
+	std::size_t overlay_hint_ = 0;
 };
 
 // A mapped old file read under the guard, as the copies read it.

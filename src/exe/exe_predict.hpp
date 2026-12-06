@@ -101,5 +101,8 @@ std::vector<OverlayField> predict(const Image &old_image, std::span<const std::b
 
 // Writes the overlay's fields over bytes, which hold old from offset at.
 void apply_overlay(std::span<const OverlayField> overlay, std::uint64_t at, std::span<std::byte> bytes) noexcept;
+// Same as apply_overlay, reusing and updating hint across nearby or sequential offsets.
+void apply_overlay(std::span<const OverlayField> overlay, std::uint64_t at, std::span<std::byte> bytes,
+		   std::size_t &hint) noexcept;
 
 } // namespace weld::detail

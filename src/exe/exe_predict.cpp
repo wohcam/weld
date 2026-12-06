@@ -460,6 +460,21 @@ void rewrite_batch(const Image &old_image, std::span<const Block> map, const Map
 	}
 }
 
+std::size_t lower_bound_index(std::span<const OverlayField> overlay, std::uint64_t want) noexcept
+{
+	std::size_t first = 0;
+	for (std::size_t count = overlay.size(); count > 0;) {
+		const std::size_t half = count / 2;
+		if (overlay[first + half].location() < want) {
+			first += half + 1;
+			count -= half + 1;
+		} else {
+			count = half;
+		}
+	}
+	return first;
+}
+
 } // namespace
 
 bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
@@ -546,18 +561,69 @@ std::vector<OverlayField> predict(const Image &old_image, std::span<const std::b
 	return overlay;
 }
 
-void apply_overlay(std::span<const OverlayField> overlay, std::uint64_t at, std::span<std::byte> bytes) noexcept
+void apply_overlay(std::span<const OverlayField> overlay, std::uint64_t at, std::span<std::byte> bytes,
+		   std::size_t &hint) noexcept
 {
+	if (overlay.empty() || bytes.empty()) {
+		return;
+	}
 	const std::uint64_t end = at + bytes.size();
-	auto f = std::ranges::lower_bound(overlay, at < 7 ? 0 : at - 7, {}, &OverlayField::location);
-	for (; f != overlay.end() && f->location() < end; ++f) {
-		for (unsigned i = 0; i < f->width(); ++i) {
-			const std::uint64_t place = f->location() + i;
-			if (place >= at && place < end) {
-				bytes[place - at] = static_cast<std::byte>((f->value >> (8U * i)) & 0xFFU);
+	const std::uint64_t want = at < 7 ? 0 : at - 7;
+	const std::size_t n = overlay.size();
+	std::size_t i = hint < n ? hint : n;
+	if (i > 0 && overlay[i - 1].location() >= want) {
+		if (i > 4 && overlay[i - 4].location() >= want) {
+			i = lower_bound_index(overlay.first(i), want);
+		} else {
+			while (i > 0 && overlay[i - 1].location() >= want) {
+				--i;
+			}
+		}
+	} else if (i < n && overlay[i].location() < want) {
+		std::size_t step = 1;
+		while (i + step < n && overlay[i + step].location() < want) {
+			i += step;
+			step <<= 1U;
+		}
+		const std::size_t hi = std::min(n, i + step);
+		i += lower_bound_index(overlay.subspan(i, hi - i), want);
+	}
+	std::byte *const dst = bytes.data();
+	for (; i < n && overlay[i].location() < end; ++i) {
+		const OverlayField &field = overlay[i];
+		const std::uint64_t loc = field.location();
+		const unsigned width = field.width();
+		if (loc >= at && loc + width <= end) [[likely]] {
+			if (width == 4) {
+				auto v = static_cast<std::uint32_t>(field.value);
+				if constexpr (std::endian::native == std::endian::big) {
+					v = std::byteswap(v);
+				}
+				std::memcpy(dst + static_cast<std::size_t>(loc - at), &v, sizeof v);
+			} else {
+				std::uint64_t v = field.value;
+				if constexpr (std::endian::native == std::endian::big) {
+					v = std::byteswap(v);
+				}
+				std::memcpy(dst + static_cast<std::size_t>(loc - at), &v, sizeof v);
+			}
+		} else {
+			for (unsigned k = 0; k < width; ++k) {
+				const std::uint64_t place = loc + k;
+				if (place >= at && place < end) {
+					dst[static_cast<std::size_t>(place - at)] =
+						static_cast<std::byte>((field.value >> (8U * k)) & 0xFFU);
+				}
 			}
 		}
 	}
+	hint = i;
+}
+
+void apply_overlay(std::span<const OverlayField> overlay, std::uint64_t at, std::span<std::byte> bytes) noexcept
+{
+	std::size_t hint = 0;
+	apply_overlay(overlay, at, bytes, hint);
 }
 
 } // namespace weld::detail
