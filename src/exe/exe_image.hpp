@@ -175,6 +175,7 @@ public:
 
 	std::uint64_t begin() const noexcept { return begin_; }
 	std::uint64_t end() const noexcept { return begin_ + bytes_.size(); }
+	const std::byte *data() const noexcept { return bytes_.data(); }
 	bool holds(std::uint64_t offset, std::uint64_t count) const noexcept
 	{
 		return offset >= begin_ && offset - begin_ <= bytes_.size() &&

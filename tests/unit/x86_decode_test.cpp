@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -143,6 +144,92 @@ TEST(X86Decode, EveryTruncationIsInvalid)
 			EXPECT_EQ(weld::detail::decode_instruction(std::span(bytes).first(size)).length, 0)
 				<< c.name << " " << size;
 		}
+	}
+}
+
+TEST(X86Decode, Fast15MatchesReferenceOracle)
+{
+	const auto check = [](const std::array<std::byte, 15> &buf) {
+		const weld::detail::Instruction ref = weld::detail::decode_instruction(buf);
+		const weld::detail::Instruction fast = weld::detail::decode_instruction_15(buf.data());
+		ASSERT_EQ(fast.length, ref.length);
+		ASSERT_EQ(fast.field, ref.field);
+		ASSERT_EQ(fast.branch, ref.branch);
+		ASSERT_EQ(fast.immediate, ref.immediate);
+		ASSERT_EQ(fast.immediate_size, ref.immediate_size);
+		ASSERT_EQ(fast.displacement32, ref.displacement32);
+	};
+
+	for (const Case &c : kCases) {
+		const weld_test::Bytes bytes = from_hex(c.hex);
+		std::array<std::byte, 15> buf{};
+		for (std::size_t i = 0; i < bytes.size() && i < buf.size(); ++i) {
+			buf[i] = bytes[i];
+		}
+		check(buf);
+	}
+
+	constexpr std::array<std::uint8_t, 10> kModRms = {0x00, 0x04, 0x05, 0x40, 0x44, 0x45, 0x80, 0x84, 0x85, 0xC0};
+	constexpr std::array<std::uint8_t, 5> kPrefixes = {0x00, 0x66, 0x67, 0xF3, 0x48};
+	for (std::uint8_t p0 : kPrefixes) {
+		for (std::uint8_t p1 : kPrefixes) {
+			for (unsigned op = 0; op < 256; ++op) {
+				for (std::uint8_t modrm : kModRms) {
+					std::array<std::byte, 15> buf{};
+					std::size_t at = 0;
+					if (p0 != 0) {
+						buf[at++] = static_cast<std::byte>(p0);
+					}
+					if (p1 != 0) {
+						buf[at++] = static_cast<std::byte>(p1);
+					}
+					buf[at++] = static_cast<std::byte>(op);
+					buf[at++] = static_cast<std::byte>(modrm);
+					buf[at++] = std::byte{0x25}; // SIB no-base (base == 5)
+					check(buf);
+				}
+			}
+		}
+	}
+
+	// Exhaustive 2-byte (0F xx) opcodes with prefix and ModRM variants.
+	for (std::uint8_t p0 : {std::uint8_t{0}, std::uint8_t{0x66}, std::uint8_t{0x67}, std::uint8_t{0x48}}) {
+		for (unsigned op2 = 0; op2 < 256; ++op2) {
+			for (std::uint8_t modrm : kModRms) {
+				std::array<std::byte, 15> buf{};
+				std::size_t at = 0;
+				if (p0 != 0) {
+					buf[at++] = static_cast<std::byte>(p0);
+				}
+				buf[at++] = std::byte{0x0F};
+				buf[at++] = static_cast<std::byte>(op2);
+				buf[at++] = static_cast<std::byte>(modrm);
+				buf[at++] = std::byte{0x25};
+				check(buf);
+			}
+		}
+	}
+
+	// 1,000,000 random 15-byte sequences (covering 3+ prefixes, VEX/EVEX, XOP, 0F 38/3A, etc.).
+	std::uint64_t state = 0x57454C44ULL;
+	const auto next_u64 = [&]() noexcept {
+		state += 0x9E3779B97F4A7C15ULL;
+		std::uint64_t z = state;
+		z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+		z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+		return z ^ (z >> 31U);
+	};
+	for (std::size_t i = 0; i < 1'000'000; ++i) {
+		const std::uint64_t lo = next_u64();
+		const std::uint64_t hi = next_u64();
+		std::array<std::byte, 15> buf{};
+		for (std::size_t b = 0; b < 8; ++b) {
+			buf[b] = static_cast<std::byte>((lo >> (b * 8)) & 0xFFU);
+		}
+		for (std::size_t b = 0; b < 7; ++b) {
+			buf[8 + b] = static_cast<std::byte>((hi >> (b * 8)) & 0xFFU);
+		}
+		check(buf);
 	}
 }
 

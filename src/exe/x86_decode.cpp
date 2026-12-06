@@ -4,52 +4,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
-#include <string_view>
 #endif
 
 namespace weld::detail {
 namespace {
 
-// Operand forms, one letter per opcode: n none, m ModRM, b imm8, z imm16/32, B ModRM imm8, Z ModRM imm16/32,
-// w imm16, e imm16 imm8, v imm16/32/64 (B8+r), o 64-bit moffs, r rel8, R rel32, 6 and 7 the F6 and F7 groups,
-// x invalid, p legacy prefix, X REX, V VEX or EVEX, f the 0F escape, T and U the 0F 38 and 0F 3A maps, D 3DNow!.
-// The tables and the decoder are part of the patch format: a change to either changes the old file that
-// executable-aware patches were made against.
-constexpr std::string_view kOneByte = "mmmmbzxxmmmmbzxf"
-				      "mmmmbzxxmmmmbzxx"
-				      "mmmmbzpxmmmmbzpx"
-				      "mmmmbzpxmmmmbzpx"
-				      "XXXXXXXXXXXXXXXX"
-				      "nnnnnnnnnnnnnnnn"
-				      "xxVmppppzZbBnnnn"
-				      "rrrrrrrrrrrrrrrr"
-				      "BZxBmmmmmmmmmmmm"
-				      "nnnnnnnnnnxnnnnn"
-				      "oooonnnnbznnnnnn"
-				      "bbbbbbbbvvvvvvvv"
-				      "BBwnVVBZenwnnbxn"
-				      "mmmmxxxnmmmmmmmm"
-				      "rrrrbbbbRRxrnnnn"
-				      "pnppnn67nnnnnnmm";
-
-constexpr std::string_view kTwoByte = "mmmmxnnnnnxnxmnD"
-				      "mmmmmmmmmmmmmmmm"
-				      "mmmmxxxxmmmmmmmm"
-				      "nnnnnnxnTxUxxxxx"
-				      "mmmmmmmmmmmmmmmm"
-				      "mmmmmmmmmmmmmmmm"
-				      "mmmmmmmmmmmmmmmm"
-				      "BBBBmmmnmmxxmmmm"
-				      "RRRRRRRRRRRRRRRR"
-				      "mmmmmmmmmmmmmmmm"
-				      "nnnmBmmmnnnmBmmm"
-				      "mmmmmmmmmmBmmmmm"
-				      "mmBmBBBmnnnnnnnn"
-				      "mmmmmmmmmmmmmmmm"
-				      "mmmmmmmmmmmmmmmm"
-				      "mmmmmmmmmmmmmmmm";
-
-static_assert(kOneByte.size() == 256 && kTwoByte.size() == 256);
+using x86::kOneByte;
+using x86::kTwoByte;
 
 constexpr std::size_t kMaxLength = 15;
 

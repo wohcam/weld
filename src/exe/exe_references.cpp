@@ -780,9 +780,13 @@ private:
 		++pieces;
 		cuts[pieces].at = stop;
 		if (guessed) {
-			meet(view, s, starts, std::span(cuts).first(pieces + 1));
+			const std::span<Cut> cut_span = std::span(cuts).first(pieces + 1);
+			if (!prove_guessed(view, starts, stop, cut_span)) {
+				meet(view, s, starts, cut_span);
+			}
 		}
 		std::uint64_t reached = pos;
+		const bool fixed_address = image_.fixed_address;
 		run(
 			pieces,
 			[&](std::size_t k, Batch &out) {
@@ -794,10 +798,18 @@ private:
 					++next;
 				}
 				const std::uint64_t until = next < pieces ? cuts[next].from : stop;
-				const std::uint64_t end = walk(view, s, starts, cuts[k].from, until,
-							       [&](std::uint64_t at, const Instruction &insn) {
-								       instruction(view, s, at, insn, out);
-							       });
+				std::uint64_t end = 0;
+				if (fixed_address) {
+					end = walk(view, s, starts, cuts[k].from, until,
+						   [&](std::uint64_t at, const Instruction &insn) {
+							   instruction<true>(view, s, at, insn, out);
+						   });
+				} else {
+					end = walk(view, s, starts, cuts[k].from, until,
+						   [&](std::uint64_t at, const Instruction &insn) {
+							   instruction<false>(view, s, at, insn, out);
+						   });
+				}
 				if (next == pieces) {
 					reached = end;
 				}
@@ -813,6 +825,73 @@ private:
 		return reached;
 	}
 
+	// Proves each guessed cut's exact landing offset in O(kMeet) bytes by checking all 15 possible alignments
+	// entering [cut.at - kMeet, cut.at). If every alignment converges to the same offset >= cut.at, no serial
+	// sweep from earlier in the section can land elsewhere, so full-piece meet() is skipped for that cut.
+	// Returns true when every guessed cut was proven.
+	bool prove_guessed(const FileView &view, std::span<const std::uint64_t> starts, std::uint64_t stop,
+			   std::span<Cut> cuts)
+	{
+		const std::size_t pieces = cuts.size() - 1;
+		const std::byte *base = view.data();
+		const std::uint64_t view_begin = view.begin();
+		const auto try_one = [&](std::size_t k) {
+			Cut &cut = cuts[k];
+			if (k == 0 || !cut.guessed) {
+				return;
+			}
+			const std::uint64_t target = cut.at;
+			if (target < cuts[k - 1].at + kMeet || target + ExeFile::kMaxRead > stop ||
+			    target + ExeFile::kMaxRead > view.end()) {
+				return;
+			}
+			const std::uint64_t start = target - kMeet;
+			const auto st = std::ranges::lower_bound(starts, start);
+			if (st != starts.end() && *st < target + ExeFile::kMaxRead) {
+				return;
+			}
+			const auto step_from = [&](std::uint64_t p) noexcept {
+				const std::uint8_t len = decode_instruction_15(base + (p - view_begin)).length;
+				return p + (len != 0 ? len : std::uint8_t{1});
+			};
+			std::array<std::uint8_t, kMeet> seen{};
+			std::uint64_t p = start;
+			while (p < target) {
+				seen[static_cast<std::size_t>(p - start)] = 1;
+				p = step_from(p);
+			}
+			const std::uint64_t land = p;
+			for (std::uint64_t d = 1; d < ExeFile::kMaxRead; ++d) {
+				std::uint64_t q = start + d;
+				while (q < target && seen[static_cast<std::size_t>(q - start)] == 0) {
+					q = step_from(q);
+				}
+				if (q >= target && q != land) {
+					return;
+				}
+				for (std::uint64_t m = start + d; m < q; m = step_from(m)) {
+					seen[static_cast<std::size_t>(m - start)] = 1;
+				}
+			}
+			cut.from = land;
+			cut.valid = true;
+			cut.guessed = false;
+		};
+		if (workers_ != nullptr) {
+			workers_->run(pieces, try_one);
+		} else {
+			for (std::size_t k = 1; k < pieces; ++k) {
+				try_one(k);
+			}
+		}
+		for (std::size_t k = 1; k < pieces; ++k) {
+			if (cuts[k].guessed) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	// Sweeps each piece that begins at a guess, or is followed by one, far enough to find where the sweeps meet,
 	// then sets each cut's from, or clears valid when the sweep before it is unknown or does not meet the guess.
 	void meet(const FileView &view, const Section &s, std::span<const std::uint64_t> starts, std::span<Cut> cuts)
@@ -825,7 +904,7 @@ private:
 				return;
 			}
 			const std::uint64_t next = cuts[k + 1].at;
-			walk(view, s, starts, cut.at, tail ? next + kMeet : cut.at + kMeet,
+			walk(view, s, starts, cut.from, tail ? next + kMeet : cut.at + kMeet,
 			     [&](std::uint64_t at, const Instruction &) {
 				     if (cut.guessed && at - cut.at < kMeet) {
 					     mark(cut.head, at - cut.at);
@@ -866,12 +945,35 @@ private:
 			   std::uint64_t pos, std::uint64_t until, const Each &each) const
 	{
 		const std::uint64_t end = s.offset + s.size;
+		const std::uint64_t view_begin = view.begin();
+		const std::uint64_t view_end = view.end();
+		const std::uint64_t view_safe = view_end >= ExeFile::kMaxRead ? view_end - ExeFile::kMaxRead + 1 : 0;
+		const std::byte *base = view.data();
 		auto next = std::ranges::upper_bound(starts, pos);
 		while (pos < until) {
 			while (next != starts.end() && *next <= pos) {
 				++next;
 			}
 			const std::uint64_t limit = next != starts.end() ? std::min(end, *next) : end;
+			const std::uint64_t fast_end = std::min({until, limit, view_safe});
+			while (pos < fast_end) {
+				const Instruction insn = decode_instruction_15(base + (pos - view_begin));
+				if (insn.length == 0) {
+					++pos;
+					continue;
+				}
+				if (pos + insn.length > limit) [[unlikely]] {
+					break;
+				}
+				each(pos, insn);
+				pos += insn.length;
+			}
+			if (pos >= until) {
+				break;
+			}
+			if (pos >= limit) {
+				continue;
+			}
 			const auto count =
 				static_cast<std::size_t>(std::min<std::uint64_t>(limit - pos, ExeFile::kMaxRead));
 			if (!view.holds(pos, count)) {
@@ -888,6 +990,7 @@ private:
 		return pos;
 	}
 
+	template<bool FixedAddress>
 	void instruction(const FileView &view, const Section &s, std::uint64_t pos, const Instruction &insn, Batch &out)
 	{
 		if (insn.field != 0) {
@@ -904,7 +1007,7 @@ private:
 					   .pc_relative = true});
 			}
 		}
-		if (image_.fixed_address) {
+		if constexpr (FixedAddress) {
 			if (insn.immediate_size == 4) {
 				absolute(view, out, pos + insn.immediate, 4, Kind::kAbs32, 0);
 			}
