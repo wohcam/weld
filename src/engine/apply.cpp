@@ -350,7 +350,7 @@ private:
 	// tens of microseconds, as much as a small patch takes.
 	std::expected<std::uint64_t, Error> wait_for(std::uint64_t position) noexcept
 	{
-		for (int done = 0, step = 1;;) {
+		for (int done = 0, step = 1; done < kSpins; done += step, step = std::min(step * 2, 16)) {
 			const std::uint64_t delivered = delivered_.load(std::memory_order_acquire);
 			if (delivered == kFailed && failure_) {
 				return std::unexpected(std::move(*failure_));
@@ -358,13 +358,20 @@ private:
 			if (delivered >= position) {
 				return delivered;
 			}
-			if (done < kSpins) {
-				spin_step(step);
-				done += step;
-				step = std::min(step * 2, 16);
-			} else {
-				delivered_.wait(delivered, std::memory_order_acquire);
+			spin_step(step);
+		}
+		decoder_sleeps_.store(true, std::memory_order_seq_cst);
+		for (;;) {
+			const std::uint64_t delivered = delivered_.load(std::memory_order_seq_cst);
+			if (delivered == kFailed && failure_) {
+				decoder_sleeps_.store(false, std::memory_order_relaxed);
+				return std::unexpected(std::move(*failure_));
 			}
+			if (delivered >= position) {
+				decoder_sleeps_.store(false, std::memory_order_relaxed);
+				return delivered;
+			}
+			delivered_.wait(delivered, std::memory_order_seq_cst);
 		}
 	}
 
@@ -392,8 +399,10 @@ private:
 
 	void publish(std::uint64_t delivered) noexcept
 	{
-		delivered_.store(delivered, std::memory_order_release);
-		delivered_.notify_one();
+		delivered_.store(delivered, std::memory_order_seq_cst);
+		if (decoder_sleeps_.load(std::memory_order_seq_cst)) {
+			delivered_.notify_one();
+		}
 	}
 
 	void fail(Error error) noexcept
@@ -485,6 +494,7 @@ private:
 	std::atomic<std::size_t> queued_{0};
 	bool stop_requested_ = false;
 	std::atomic<bool> stopping_{false};
+	std::atomic<bool> decoder_sleeps_{false};
 	std::atomic<std::uint64_t> delivered_{0};
 	// Written by the thread before it publishes the position that makes them visible to the decoder.
 	std::expected<ChunkSizes, Error> header_{ChunkSizes{}};
