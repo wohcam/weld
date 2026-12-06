@@ -91,6 +91,11 @@ struct OverlayField {
 bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
 	     TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay,
 	     Workers *workers = nullptr, std::span<std::byte> spare = {});
+// Writes directly into a caller-allocated buffer without a mutex across finder threads, returning the number of
+// changed fields in out_count. Returns false when the budget or out.size() would be exceeded.
+bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
+	     TableBudget &budget, std::span<OverlayField> out, std::size_t &out_count, Workers *workers = nullptr,
+	     std::span<std::byte> spare = {});
 std::vector<OverlayField> predict(const Image &old_image, std::span<const std::byte> old, std::span<const Block> map,
 				  Workers *workers = nullptr);
 

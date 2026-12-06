@@ -9,10 +9,13 @@
 #if !WELD_IMPORT_STD
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -263,10 +266,11 @@ void sort_moved(std::vector<std::uint32_t> &values, std::vector<std::uint32_t> &
 
 // Rebuilds a PE file's base relocation directory as the map predicts it: the relocated places, moved and sorted, as
 // DIR64 blocks from the directory's start. Each 4-byte word inside both the directory and the blocks that no kept
-// field touches takes the blocks' bytes, and those that change go in overlay. Returns false when the budget or
-// max_fields would be exceeded.
+// field touches takes the blocks' bytes, and those that change go through emit. Returns false when the budget or
+// capacity would be exceeded.
+template<class Emit>
 bool rebuild_relocations(const Image &image, ExeFile &old, std::span<const Block> map, std::span<const std::byte> taken,
-			 TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay)
+			 TableBudget &budget, const Emit &emit)
 {
 	const Range table = image.base_relocations;
 	if (table.size == 0) {
@@ -328,9 +332,8 @@ bool rebuild_relocations(const Image &image, ExeFile &old, std::span<const Block
 		     (std::to_integer<std::uint32_t>(was[3]) << 24U)) == value) {
 			return;
 		}
-		full = full || overlay.size() >= max_fields;
-		if (!full) {
-			overlay.push_back({.place = at << 1U, .value = value});
+		if (!full && !emit(OverlayField{.place = at << 1U, .value = value})) {
+			full = true;
 		}
 	};
 	for (std::size_t i = 0; i < moved.size() && words < room && !full;) {
@@ -414,6 +417,49 @@ private:
 	std::array<std::uint32_t, kBuckets + 1> first_{};
 };
 
+template<class Sink>
+void rewrite_batch(const Image &old_image, std::span<const Block> map, const MapIndex &index,
+		   std::span<const Reference> batch, const Sink &sink)
+{
+	std::array<OverlayField, kReferenceBatch> changed{};
+	std::size_t count = 0;
+	// A batch holds fields of one piece in location order, so a field's own address mostly lies in the section
+	// and the block of the one before it.
+	const Section *section = nullptr;
+	std::size_t block = 0;
+	for (const Reference &r : batch) {
+		std::uint64_t anchor = r.bias;
+		if (r.pc_relative) {
+			const std::optional<std::uint64_t> at = address_near(old_image, r.location, section);
+			if (!at) {
+				continue;
+			}
+			anchor = project_near(map, *at, block) + r.pc_offset;
+		} else if (r.kind == Kind::kEhHdr) {
+			anchor = index.project(r.bias);
+		}
+		const std::uint64_t target = index.project(r.target);
+		std::uint64_t value = r.negated ? anchor - target : target - anchor;
+		if (r.width == 4) {
+			const bool is_signed = r.pc_relative || r.kind == Kind::kEhHdr;
+			const auto as_signed = static_cast<std::int64_t>(value);
+			const bool fits = is_signed ? as_signed >= std::numeric_limits<std::int32_t>::min() &&
+							      as_signed <= std::numeric_limits<std::int32_t>::max()
+						    : value <= std::numeric_limits<std::uint32_t>::max();
+			if (!fits) {
+				continue;
+			}
+			value &= std::numeric_limits<std::uint32_t>::max();
+		}
+		if (value != r.value) {
+			changed[count++] = {.place = (r.location << 1U) | (r.width == 8 ? 1U : 0U), .value = value};
+		}
+	}
+	if (count != 0) {
+		sink(std::span<const OverlayField>(changed).first(count));
+	}
+}
+
 } // namespace
 
 bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
@@ -424,54 +470,68 @@ bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, s
 	std::mutex mutex;
 	bool full = false;
 	const auto rewrite = [&](std::span<const Reference> batch) {
-		std::array<OverlayField, kReferenceBatch> changed{};
-		std::size_t count = 0;
-		// A batch holds fields of one piece in location order, so a field's own address mostly lies in the section
-		// and the block of the one before it.
-		const Section *section = nullptr;
-		std::size_t block = 0;
-		for (const Reference &r : batch) {
-			std::uint64_t anchor = r.bias;
-			if (r.pc_relative) {
-				const std::optional<std::uint64_t> at = address_near(old_image, r.location, section);
-				if (!at) {
-					continue;
-				}
-				anchor = project_near(map, *at, block) + r.pc_offset;
-			} else if (r.kind == Kind::kEhHdr) {
-				anchor = index.project(r.bias);
+		rewrite_batch(old_image, map, index, batch, [&](std::span<const OverlayField> changed) {
+			const std::scoped_lock lock(mutex);
+			if (changed.size() > max_fields - std::min<std::uint64_t>(max_fields, overlay.size())) {
+				full = true;
+				return;
 			}
-			const std::uint64_t target = index.project(r.target);
-			std::uint64_t value = r.negated ? anchor - target : target - anchor;
-			if (r.width == 4) {
-				const bool is_signed = r.pc_relative || r.kind == Kind::kEhHdr;
-				const auto as_signed = static_cast<std::int64_t>(value);
-				const bool fits = is_signed ? as_signed >= std::numeric_limits<std::int32_t>::min() &&
-								      as_signed <=
-									      std::numeric_limits<std::int32_t>::max()
-							    : value <= std::numeric_limits<std::uint32_t>::max();
-				if (!fits) {
-					continue;
-				}
-				value &= std::numeric_limits<std::uint32_t>::max();
-			}
-			if (value != r.value) {
-				changed.at(count++) = {.place = (r.location << 1U) | (r.width == 8 ? 1U : 0U),
-						       .value = value};
-			}
+			overlay.insert(overlay.end(), changed.begin(), changed.end());
+		});
+	};
+	const auto emit_one = [&](const OverlayField &field) {
+		if (overlay.size() >= max_fields) {
+			return false;
 		}
-		const std::scoped_lock lock(mutex);
-		if (count > max_fields - std::min<std::uint64_t>(max_fields, overlay.size())) {
-			full = true;
-			return;
-		}
-		overlay.insert(overlay.end(), changed.begin(), changed.begin() + static_cast<std::ptrdiff_t>(count));
+		overlay.push_back(field);
+		return true;
 	};
 	if (!for_each_reference(old_image, old, taken, budget, ReferenceSink(rewrite), workers) || full ||
-	    !rebuild_relocations(old_image, old, map, taken, budget, max_fields, overlay)) {
+	    !rebuild_relocations(old_image, old, map, taken, budget, emit_one)) {
 		return false;
 	}
 	sort_through(workers, std::span(overlay), spare, &OverlayField::place);
+	return true;
+}
+
+bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
+	     TableBudget &budget, std::span<OverlayField> out, std::size_t &out_count, Workers *workers,
+	     std::span<std::byte> spare)
+{
+	const MapIndex index(map);
+	std::atomic<std::size_t> written{0};
+	std::atomic<bool> full{false};
+	const std::size_t cap = out.size();
+	const auto rewrite = [&](std::span<const Reference> batch) {
+		rewrite_batch(old_image, map, index, batch, [&](std::span<const OverlayField> changed) {
+			const std::size_t n = changed.size();
+			const std::size_t at = written.fetch_add(n, std::memory_order_relaxed);
+			if (at > cap || n > cap - at) {
+				full.store(true, std::memory_order_relaxed);
+				return;
+			}
+			std::memcpy(out.data() + at, changed.data(), n * sizeof(OverlayField));
+		});
+	};
+	if (!for_each_reference(old_image, old, taken, budget, ReferenceSink(rewrite), workers) ||
+	    full.load(std::memory_order_relaxed)) {
+		out_count = 0;
+		return false;
+	}
+	std::size_t count = written.load(std::memory_order_relaxed);
+	const auto emit_one = [&](const OverlayField &field) {
+		if (count >= cap) {
+			return false;
+		}
+		std::construct_at(out.data() + count++, field);
+		return true;
+	};
+	if (!rebuild_relocations(old_image, old, map, taken, budget, emit_one)) {
+		out_count = 0;
+		return false;
+	}
+	out_count = count;
+	sort_through(workers, out.first(count), spare, &OverlayField::place);
 	return true;
 }
 

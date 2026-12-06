@@ -1604,6 +1604,40 @@ std::expected<void, Error> read_map(Body &body, PatchInput &input, const Header 
 	return check_frame(input, header);
 }
 
+// Uninitialized storage for OverlayField so the finder's worker threads fault and populate their slices in parallel
+// instead of zeroing the whole buffer serially on one thread.
+class RawOverlay {
+public:
+	RawOverlay() = default;
+	RawOverlay(const RawOverlay &) = delete;
+	RawOverlay(RawOverlay &&) = delete;
+	RawOverlay &operator=(const RawOverlay &) = delete;
+	RawOverlay &operator=(RawOverlay &&) = delete;
+	~RawOverlay()
+	{
+		if (data_ != nullptr) {
+			std::allocator<OverlayField>{}.deallocate(data_, capacity_);
+		}
+	}
+
+	void allocate(std::size_t count)
+	{
+		if (count != 0) {
+			data_ = std::allocator<OverlayField>{}.allocate(count);
+			capacity_ = count;
+		}
+	}
+
+	std::span<OverlayField> capacity_span() noexcept { return {data_, capacity_}; }
+	std::span<const OverlayField> span() const noexcept { return {data_, count_}; }
+	void set_count(std::size_t count) noexcept { count_ = count; }
+
+private:
+	OverlayField *data_ = nullptr;
+	std::size_t capacity_ = 0;
+	std::size_t count_ = 0;
+};
+
 // Reads the map and finds where old as the map predicts it differs from old, before anything is written. scratch
 // stages the map, then holds the finder's taken-bytes bitmap. The finder's threads take tens of microseconds each to
 // start, so they start while the map is read, old parsed and the finder's first steps run; they spin between the
@@ -1611,7 +1645,7 @@ std::expected<void, Error> read_map(Body &body, PatchInput &input, const Header 
 // again for the threads that start after it.
 std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Header &header, ExeFile &old,
 				       std::span<std::byte> scratch, unsigned threads, std::vector<Block> &map,
-				       std::vector<OverlayField> &overlay) noexcept
+				       RawOverlay &overlay) noexcept
 {
 	const auto failed = [&](ErrorCode code, const char *what) {
 		return std::unexpected(make_error(code, input.offset(), what));
@@ -1640,12 +1674,13 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 					      ? "the old file is not the kind of executable the patch is for"
 					      : "the old file's tables need more memory than the patch states");
 		}
-		overlay.reserve(static_cast<std::size_t>(header.exe.overlay_fields));
+		overlay.allocate(static_cast<std::size_t>(header.exe.overlay_fields));
 		const std::span<std::byte> taken = scratch.first(static_cast<std::size_t>(taken_bytes(old.size())));
 		std::ranges::fill(taken, std::byte{0});
 		bool found = false;
+		std::size_t found_count = 0;
 		{
-			found = predict(*image, old, map, taken, budget, header.exe.overlay_fields, overlay, &workers,
+			found = predict(*image, old, map, taken, budget, overlay.capacity_span(), found_count, &workers,
 					scratch);
 		}
 		if (old.failed()) {
@@ -1655,6 +1690,7 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 			return failed(ErrorCode::kOldMismatch,
 				      "the old file has more changed fields or table entries than the patch states");
 		}
+		overlay.set_count(found_count);
 	} catch (const std::exception &) {
 		return failed(ErrorCode::kOutOfMemory, "out of memory");
 	}
@@ -1747,7 +1783,7 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 								static_cast<std::size_t>(source_size));
 	Body body(input, zstd, stream);
 	std::vector<Block> map;
-	std::vector<OverlayField> overlay;
+	RawOverlay overlay;
 	if (header->executable_aware()) {
 		if (options.stop.stop_requested()) {
 			return std::unexpected(make_error(ErrorCode::kCancelled, input.offset(), "cancelled"));
@@ -1783,7 +1819,7 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 			 .out = out_buffer.span(),
 			 .jobs = jobs.span(),
 			 .order = order.span(),
-			 .overlay = overlay},
+			 .overlay = overlay.span()},
 			sizes, options.verify_old);
 	return decoder.run(options);
 }
