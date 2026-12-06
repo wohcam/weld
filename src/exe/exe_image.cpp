@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <limits>
 #include <optional>
@@ -357,6 +358,9 @@ std::expected<Image, ImageError> parse_elf(ExeFile &file, TableBudget &budget)
 
 FileView ExeFile::view(std::uint64_t offset, std::uint64_t most) noexcept
 {
+	if (guard_ != nullptr) {
+		return {mapped_, 0};
+	}
 	if (window_.empty()) {
 		return {view_, 0};
 	}
@@ -385,10 +389,18 @@ std::span<const std::byte> ExeFile::fill(std::span<std::byte> into, std::uint64_
 {
 	const auto length = static_cast<std::size_t>(std::min<std::uint64_t>({into.size(), most, size_ - offset}));
 	const std::span<std::byte> bytes = into.first(length);
-	if (!failed_ && !reader_.read(reader_.context, offset, bytes)) {
-		failed_ = true;
+	if (!failed()) {
+		bool ok = false;
+		if (guard_ != nullptr) {
+			ok = guard_read([&] { std::memcpy(bytes.data(), mapped_.data() + offset, length); });
+		} else {
+			ok = reader_.read(reader_.context, offset, bytes);
+		}
+		if (!ok) {
+			mark_failed();
+		}
 	}
-	if (failed_) {
+	if (failed()) {
 		std::ranges::fill(bytes, std::byte{0});
 	}
 	return bytes;

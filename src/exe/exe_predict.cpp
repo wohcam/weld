@@ -313,23 +313,26 @@ bool rebuild_relocations(const Image &image, ExeFile &old, std::span<const Block
 	const std::uint64_t room = table.size / 4;
 	std::uint64_t words = 0;
 	bool full = false;
-	FileView view = old.view(table.offset, table.size);
+	FileView view = old.guarded() ? FileView{} : old.view(table.offset, table.size);
 	const auto put = [&](std::uint32_t value) {
 		const std::uint64_t at = table.offset + (4 * words++);
 		if (!clear && taken_any(taken, at, 4)) {
 			return;
 		}
-		if (!view.holds(at, 4)) {
-			view = old.view(at, table.offset + table.size - at);
+		std::uint64_t existing = 0;
+		if (old.guarded()) {
+			existing = old.le(at, 4);
+		} else {
 			if (!view.holds(at, 4)) {
-				// The view came from a read ahead for another view.
 				view = old.view(at, table.offset + table.size - at);
+				if (!view.holds(at, 4)) {
+					// The view came from a read ahead for another view.
+					view = old.view(at, table.offset + table.size - at);
+				}
 			}
+			existing = view.le(at, 4);
 		}
-		const std::span<const std::byte> was = view.bytes(at, 4);
-		if ((std::to_integer<std::uint32_t>(was[0]) | (std::to_integer<std::uint32_t>(was[1]) << 8U) |
-		     (std::to_integer<std::uint32_t>(was[2]) << 16U) |
-		     (std::to_integer<std::uint32_t>(was[3]) << 24U)) == value) {
+		if (existing == value) {
 			return;
 		}
 		if (!full && !emit(OverlayField{.place = at << 1U, .value = value})) {

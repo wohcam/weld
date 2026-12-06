@@ -27,6 +27,10 @@ struct Copy {
 // The values are the patch header's exe_format.
 enum class ExeFormat : std::uint8_t { kPe = 1, kElf = 2 };
 
+// Runs read(context) and returns false instead of ending the process when read touches a page of mapped, a mapped
+// file, that cannot be read.
+using ReadGuard = bool (*)(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept;
+
 // Bytes of the bitmap for_each_reference marks the taken bytes of a file of this size in.
 constexpr std::uint64_t taken_bytes(std::uint64_t file_size) noexcept
 {

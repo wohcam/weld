@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/types.hpp" // IWYU pragma: export
 #include "exe/exe_predict.hpp"
 #include "format/format.hpp"
 
@@ -116,10 +117,6 @@ inline constexpr BufferSizes kSmallStreamed{.old_window = 4096,
 std::expected<void, Error> apply_buffered(OldReader old_file, PatchReader patch, Writer out,
 					  const ApplyOptions &options, const ApplyThreads &threads,
 					  const BufferSizes &sizes = {}) noexcept;
-
-// Runs read(context) and returns false instead of ending the process when read touches a page of mapped, a mapped
-// file, that cannot be read.
-using ReadGuard = bool (*)(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept;
 
 // Applies with the whole old file in memory, which copies then read in place instead of through buffers, on threads
 // like apply_buffered. When old_data is a mapped file, guard runs every read of it.

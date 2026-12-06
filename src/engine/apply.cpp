@@ -286,6 +286,8 @@ public:
 		return {};
 	}
 
+	std::uint64_t known() const noexcept { return data_known_; }
+
 	// Checks that the body and then the patch end here.
 	std::expected<void, Error> finish() noexcept
 	{
@@ -1007,24 +1009,34 @@ private:
 		std::size_t other_at = 0;
 		auto literal_at = static_cast<std::size_t>(others_length);
 		{
-			for (const Job &job : buffers_.jobs.first(count)) {
-				if (std::expected<void, Error> result = streaming_ ? stream(job, runs, others, other_at)
-										   : copy(job, runs, others, other_at);
+			if (memory_ != nullptr && guard_ != nullptr) {
+				if (std::expected<void, Error> result = apply_guarded(
+					    buffers_.jobs.first(count), runs, data, others, other_at, literal_at);
 				    !result) {
 					return result;
 				}
-				for (auto left = static_cast<std::size_t>(job.literal); left > 0;) {
-					const std::size_t piece = std::min(left, slot_size_);
-					if (std::expected<void, Error> result = body_.data(literal_at + piece);
+			} else {
+				for (const Job &job : buffers_.jobs.first(count)) {
+					if (std::expected<void, Error> result =
+						    streaming_ ? stream(job, runs, others, other_at)
+							       : copy(job, runs, others, other_at);
 					    !result) {
 						return result;
 					}
-					if (std::expected<void, Error> result = write(data.subspan(literal_at, piece));
-					    !result) {
-						return result;
+					for (auto left = static_cast<std::size_t>(job.literal); left > 0;) {
+						const std::size_t piece = std::min(left, slot_size_);
+						if (std::expected<void, Error> result = body_.data(literal_at + piece);
+						    !result) {
+							return result;
+						}
+						if (std::expected<void, Error> result =
+							    write(data.subspan(literal_at, piece));
+						    !result) {
+							return result;
+						}
+						literal_at += piece;
+						left -= piece;
 					}
-					literal_at += piece;
-					left -= piece;
 				}
 			}
 			if (std::expected<void, Error> result = flush(); !result) {
@@ -1392,9 +1404,7 @@ private:
 			const auto piece =
 				static_cast<std::size_t>(std::min<std::uint64_t>(left, slot_size_ - out_fill_));
 			const std::span<std::byte> target = slot().subspan(out_fill_, piece);
-			if (!copy_from(target.data(), from + done, piece)) {
-				return memory_failed();
-			}
+			std::memcpy(target.data(), from + done, piece);
 			predicted(job.old_pos + done, target);
 			if (std::expected<void, Error> result = body_.data(std::min(others.size(), other_at + piece));
 			    !result) {
@@ -1465,25 +1475,137 @@ private:
 		return {};
 	}
 
-	// Reads of old in memory run under the guard when there is one, since a mapped file can fail to read.
-	bool copy_from(std::byte *to, const std::byte *from, std::size_t size) const noexcept
+	// Reconstructs a chunk from a guarded mapped old file, batching copies per output slot under one fault guard
+	// instead of entering the guard on every copy. Waiting for decompressed data and flushing slots stay outside
+	// the guard so a SIGBUS longjmp never crosses locks or writer calls.
+	std::expected<void, Error> apply_guarded(std::span<const Job> jobs, Runs &runs, std::span<const std::byte> data,
+						 std::span<const std::byte> others, std::size_t &other_at,
+						 std::size_t &literal_at) noexcept
 	{
-		if (guard_ == nullptr) {
-			std::memcpy(to, from, size);
-			return true;
+		struct State {
+			std::span<const Job> jobs;
+			const std::byte *memory = nullptr;
+			std::span<const OverlayField> overlay;
+			Runs *runs = nullptr;
+			std::span<const std::byte> data;
+			std::span<const std::byte> others;
+			std::span<std::byte> out_slot;
+			std::size_t job_index = 0;
+			std::uint64_t copy_done = 0;
+			std::uint64_t literal_done = 0;
+			std::size_t out_fill = 0;
+			std::size_t other_at = 0;
+			std::size_t literal_at = 0;
+			std::size_t overlay_hint = 0;
+			std::uint64_t data_known = 0;
+		};
+		State state{
+			.jobs = jobs,
+			.memory = memory_->data(),
+			.overlay = buffers_.overlay,
+			.runs = &runs,
+			.data = data,
+			.others = others,
+			.out_slot = {},
+			.job_index = 0,
+			.copy_done = 0,
+			.literal_done = 0,
+			.out_fill = out_fill_,
+			.other_at = other_at,
+			.literal_at = literal_at,
+			.overlay_hint = overlay_hint_,
+			.data_known = 0,
+		};
+		while (state.job_index < jobs.size()) {
+			if (state.out_fill == slot_size_) {
+				out_fill_ = state.out_fill;
+				if (std::expected<void, Error> result = flush(); !result) {
+					return result;
+				}
+				state.out_fill = out_fill_;
+			}
+			const Job &current = jobs[state.job_index];
+			if (state.copy_done < current.copy) {
+				const auto need = static_cast<std::size_t>(std::min<std::uint64_t>(
+					current.copy - state.copy_done, slot_size_ - state.out_fill));
+				if (std::expected<void, Error> result =
+					    body_.data(std::min(others.size(), state.other_at + need));
+				    !result) {
+					return result;
+				}
+			} else if (state.literal_done < current.literal) {
+				const auto need = static_cast<std::size_t>(std::min<std::uint64_t>(
+					current.literal - state.literal_done, slot_size_ - state.out_fill));
+				if (std::expected<void, Error> result = body_.data(state.literal_at + need); !result) {
+					return result;
+				}
+			}
+			state.out_slot = slot();
+			state.data_known = body_.known();
+			const bool ok = guard_(
+				*memory_,
+				[](void *context) {
+					auto *s = static_cast<State *>(context);
+					const std::size_t slot_cap = s->out_slot.size();
+					while (s->job_index < s->jobs.size() && s->out_fill < slot_cap) {
+						const Job &job = s->jobs[s->job_index];
+						if (s->copy_done < job.copy) {
+							const std::size_t room = slot_cap - s->out_fill;
+							std::uint64_t limit = room;
+							if (s->other_at < s->others.size()) {
+								if (s->data_known <= s->other_at) {
+									break;
+								}
+								limit = std::min<std::uint64_t>(
+									limit, s->data_known - s->other_at);
+							}
+							const auto piece = static_cast<std::size_t>(
+								std::min<std::uint64_t>(job.copy - s->copy_done,
+											limit));
+							const std::span<std::byte> target =
+								s->out_slot.subspan(s->out_fill, piece);
+							std::memcpy(target.data(),
+								    s->memory + job.old_pos + s->copy_done, piece);
+							if (!s->overlay.empty()) {
+								apply_overlay(s->overlay, job.old_pos + s->copy_done,
+									      target, s->overlay_hint);
+							}
+							s->runs->apply(target, s->others, s->other_at);
+							s->out_fill += piece;
+							s->copy_done += piece;
+							continue;
+						}
+						if (s->literal_done < job.literal) {
+							if (s->data_known <= s->literal_at) {
+								break;
+							}
+							const std::size_t room = slot_cap - s->out_fill;
+							const auto piece =
+								static_cast<std::size_t>(std::min<std::uint64_t>(
+									{job.literal - s->literal_done, room,
+									 s->data_known - s->literal_at}));
+							std::memcpy(s->out_slot.data() + s->out_fill,
+								    s->data.data() + s->literal_at, piece);
+							s->out_fill += piece;
+							s->literal_at += piece;
+							s->literal_done += piece;
+							continue;
+						}
+						++s->job_index;
+						s->copy_done = 0;
+						s->literal_done = 0;
+					}
+				},
+				&state);
+			if (!ok) {
+				return memory_failed();
+			}
 		}
-		struct Copy {
-			std::byte *to;
-			const std::byte *from;
-			std::size_t size;
-		} copy{to, from, size};
-		return guard_(
-			*memory_,
-			[](void *context) {
-				const auto *job = static_cast<Copy *>(context);
-				std::memcpy(job->to, job->from, job->size);
-			},
-			&copy);
+		out_fill_ = state.out_fill;
+		other_at = state.other_at;
+		literal_at = state.literal_at;
+		overlay_hint_ = state.overlay_hint;
+		return {};
 	}
 
 	bool hash_memory() noexcept
@@ -1554,32 +1676,6 @@ private:
 	std::uint64_t old_pos_ = 0;
 	std::size_t out_fill_ = 0;
 	std::size_t overlay_hint_ = 0;
-};
-
-// A mapped old file read under the guard, as the copies read it.
-struct GuardedOld {
-	std::span<const std::byte> data;
-	ReadGuard guard = nullptr;
-
-	std::uint64_t size() const noexcept { return data.size(); }
-	bool read(std::uint64_t offset, std::span<std::byte> buffer) const noexcept
-	{
-		if (offset > data.size() || buffer.size() > data.size() - offset) {
-			return false;
-		}
-		struct Copy {
-			std::byte *to;
-			const std::byte *from;
-			std::size_t size;
-		} copy{buffer.data(), data.data() + offset, buffer.size()};
-		return guard(
-			data,
-			[](void *context) {
-				const auto *job = static_cast<Copy *>(context);
-				std::memcpy(job->to, job->from, job->size);
-			},
-			&copy);
-	}
 };
 
 std::expected<void, Error> check_frame(PatchInput &input, const Header &header) noexcept
@@ -1832,16 +1928,16 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 		}
 		const std::span<std::byte> window =
 			work.span().subspan(static_cast<std::size_t>(taken_bytes(old_size)));
-		GuardedOld guarded{memory != nullptr ? *memory : std::span<const std::byte>{}, guard};
-		const auto view = [&] {
-			if (memory == nullptr) {
-				return ExeFile(old_file, old_size, window);
-			}
-			return guard == nullptr ? ExeFile(*memory) : ExeFile(old_reader(guarded), old_size, window);
-		};
-		ExeFile old_view = view();
+		std::optional<ExeFile> old_view;
+		if (memory == nullptr) {
+			old_view.emplace(old_file, old_size, window);
+		} else if (guard == nullptr) {
+			old_view.emplace(*memory);
+		} else {
+			old_view.emplace(*memory, guard, window);
+		}
 		if (std::expected<void, Error> result =
-			    predict_old(body, input, *header, old_view, work.span(), threads.finder, map, overlay);
+			    predict_old(body, input, *header, *old_view, work.span(), threads.finder, map, overlay);
 		    !result) {
 			return result;
 		}

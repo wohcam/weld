@@ -3,6 +3,8 @@
 
 #ifdef __linux__
 #include "engine/memory_io.hpp"
+#include "exe/exe_image.hpp"
+#include "exe/exe_predict.hpp"
 #include "test_threads.hpp"
 
 #include <fcntl.h>
@@ -15,6 +17,7 @@
 #include <csignal>
 #include <future>
 #include <span>
+#include <string_view>
 #endif
 
 #include <weld/weld.hpp>
@@ -163,6 +166,52 @@ TEST_F(Files, TruncatedMappedOldFile)
 						{.verify_old = verify_old}, threads, guard_mapped_read);
 			ASSERT_FALSE(applied.has_value());
 			EXPECT_EQ(applied.error().code, ErrorCode::kIo);
+		}
+	}
+}
+
+// Truncating a mapped executable mid-apply triggers SIGBUS inside the parallel finder or guarded copy loop, and the
+// guard converts it into an I/O error without crashing.
+TEST_F(Files, TruncatedMappedOldExeFile)
+{
+	using namespace weld::detail;
+	constexpr std::array<Block, 2> kMap = {
+		{{.old_address = 0, .new_address = 0x10}, {.old_address = 0x400000, .new_address = 0x400030}}};
+	constexpr std::array<ApplyThreads, 3> kExeThreadings = {
+		{{}, {.finder = 4}, {.decompress = true, .write_from = 0, .finder = 8}}};
+	for (const std::string_view seed : {"pe/tables", "elf/pie"}) {
+		Bytes old_data = read_file(fs::path(WELD_TEST_EXE_DIR) / seed);
+		// Stretch the last section's file size or pad so the mapped file spans many pages and exercises the
+		// threaded finder and guarded slot copy paths.
+		old_data.resize(std::size_t{2} << 20);
+		const auto image = parse_image(old_data);
+		ASSERT_TRUE(image.has_value()) << seed;
+		Bytes new_data = old_data;
+		apply_overlay(predict(*image, old_data, kMap), 0, new_data);
+		new_data = weld_test::mutate(new_data, 17, 5);
+		const auto patch = diff_executable(old_data, new_data, kMap, {.level = 3});
+		ASSERT_TRUE(patch.has_value()) << seed;
+		const fs::path exe_path = folder_ / (seed == "pe/tables" ? "old.pe" : "old.elf");
+		write_file(exe_path, old_data);
+		std::expected<InputFile, weld::Error> input = InputFile::open(exe_path);
+		ASSERT_TRUE(input.has_value());
+		ASSERT_TRUE(install_read_guard());
+		const std::expected<MappedFile, weld::Error> mapped = MappedFile::open(*input);
+		ASSERT_TRUE(mapped.has_value());
+		// Keep headers intact (4 KiB) so parse_image succeeds and the fault hits inside Finder or Decoder.
+		fs::resize_file(exe_path, 4096);
+		for (const bool verify_old : {true, false}) {
+			for (const ApplyThreads &threads : kExeThreadings) {
+				SpanSource source{*patch};
+				auto discard = [](std::span<const std::byte>) noexcept {
+					return true;
+				};
+				const std::expected<void, weld::Error> applied =
+					apply_in_memory(mapped->bytes(), patch_reader(source), writer(discard),
+							{.verify_old = verify_old}, threads, guard_mapped_read);
+				ASSERT_FALSE(applied.has_value()) << seed;
+				EXPECT_EQ(applied.error().code, ErrorCode::kIo) << seed;
+			}
 		}
 	}
 }

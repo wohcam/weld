@@ -10,10 +10,12 @@ import std;
 #else
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <expected>
 #include <iterator>
 #include <limits>
@@ -171,6 +173,7 @@ inline std::uint64_t load_le(std::span<const std::byte> file, std::uint64_t offs
 // Bytes of a file from begin on, in memory. Readers check that the bytes they read lie in it.
 class FileView {
 public:
+	FileView() = default;
 	FileView(std::span<const std::byte> bytes, std::uint64_t begin) noexcept : bytes_(bytes), begin_(begin) {}
 
 	std::uint64_t begin() const noexcept { return begin_; }
@@ -193,11 +196,11 @@ public:
 
 private:
 	std::span<const std::byte> bytes_;
-	std::uint64_t begin_;
+	std::uint64_t begin_ = 0;
 };
 
-// A file as the rules read it: whole in memory, or through a window that a reader refills. A failed read leaves
-// zeros in the window and is reported by failed().
+// A file as the rules read it: whole in memory (optionally under a read guard), or through a window that a reader
+// refills. A failed read leaves zeros in the window and is reported by failed().
 class ExeFile {
 public:
 	// The longest read the rules make at once: an instruction.
@@ -205,6 +208,16 @@ public:
 	static constexpr std::uint64_t kWhole = std::numeric_limits<std::uint64_t>::max();
 
 	explicit ExeFile(std::span<const std::byte> file) noexcept : size_(file.size()), view_(file) {}
+	// A mapped file read directly in place under guard: view() returns the mapped span directly, and small random
+	// reads copy through window (which holds at least kMaxRead bytes).
+	ExeFile(std::span<const std::byte> file, ReadGuard guard, std::span<std::byte> window) noexcept
+		: mapped_(file),
+		  guard_(guard),
+		  size_(file.size()),
+		  window_(guard != nullptr ? window : std::span<std::byte>{}),
+		  view_(guard != nullptr ? std::span<const std::byte>{} : file)
+	{
+	}
 	// window holds at least kMaxRead bytes.
 	ExeFile(OldReader reader, std::uint64_t size, std::span<std::byte> window) noexcept
 		: reader_(reader),
@@ -213,13 +226,54 @@ public:
 		  half_(window.size() >= 4 * kMaxRead ? std::min(window.size() / 2, kSharedView) : 0)
 	{
 	}
+	ExeFile(const ExeFile &) = delete;
+	ExeFile(ExeFile &&) = delete;
+	ExeFile &operator=(const ExeFile &) = delete;
+	ExeFile &operator=(ExeFile &&) = delete;
+	~ExeFile() = default;
 
 	std::uint64_t size() const noexcept { return size_; }
 	bool fits(std::uint64_t offset, std::uint64_t count) const noexcept
 	{
 		return offset <= size_ && count <= size_ - offset;
 	}
-	bool failed() const noexcept { return failed_; }
+	bool failed() const noexcept { return failed_.load(std::memory_order_relaxed); }
+	void mark_failed() noexcept { failed_.store(true, std::memory_order_relaxed); }
+	bool guarded() const noexcept { return guard_ != nullptr; }
+
+	// Runs fn under the read guard when backed by a guarded mapping; records failure and returns false on fault.
+	template<class Fn> bool guard_read(const Fn &fn)
+	{
+		if (guard_ == nullptr) {
+			fn();
+			return true;
+		}
+		if (failed()) {
+			return false;
+		}
+		struct Context {
+			const Fn *fn = nullptr;
+			std::exception_ptr failure;
+		} ctx{&fn, nullptr};
+		if (!guard_(
+			    mapped_,
+			    [](void *raw) {
+				    auto *c = static_cast<Context *>(raw);
+				    try {
+					    (*c->fn)();
+				    } catch (...) {
+					    c->failure = std::current_exception();
+				    }
+			    },
+			    &ctx)) {
+			mark_failed();
+			return false;
+		}
+		if (ctx.failure) {
+			std::rethrow_exception(ctx.failure);
+		}
+		return true;
+	}
 
 	// count bytes at offset, at most kMaxRead of them; the caller has checked that they lie inside the file.
 	std::span<const std::byte> bytes(std::uint64_t offset, std::size_t count) noexcept
@@ -236,8 +290,8 @@ public:
 		return load_le(bytes(offset, width), 0, width);
 	}
 	// The most bytes one view holds.
-	std::uint64_t view_size() const noexcept { return window_.empty() ? size_ : part(0).size(); }
-	bool in_memory() const noexcept { return window_.empty(); }
+	std::uint64_t view_size() const noexcept { return in_memory() ? size_ : part(0).size(); }
+	bool in_memory() const noexcept { return window_.empty() || guard_ != nullptr; }
 	// As much of the file from offset on as one view holds, offset lying inside the file: the whole file in memory,
 	// or a part of the window filled from offset with up to most bytes, or the read ahead when it began at most
 	// kMaxRead bytes before offset. The view lasts until the next read other than read_ahead().
@@ -263,6 +317,8 @@ private:
 	void load(std::uint64_t offset, std::size_t most) noexcept;
 
 	OldReader reader_{};
+	std::span<const std::byte> mapped_;
+	ReadGuard guard_ = nullptr;
 	std::uint64_t size_;
 	std::span<std::byte> window_;
 	// Bytes of each of the window's two parts when a read ahead shares it, else 0.
@@ -272,7 +328,7 @@ private:
 	std::uint64_t begin_ = 0;
 	std::span<const std::byte> ahead_;
 	std::uint64_t ahead_begin_ = 0;
-	bool failed_ = false;
+	std::atomic<bool> failed_{false};
 };
 
 // Parses the headers and the tables the finder reads. A table that points outside the file is left out.

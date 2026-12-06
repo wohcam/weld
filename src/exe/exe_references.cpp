@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 #endif
 
@@ -191,6 +192,10 @@ private:
 	std::size_t count_ = 0;
 };
 
+// Batch and Gather live on the stack inside guarded mapped reads where a SIGBUS longjmps out without unwinding.
+static_assert(std::is_trivially_destructible_v<Batch>);
+static_assert(std::is_trivially_destructible_v<Gather>);
+
 // Where a piece of a sweep through code begins, and what the sweeps near its start passed.
 struct Cut {
 	std::uint64_t at = 0;
@@ -234,6 +239,9 @@ public:
 	bool pe_tables()
 	{
 		relocated(std::uint64_t{0} - image_.base);
+		if (file_.failed()) {
+			return false;
+		}
 		std::vector<std::uint64_t> unwinds;
 		const std::uint64_t entries = image_.pdata.size / 12;
 		if (!reserve(unwinds, entries, TableBudget::kEntry)) {
@@ -252,6 +260,9 @@ public:
 					     unwinds[e] = src.le(entry + 8, 4) & ~std::uint64_t{1};
 				     }
 			     });
+		if (file_.failed()) {
+			return false;
+		}
 		sort_on(workers_, std::span(unwinds), [](std::uint64_t v) { return v; }, kSortGrain);
 		const auto [first, last] = std::ranges::unique(unwinds);
 		unwinds.erase(first, last);
@@ -291,27 +302,34 @@ public:
 			std::array<std::size_t, kMaxPieces + 1> cuts{};
 			std::size_t pieces = 0;
 			cuts[0] = 0;
-			for (std::size_t p = 1; p < want; ++p) {
-				std::size_t cut = p * n / want;
-				if (cut <= cuts[pieces]) {
-					continue;
-				}
-				// Only unwind infos starting within kUnwindSpan bytes before unwinds[cut]
-				// can reach into it.
-				while (cut < n) {
-					std::uint64_t max_reach = 0;
-					for (std::size_t j = cut;
-					     j > cuts[pieces] && unwinds[cut] - unwinds[j - 1] < kUnwindSpan; --j) {
-						max_reach = std::max(max_reach, reach(unwinds[j - 1], view));
-					}
-					if (unwinds[cut] >= max_reach) {
-						break;
-					}
-					++cut;
-				}
-				if (cut < n) {
-					cuts[++pieces] = cut;
-				}
+			if (!file_.guard_read([&] {
+				    for (std::size_t p = 1; p < want; ++p) {
+					    std::size_t cut = p * n / want;
+					    if (cut <= cuts[pieces]) {
+						    continue;
+					    }
+					    // Only unwind infos starting within kUnwindSpan bytes before unwinds[cut]
+					    // can reach into it.
+					    while (cut < n) {
+						    std::uint64_t max_reach = 0;
+						    for (std::size_t j = cut;
+							 j > cuts[pieces] &&
+							 unwinds[cut] - unwinds[j - 1] < kUnwindSpan;
+							 --j) {
+							    max_reach =
+								    std::max(max_reach, reach(unwinds[j - 1], view));
+						    }
+						    if (unwinds[cut] >= max_reach) {
+							    break;
+						    }
+						    ++cut;
+					    }
+					    if (cut < n) {
+						    cuts[++pieces] = cut;
+					    }
+				    }
+			    })) {
+				return false;
 			}
 			cuts[++pieces] = n;
 			run(pieces, [&](std::size_t k, Batch &out) {
@@ -322,7 +340,7 @@ public:
 					process_unwind(view, i, out, taken);
 				}
 			});
-			return true;
+			return !file_.failed();
 		}
 		each(
 			unwinds.size(), [&](std::size_t i) { return unwinds[i]; },
@@ -332,12 +350,15 @@ public:
 				return unwinds[i] >= fields;
 			},
 			process_unwind);
-		return true;
+		return !file_.failed();
 	}
 
 	void elf_tables()
 	{
 		relocated(0);
+		if (file_.failed()) {
+			return;
+		}
 		for (const Section &s : image_.sections) {
 			if (!s.rela) {
 				continue;
@@ -350,6 +371,9 @@ public:
 						     absolute(src, out, taken, r + 16, 8, Kind::kRela, 0);
 					     }
 				     });
+			if (file_.failed()) {
+				return;
+			}
 		}
 		const Range hdr = image_.eh_frame_hdr;
 		if (hdr.size < 12 || file_.le(hdr.offset, 1) != 1 || file_.le(hdr.offset + 1, 1) != kPcRelSdata4 ||
@@ -428,28 +452,32 @@ public:
 			bool done = false;
 			while (!done && r + 8 <= end) {
 				std::size_t cie_n = 0;
-				while (r + 8 <= end) {
-					const std::uint64_t length = view.le(r, 4);
-					if (length == 0 || length == 0xFFFFFFFF || length > end - r - 4) {
-						done = true;
-						break;
-					}
-					const std::uint64_t body = r + 4;
-					const std::uint64_t next = body + length;
-					const std::uint64_t id = view.le(body, 4);
-					if (id == 0 && cie_n == cie_batch.size()) {
-						break;
-					}
-					if (r >= next_cut && pieces + 1 < want) {
-						cuts[++pieces] = r;
-						next_cut = r + byte_grain;
-					}
-					if (id == 0) {
-						cie_batch[cie_n++] = {r, body, next};
-					} else if (id <= body - eh.offset) {
-						++fde_count;
-					}
-					r = next;
+				if (!file_.guard_read([&] {
+					    while (r + 8 <= end) {
+						    const std::uint64_t length = view.le(r, 4);
+						    if (length == 0 || length == 0xFFFFFFFF || length > end - r - 4) {
+							    done = true;
+							    break;
+						    }
+						    const std::uint64_t body = r + 4;
+						    const std::uint64_t next = body + length;
+						    const std::uint64_t id = view.le(body, 4);
+						    if (id == 0 && cie_n == cie_batch.size()) {
+							    break;
+						    }
+						    if (r >= next_cut && pieces + 1 < want) {
+							    cuts[++pieces] = r;
+							    next_cut = r + byte_grain;
+						    }
+						    if (id == 0) {
+							    cie_batch[cie_n++] = {r, body, next};
+						    } else if (id <= body - eh.offset) {
+							    ++fde_count;
+						    }
+						    r = next;
+					    }
+				    })) {
+					return false;
 				}
 				if (cie_n != 0) {
 					if (!budget_.take(cie_n, TableBudget::kCie)) {
@@ -459,13 +487,16 @@ public:
 						cies.push_back(
 							cie(cie_batch[i].offset, cie_batch[i].body, cie_batch[i].next));
 					}
+					if (file_.failed()) {
+						return false;
+					}
 				}
 			}
 			if (!reserve(fde_starts_, fde_count, TableBudget::kEntry)) {
 				return false;
 			}
 			if (r == eh.offset) {
-				return true;
+				return !file_.failed();
 			}
 			cuts[++pieces] = r;
 			run(pieces, [&](std::size_t k, Batch &out) {
@@ -481,7 +512,7 @@ public:
 				}
 				starts.flush();
 			});
-			return true;
+			return !file_.failed();
 		}
 
 		std::uint64_t cie_count = 0;
@@ -489,6 +520,9 @@ public:
 		for_each_record([&](std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t id) {
 			++(id == 0 ? cie_count : fde_count);
 		});
+		if (file_.failed()) {
+			return false;
+		}
 		if (!reserve(cies, cie_count, TableBudget::kCie) ||
 		    !reserve(fde_starts_, fde_count, TableBudget::kEntry)) {
 			return false;
@@ -499,23 +533,30 @@ public:
 				cies.push_back(cie(o, body, next));
 			}
 		});
+		if (file_.failed()) {
+			return false;
+		}
 		for (std::uint64_t o = eh.offset; o + 8 <= end;) {
 			const FileView view = file_.view(o, end - o);
 			std::size_t records = 0;
 			std::uint64_t r = o;
 			bool done = false;
-			while (r + 8 <= end && view.holds(r, 4)) {
-				const std::uint64_t length = view.le(r, 4);
-				if (length == 0 || length == 0xFFFFFFFF || length > end - r - 4) {
-					done = true;
-					break;
-				}
-				// The id is read even when the length leaves no room for it.
-				if (!view.holds(r, std::max<std::uint64_t>(length, 4) + 4)) {
-					break;
-				}
-				++records;
-				r += length + 4;
+			if (!file_.guard_read([&] {
+				    while (r + 8 <= end && view.holds(r, 4)) {
+					    const std::uint64_t length = view.le(r, 4);
+					    if (length == 0 || length == 0xFFFFFFFF || length > end - r - 4) {
+						    done = true;
+						    break;
+					    }
+					    // The id is read even when the length leaves no room for it.
+					    if (!view.holds(r, std::max<std::uint64_t>(length, 4) + 4)) {
+						    break;
+					    }
+					    ++records;
+					    r += length + 4;
+				    }
+			    })) {
+				return false;
 			}
 			if (r == o && !done) {
 				// A record longer than a view.
@@ -529,6 +570,9 @@ public:
 				    taken, starts);
 				out.flush();
 				starts.flush();
+				if (file_.failed()) {
+					return false;
+				}
 				o = next;
 				continue;
 			}
@@ -537,11 +581,15 @@ public:
 			std::size_t pieces = 0;
 			std::size_t in_piece = 0;
 			cuts[0] = o;
-			for (std::uint64_t at = o; at < r; at += view.le(at, 4) + 4) {
-				if (++in_piece > grain && pieces + 1 < want) {
-					cuts[++pieces] = at;
-					in_piece = 1;
-				}
+			if (!file_.guard_read([&] {
+				    for (std::uint64_t at = o; at < r; at += view.le(at, 4) + 4) {
+					    if (++in_piece > grain && pieces + 1 < want) {
+						    cuts[++pieces] = at;
+						    in_piece = 1;
+					    }
+				    }
+			    })) {
+				return false;
 			}
 			cuts[++pieces] = r;
 			run(
@@ -564,18 +612,21 @@ public:
 						read_ahead(r, end - r);
 					}
 				});
+			if (file_.failed()) {
+				return false;
+			}
 			if (done) {
 				break;
 			}
 			o = r;
 		}
-		return true;
+		return !file_.failed();
 	}
 
 	bool code()
 	{
 		std::vector<std::uint64_t> starts;
-		if (!function_starts(starts)) {
+		if (!function_starts(starts) || file_.failed()) {
 			return false;
 		}
 		const std::span<const Section> sections = image_.sections;
@@ -593,6 +644,9 @@ public:
 			for (std::uint64_t pos = s.offset; pos < s.offset + s.size;) {
 				const FileView view = file_.view(pos, s.offset + s.size - pos);
 				pos = sweep(view, s, starts, pos, after);
+				if (file_.failed()) {
+					return false;
+				}
 			}
 		}
 		return true;
@@ -644,6 +698,9 @@ public:
 						     }
 					     }
 				     });
+			if (file_.failed()) {
+				return;
+			}
 		}
 	}
 
@@ -680,8 +737,9 @@ private:
 	{
 		const auto one = [&](std::size_t k) {
 			Batch out(found_);
-			piece(k, out);
-			out.flush();
+			if (file_.guard_read([&] { piece(k, out); })) {
+				out.flush();
+			}
 		};
 		if (workers_ != nullptr) {
 			workers_->run(count, one, first);
@@ -766,6 +824,9 @@ private:
 				TakenSlice taken(taken_, false);
 				item(file_, first, out, taken);
 				out.flush();
+				if (file_.failed()) {
+					return;
+				}
 				++first;
 				continue;
 			}
@@ -778,10 +839,14 @@ private:
 			Split starts = split;
 			std::size_t pieces = 0;
 			cuts[0] = first;
-			for (std::size_t i = first + 1; i < last; ++i) {
-				if (starts(i, view) && i - cuts[pieces] >= grain && pieces + 1 < want) {
-					cuts[++pieces] = i;
-				}
+			if (!file_.guard_read([&] {
+				    for (std::size_t i = first + 1; i < last; ++i) {
+					    if (starts(i, view) && i - cuts[pieces] >= grain && pieces + 1 < want) {
+						    cuts[++pieces] = i;
+					    }
+				    }
+			    })) {
+				return;
 			}
 			cuts[++pieces] = last;
 			run(
@@ -802,6 +867,9 @@ private:
 						}
 					}
 				});
+			if (file_.failed()) {
+				return;
+			}
 			first = last;
 		}
 	}
@@ -855,6 +923,9 @@ private:
 						read_ahead(base + (stride * last), (stride * (next_take - 1)) + width);
 					}
 				});
+			if (file_.failed()) {
+				return;
+			}
 			first = last;
 		}
 	}
@@ -1041,6 +1112,9 @@ private:
 								 .value_or(kNowhere);
 				     }
 			     });
+		if (file_.failed()) {
+			return false;
+		}
 		for_all(fde_starts_.size(), [&](std::size_t i) {
 			starts[pdata_starts + i] = to_offset(image_, fde_starts_[i]).value_or(kNowhere);
 		});
@@ -1090,6 +1164,9 @@ private:
 			const std::span<Cut> cut_span = std::span(cuts).first(pieces + 1);
 			if (!prove_guessed(view, starts, stop, cut_span)) {
 				meet(view, s, starts, cut_span);
+			}
+			if (file_.failed()) {
+				return stop;
 			}
 		}
 		std::uint64_t reached = pos;
@@ -1158,32 +1235,34 @@ private:
 			if (st != starts.end() && *st < target + ExeFile::kMaxRead) {
 				return;
 			}
-			const auto step_from = [&](std::uint64_t p) noexcept {
-				const std::uint8_t len = decode_instruction_15(base + (p - view_begin)).length;
-				return p + (len != 0 ? len : std::uint8_t{1});
-			};
-			std::array<std::uint8_t, kMeet> seen{};
-			std::uint64_t p = start;
-			while (p < target) {
-				seen[static_cast<std::size_t>(p - start)] = 1;
-				p = step_from(p);
-			}
-			const std::uint64_t land = p;
-			for (std::uint64_t d = 1; d < ExeFile::kMaxRead; ++d) {
-				std::uint64_t q = start + d;
-				while (q < target && seen[static_cast<std::size_t>(q - start)] == 0) {
-					q = step_from(q);
+			file_.guard_read([&] {
+				const auto step_from = [&](std::uint64_t p) noexcept {
+					const std::uint8_t len = decode_instruction_15(base + (p - view_begin)).length;
+					return p + (len != 0 ? len : std::uint8_t{1});
+				};
+				std::array<std::uint8_t, kMeet> seen{};
+				std::uint64_t p = start;
+				while (p < target) {
+					seen[static_cast<std::size_t>(p - start)] = 1;
+					p = step_from(p);
 				}
-				if (q >= target && q != land) {
-					return;
+				const std::uint64_t land = p;
+				for (std::uint64_t d = 1; d < ExeFile::kMaxRead; ++d) {
+					std::uint64_t q = start + d;
+					while (q < target && seen[static_cast<std::size_t>(q - start)] == 0) {
+						q = step_from(q);
+					}
+					if (q >= target && q != land) {
+						return;
+					}
+					for (std::uint64_t m = start + d; m < q; m = step_from(m)) {
+						seen[static_cast<std::size_t>(m - start)] = 1;
+					}
 				}
-				for (std::uint64_t m = start + d; m < q; m = step_from(m)) {
-					seen[static_cast<std::size_t>(m - start)] = 1;
-				}
-			}
-			cut.from = land;
-			cut.valid = true;
-			cut.guessed = false;
+				cut.from = land;
+				cut.valid = true;
+				cut.guessed = false;
+			});
 		};
 		if (workers_ != nullptr) {
 			workers_->run(pieces, try_one);
@@ -1191,6 +1270,9 @@ private:
 			for (std::size_t k = 1; k < pieces; ++k) {
 				try_one(k);
 			}
+		}
+		if (file_.failed()) {
+			return true;
 		}
 		for (std::size_t k = 1; k < pieces; ++k) {
 			if (cuts[k].guessed) {
@@ -1212,15 +1294,17 @@ private:
 				return;
 			}
 			const std::uint64_t next = cuts[k + 1].at;
-			walk(view, s, starts, cut.from, tail ? next + kMeet : cut.at + kMeet,
-			     [&](std::uint64_t at, const Instruction &) {
-				     if (cut.guessed && at - cut.at < kMeet) {
-					     mark(cut.head, at - cut.at);
-				     }
-				     if (tail && at >= next && at - next < kMeet) {
-					     mark(cut.tail, at - next);
-				     }
-			     });
+			file_.guard_read([&] {
+				walk(view, s, starts, cut.from, tail ? next + kMeet : cut.at + kMeet,
+				     [&](std::uint64_t at, const Instruction &) {
+					     if (cut.guessed && at - cut.at < kMeet) {
+						     mark(cut.head, at - cut.at);
+					     }
+					     if (tail && at >= next && at - next < kMeet) {
+						     mark(cut.tail, at - next);
+					     }
+				     });
+			});
 		};
 		if (workers_ != nullptr) {
 			workers_->run(pieces, sweep_near);
@@ -1228,6 +1312,9 @@ private:
 			for (std::size_t k = 0; k < pieces; ++k) {
 				sweep_near(k);
 			}
+		}
+		if (file_.failed()) {
+			return;
 		}
 		for (std::size_t k = 1; k < pieces; ++k) {
 			Cut &cut = cuts[k];
