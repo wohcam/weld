@@ -205,6 +205,9 @@ class ExeFile {
 public:
 	// The longest read the rules make at once: an instruction.
 	static constexpr std::size_t kMaxRead = 15;
+	// A read of a few bytes fills only this much of the window: the parser's reads jump about the file, and
+	// refilling a window of many MiB for each would cost more than the reads.
+	static constexpr std::size_t kSmallLoad = std::size_t{64} << 10;
 	static constexpr std::uint64_t kWhole = std::numeric_limits<std::uint64_t>::max();
 
 	explicit ExeFile(std::span<const std::byte> file) noexcept : size_(file.size()), view_(file) {}
@@ -302,9 +305,6 @@ public:
 	void read_ahead(std::uint64_t offset, std::uint64_t most = kWhole) noexcept;
 
 private:
-	// A read of a few bytes fills only this much of the window: the parser's reads jump about the file, and
-	// refilling a window of many MiB for each would cost more than the reads.
-	static constexpr std::size_t kSmallLoad = std::size_t{64} << 10;
 	// A view of a window shared with a read ahead holds at most this much: the read of the next view overlaps the
 	// work on this one, and the first read of each run of views is not overlapped.
 	static constexpr std::size_t kSharedView = std::size_t{2} << 20;

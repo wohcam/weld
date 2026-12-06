@@ -1891,18 +1891,42 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	Array<Job> jobs;
 	Array<std::uint32_t> order;
 	const std::uint64_t job_count = (header->control_size / kMinControlEntry) + 1;
-	const std::uint64_t source_size = header->chunk_size + sizes.old_window;
-	const std::uint64_t finder = header->executable_aware() ? taken_bytes(old_size) + kFinderWindow : 0;
+	BufferSizes effective = sizes;
+	const std::uint64_t out_size =
+		header->new_size == 0
+			? 0
+			: std::min<std::uint64_t>(sizes.output, std::max<std::uint64_t>(header->new_size, kWriteSlots));
+	effective.output = static_cast<std::size_t>(out_size);
+	std::uint64_t source_size = 0;
+	std::uint64_t order_count = 0;
+	if (memory == nullptr) {
+		effective.old_window = static_cast<std::size_t>(
+			std::min<std::uint64_t>(sizes.old_window, std::max<std::uint64_t>(old_size, 1)));
+		effective.back_window =
+			std::min<std::size_t>({sizes.back_window, effective.old_window, effective.output});
+		source_size = header->chunk_size + effective.old_window;
+		order_count = job_count;
+	}
+	std::uint64_t finder_window = 0;
+	if (memory == nullptr) {
+		finder_window = kFinderWindow;
+	} else if (guard != nullptr) {
+		finder_window = ExeFile::kSmallLoad;
+	}
+	std::uint64_t finder = header->executable_aware() ? taken_bytes(old_size) + finder_window : 0;
+	if (header->executable_aware() && header->exe.map_size > 0) {
+		finder = std::max<std::uint64_t>(finder, std::min<std::uint64_t>(header->exe.map_size, 4096));
+	}
+	const std::uint64_t work_size = std::max(header->chunk_size + source_size, finder);
 	const std::size_t map_from = sizes.map_from;
 	const ZstdDecoder &zstd = zstd_decoder();
 	ZSTD_DStream *stream = nullptr;
 	{
 		if (!workspace.allocate(workspace_size, map_from) ||
-		    !patch_buffer.allocate(kPatchBufferSize, map_from) ||
-		    !work.allocate(std::max(header->chunk_size + source_size, finder), map_from) ||
+		    !patch_buffer.allocate(kPatchBufferSize, map_from) || !work.allocate(work_size, map_from) ||
 		    !control.allocate(header->control_size, map_from) || !runs.allocate(header->runs_size, map_from) ||
-		    !out_buffer.allocate(sizes.output, map_from) || !jobs.allocate(job_count, map_from) ||
-		    !order.allocate(job_count, map_from)) {
+		    !out_buffer.allocate(out_size, map_from) || !jobs.allocate(job_count, map_from) ||
+		    !order.allocate(order_count, map_from)) {
 			return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
 		}
 		input.rebind(patch_buffer.span());
@@ -1942,7 +1966,7 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 			return result;
 		}
 	}
-	BodyStream body_stream(body, input, control.span(), runs.span(), sizes.slice);
+	BodyStream body_stream(body, input, control.span(), runs.span(), effective.slice);
 	if (threads.decompress) {
 		body_stream.start();
 	}
@@ -1958,7 +1982,7 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 			 .jobs = jobs.span(),
 			 .order = order.span(),
 			 .overlay = overlay.span()},
-			sizes, options.verify_old);
+			effective, options.verify_old);
 	return decoder.run(options);
 }
 
