@@ -9,6 +9,7 @@
 #if !WELD_IMPORT_STD
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -352,12 +353,74 @@ bool rebuild_relocations(const Image &image, ExeFile &old, std::span<const Block
 	return !full;
 }
 
+// Coarse 1024-bucket shift index over a sorted address map, narrowing random target lookups from log2(|map|)
+// cache-missing steps to a handful of branchless steps inside one L1 cache line.
+class MapIndex {
+public:
+	explicit MapIndex(std::span<const Block> map) noexcept : map_(map)
+	{
+		if (map.size() <= 16 || map.size() >= std::numeric_limits<std::uint32_t>::max()) {
+			return;
+		}
+		lo_ = map.front().old_address;
+		hi_ = map.back().old_address;
+		const std::uint64_t span = hi_ - lo_;
+		if (span == 0) {
+			return;
+		}
+		const auto bits = static_cast<unsigned>(std::bit_width(span));
+		shift_ = bits > kBucketBits ? bits - kBucketBits : 0U;
+		std::size_t idx = 0;
+		for (std::size_t b = 0; b < kBuckets; ++b) {
+			while (idx < map.size() && ((map[idx].old_address - lo_) >> shift_) < b) {
+				++idx;
+			}
+			first_[b] = static_cast<std::uint32_t>(idx);
+		}
+		first_[kBuckets] = static_cast<std::uint32_t>(map.size());
+		indexed_ = true;
+	}
+
+	std::uint64_t project(std::uint64_t address) const noexcept
+	{
+		if (map_.empty()) {
+			return address;
+		}
+		if (!indexed_) {
+			return address + shift(map_[block_of(map_, address)]);
+		}
+		if (address < lo_) {
+			return address + shift(map_.front());
+		}
+		if (address >= hi_) {
+			return address + shift(map_.back());
+		}
+		const auto bucket = static_cast<std::size_t>((address - lo_) >> shift_);
+		const std::size_t lo = first_[bucket] > 0 ? first_[bucket] - 1 : 0;
+		const std::size_t hi = first_[bucket + 1];
+		const std::span<const Block> slice = map_.subspan(lo, hi - lo);
+		return address + shift(slice[block_of(slice, address)]);
+	}
+
+private:
+	static constexpr unsigned kBucketBits = 10;
+	static constexpr std::size_t kBuckets = std::size_t{1} << kBucketBits;
+
+	std::span<const Block> map_;
+	std::uint64_t lo_ = 0;
+	std::uint64_t hi_ = 0;
+	unsigned shift_ = 0;
+	bool indexed_ = false;
+	std::array<std::uint32_t, kBuckets + 1> first_{};
+};
+
 } // namespace
 
 bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
 	     TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay, Workers *workers,
 	     std::span<std::byte> spare)
 {
+	const MapIndex index(map);
 	std::mutex mutex;
 	bool full = false;
 	const auto rewrite = [&](std::span<const Reference> batch) {
@@ -376,9 +439,9 @@ bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, s
 				}
 				anchor = project_near(map, *at, block) + r.pc_offset;
 			} else if (r.kind == Kind::kEhHdr) {
-				anchor = project(map, r.bias);
+				anchor = index.project(r.bias);
 			}
-			const std::uint64_t target = project(map, r.target);
+			const std::uint64_t target = index.project(r.target);
 			std::uint64_t value = r.negated ? anchor - target : target - anchor;
 			if (r.width == 4) {
 				const bool is_signed = r.pc_relative || r.kind == Kind::kEhHdr;
