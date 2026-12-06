@@ -106,6 +106,18 @@ public:
 
 	std::expected<void, Error> read(std::span<std::byte> out) noexcept
 	{
+		if (preloaded_at_ < preloaded_.size()) {
+			const std::size_t take = std::min(out.size(), preloaded_.size() - preloaded_at_);
+			std::memcpy(out.data(), preloaded_.data() + preloaded_at_, take);
+			preloaded_at_ += take;
+			out = out.subspan(take);
+			if (out.empty()) {
+				return {};
+			}
+		}
+		if (preload_error_) {
+			return std::unexpected(std::move(*preload_error_));
+		}
 		ZSTD_outBuffer output{out.data(), out.size(), 0};
 		while (output.pos < output.size) {
 			if (done_) {
@@ -118,6 +130,31 @@ public:
 		}
 		return {};
 	}
+
+	// Decompresses ahead into buffer while stop remains false, so read() drains memory before resuming zstd.
+	void preload(std::span<std::byte> buffer, const std::atomic<bool> &stop) noexcept
+	{
+		constexpr std::size_t kSlice = std::size_t{64} << 10;
+		std::size_t filled = 0;
+		while (filled < buffer.size() && !done_ && !stop.load(std::memory_order_relaxed)) {
+			const std::size_t piece = std::min(buffer.size() - filled, kSlice);
+			ZSTD_outBuffer output{buffer.data() + filled, piece, 0};
+			while (output.pos < output.size && !done_ && !stop.load(std::memory_order_relaxed)) {
+				if (std::expected<void, Error> step = decompress(output); !step) {
+					preload_error_ = std::move(step.error());
+					filled += output.pos;
+					preloaded_ = buffer.first(filled);
+					preloaded_at_ = 0;
+					return;
+				}
+			}
+			filled += output.pos;
+		}
+		preloaded_ = buffer.first(filled);
+		preloaded_at_ = 0;
+	}
+
+	bool fully_preloaded() const noexcept { return done_ && !preload_error_; }
 
 	std::optional<std::byte> next() noexcept
 	{
@@ -135,6 +172,12 @@ public:
 	// Checks that the frame ends here, and goes on to the next one.
 	std::expected<void, Error> end_frame(const char *extra_data) noexcept
 	{
+		if (preloaded_at_ < preloaded_.size()) {
+			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(), extra_data));
+		}
+		if (preload_error_) {
+			return std::unexpected(std::move(*preload_error_));
+		}
 		std::byte extra{};
 		while (!done_) {
 			ZSTD_outBuffer output{&extra, 1, 0};
@@ -193,6 +236,9 @@ private:
 	ZSTD_DStream *stream_;
 	bool done_ = false;
 	std::optional<Error> error_;
+	std::span<const std::byte> preloaded_;
+	std::size_t preloaded_at_ = 0;
+	std::optional<Error> preload_error_;
 };
 
 // A chunk's length and the lengths of its control, run and difference bytes.
@@ -1782,11 +1828,13 @@ private:
 // finder's jobs, many of which are short; they end before it returns, so that what starting them allocated is free
 // again for the threads that start after it.
 std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Header &header, ExeFile &old,
-				       std::span<std::byte> scratch, unsigned threads, std::vector<Block> &map,
-				       RawOverlay &overlay) noexcept
+				       std::span<std::byte> scratch, std::span<std::byte> preload_buf, unsigned threads,
+				       std::vector<Block> &map, RawOverlay &overlay) noexcept
 {
+	// The preload thread reads input once it starts, so errors from then on report where the map ended.
+	std::optional<std::uint64_t> map_end;
 	const auto failed = [&](ErrorCode code, const char *what) {
-		return std::unexpected(make_error(code, input.offset(), what));
+		return std::unexpected(make_error(code, map_end ? *map_end : input.offset(), what));
 	};
 	try {
 		const auto count = static_cast<unsigned>(
@@ -1796,6 +1844,29 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 		{
 			if (std::expected<void, Error> result = read_map(body, input, header, scratch, map); !result) {
 				return result;
+			}
+		}
+		// Overlap body decompression with parsing and reference prediction using already-budgeted headroom.
+		struct PreloadGuard {
+			std::atomic<bool> stop{false};
+			std::thread thread;
+			PreloadGuard() = default;
+			PreloadGuard(const PreloadGuard &) = delete;
+			PreloadGuard &operator=(const PreloadGuard &) = delete;
+			~PreloadGuard()
+			{
+				if (thread.joinable()) {
+					stop.store(true, std::memory_order_relaxed);
+					thread.join();
+				}
+			}
+		} preloader;
+		if (!preload_buf.empty()) {
+			map_end = input.offset();
+			try {
+				preloader.thread = std::thread([&] { body.preload(preload_buf, preloader.stop); });
+			} catch (const std::exception &) {
+				preload_buf = {};
 			}
 		}
 		TableBudget budget(header.exe.table_entries);
@@ -1885,6 +1956,7 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	// The chunk and source buffers in one, which the finder of an executable-aware patch borrows, enlarged when it
 	// needs more, before the first chunk.
 	Buffer work;
+	Buffer preload;
 	Buffer control;
 	Buffer runs;
 	Buffer out_buffer;
@@ -1918,15 +1990,24 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 		finder = std::max<std::uint64_t>(finder, std::min<std::uint64_t>(header->exe.map_size, 4096));
 	}
 	const std::uint64_t work_size = std::max(header->chunk_size + source_size, finder);
+	std::uint64_t preload_size = 0;
+	if (memory != nullptr && header->executable_aware() && threads.decompress &&
+	    old_size >= (std::uint64_t{4} << 20)) {
+		const std::uint64_t budgeted = std::max(header->chunk_size + header->chunk_size + kOldBufferSize,
+							taken_bytes(old_size) + kFinderWindow);
+		if (budgeted > work_size) {
+			preload_size = std::min<std::uint64_t>(budgeted - work_size, std::uint64_t{16} << 20);
+		}
+	}
 	const std::size_t map_from = sizes.map_from;
 	const ZstdDecoder &zstd = zstd_decoder();
 	ZSTD_DStream *stream = nullptr;
 	{
 		if (!workspace.allocate(workspace_size, map_from) ||
 		    !patch_buffer.allocate(kPatchBufferSize, map_from) || !work.allocate(work_size, map_from) ||
-		    !control.allocate(header->control_size, map_from) || !runs.allocate(header->runs_size, map_from) ||
-		    !out_buffer.allocate(out_size, map_from) || !jobs.allocate(job_count, map_from) ||
-		    !order.allocate(order_count, map_from)) {
+		    !preload.allocate(preload_size, map_from) || !control.allocate(header->control_size, map_from) ||
+		    !runs.allocate(header->runs_size, map_from) || !out_buffer.allocate(out_size, map_from) ||
+		    !jobs.allocate(job_count, map_from) || !order.allocate(order_count, map_from)) {
 			return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
 		}
 		input.rebind(patch_buffer.span());
@@ -1960,14 +2041,14 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 		} else {
 			old_view.emplace(*memory, guard, window);
 		}
-		if (std::expected<void, Error> result =
-			    predict_old(body, input, *header, *old_view, work.span(), threads.finder, map, overlay);
+		if (std::expected<void, Error> result = predict_old(body, input, *header, *old_view, work.span(),
+								    preload.span(), threads.finder, map, overlay);
 		    !result) {
 			return result;
 		}
 	}
 	BodyStream body_stream(body, input, control.span(), runs.span(), effective.slice);
-	if (threads.decompress) {
+	if (threads.decompress && !body.fully_preloaded()) {
 		body_stream.start();
 	}
 	WriteBehind behind(out);
