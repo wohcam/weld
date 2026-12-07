@@ -46,8 +46,8 @@ inline void spin_pause() noexcept
 #endif
 }
 
-// The hardware threads the process may run on, at least 1. On Linux that is its CPU affinity, which containers and
-// taskset narrow.
+// The hardware threads the process may run on when first asked, at least 1. On Linux that is its CPU affinity, which
+// containers and taskset narrow.
 unsigned hardware_threads() noexcept;
 
 inline unsigned thread_count(int requested) noexcept
