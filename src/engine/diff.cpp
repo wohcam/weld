@@ -102,7 +102,9 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 	held += (sa.size() + ranges.size()) * sizeof(Index);
 	{
 		std::atomic<std::size_t> next{0};
-		workers.run(threads_within(options.memory_budget, held, kSearchThreadMemory, workers.count()),
+		// Each index builds its own scratch tables, so more indices than blocks would build tables no block uses.
+		workers.run(std::min<std::size_t>(blocks, threads_within(options.memory_budget, held,
+									 kSearchThreadMemory, workers.count())),
 			    [&](std::size_t) {
 				    MatchScratch scratch(std::min(kSearchBlock, packed.new_view.size()));
 				    for (std::size_t block = next++; block < blocks && !options.stop.stop_requested();
