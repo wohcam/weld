@@ -86,18 +86,14 @@ std::optional<Bytes> decode(ZstdBuild build, std::span<const std::byte> frame, s
 	}
 }
 
-TEST(ZstdDecoder, ChoosesTheBmi2BuildOnWindowsWhereTheCpuRunsIt)
+TEST(ZstdDecoder, ChoosesTheBmi2BuildWhereTheCpuRunsIt)
 {
 	const bool bmi2 = weld::detail::zstd_build_supported(ZstdBuild::kBmi2);
 	RecordProperty("bmi2", bmi2 ? "yes" : "no");
 	if (kBuildChosen) {
 		GTEST_SKIP() << "a build was chosen for this run";
 	}
-#ifdef _WIN32
 	const ZstdBuild expected = bmi2 ? ZstdBuild::kBmi2 : ZstdBuild::kPortable;
-#else
-	const ZstdBuild expected = ZstdBuild::kPortable;
-#endif
 	EXPECT_EQ(weld::detail::zstd_decoder().build, expected);
 	ASSERT_TRUE(weld::detail::use_zstd_build(ZstdBuild::kPortable));
 	EXPECT_EQ(weld::detail::zstd_decoder().build, ZstdBuild::kPortable);

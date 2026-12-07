@@ -27,7 +27,7 @@ bool zstd_build_supported(ZstdBuild build) noexcept;
 // Only for a supported build.
 const ZstdDecoder &zstd_decoder(ZstdBuild build) noexcept;
 
-// On Windows the BMI2 build where the CPU runs it, else the portable one, unless use_zstd_build chose one.
+// The BMI2 build where the CPU runs it, else the portable one, unless use_zstd_build chose one.
 const ZstdDecoder &zstd_decoder() noexcept;
 
 // For tests: makes zstd_decoder() return this build, or its own choice again for nullopt. Returns false, and

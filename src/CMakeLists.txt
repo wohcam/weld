@@ -40,10 +40,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
 	set_property(SOURCE core/hash_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
 	set_property(SOURCE core/hash_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS
 		$<IF:$<STREQUAL:${CMAKE_CXX_COMPILER_FRONTEND_VARIANT},MSVC>,/arch:AVX2,-mavx2>)
-	# MSVC emits BMI2 instructions only under /arch:AVX2, so its build of zstd also needs AVX2 and FMA. On Linux
-	# vcpkg's zstd has its own working BMI2 dispatch, so the second build is there only for tests that choose it.
-	set_property(SOURCE format/zstd_decoder.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_ZSTD_BMI2=1
-		WELD_ZSTD_BMI2_DEFAULT=$<BOOL:${WIN32}>)
+	# MSVC emits BMI2 instructions only under /arch:AVX2, so its build of zstd also needs AVX2 and FMA. The second
+	# build is the default wherever the CPU runs it: vcpkg's zstd checks for BMI2 with CPUID each time a stream
+	# starts, which under a hypervisor costs about as much as applying a small patch.
+	set_property(SOURCE format/zstd_decoder.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_ZSTD_BMI2=1)
 	if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
 		set_property(SOURCE format/zstd_decoder.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_ZSTD_BMI2_AVX2=1)
 		set_property(SOURCE format/zstd_bmi2.cpp APPEND PROPERTY COMPILE_OPTIONS /arch:AVX2)

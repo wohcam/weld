@@ -72,7 +72,7 @@ const ZstdDecoder &zstd_decoder([[maybe_unused]] ZstdBuild build) noexcept
 
 const ZstdDecoder &zstd_decoder() noexcept
 {
-#if WELD_ZSTD_BMI2_DEFAULT
+#if WELD_ZSTD_BMI2
 	static const ZstdBuild kDefault = zstd_build_supported(ZstdBuild::kBmi2) ? ZstdBuild::kBmi2
 										 : ZstdBuild::kPortable;
 #else
