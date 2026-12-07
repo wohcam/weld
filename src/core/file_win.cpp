@@ -200,6 +200,64 @@ std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &p
 	return MappedFile({static_cast<std::byte *>(view), static_cast<std::size_t>(file->size())});
 }
 
+std::expected<MappedFile, Error> MappedFile::open(const InputFile &file) noexcept
+{
+	HANDLE mapping = CreateFileMappingW(native(file.handle()), nullptr, PAGE_READONLY, 0, 0, nullptr);
+	if (mapping == nullptr) {
+		return std::unexpected(make_error(ErrorCode::kIo, 0, "cannot map the old file"));
+	}
+	void *view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+	CloseHandle(mapping);
+	if (view == nullptr) {
+		return std::unexpected(make_error(ErrorCode::kIo, 0, "cannot map the old file"));
+	}
+	return MappedFile({static_cast<std::byte *>(view), static_cast<std::size_t>(file.size())});
+}
+
+namespace {
+
+// The mapping a guarded read on this thread may fault in. The exception filter reads it from here: clang-cl 22
+// crashes compiling a filter that refers to the arguments of the function holding the __try block.
+constinit thread_local std::span<const std::byte> guarded_mapping; // NOLINT(*-avoid-non-const-global-variables)
+
+// A page of a mapped file that cannot be read raises EXCEPTION_IN_PAGE_ERROR, whose second parameter is the address.
+int in_mapped_page(const EXCEPTION_POINTERS *exception) noexcept
+{
+	const EXCEPTION_RECORD &record = *exception->ExceptionRecord;
+	if (record.ExceptionCode != EXCEPTION_IN_PAGE_ERROR || record.NumberParameters < 2) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	const std::uintptr_t address = record.ExceptionInformation[1];
+	const auto begin = reinterpret_cast<std::uintptr_t>(guarded_mapping.data());
+	return address >= begin && address - begin < guarded_mapping.size() ? EXCEPTION_EXECUTE_HANDLER
+									    : EXCEPTION_CONTINUE_SEARCH;
+}
+
+bool read_guarded(void (*read)(void *context), void *context) noexcept
+{
+	__try {
+		read(context);
+	} __except (in_mapped_page(GetExceptionInformation())) {
+		return false;
+	}
+	return true;
+}
+
+} // namespace
+
+bool install_read_guard() noexcept
+{
+	return true;
+}
+
+bool guard_mapped_read(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept
+{
+	guarded_mapping = mapped;
+	const bool read_all = read_guarded(read, context);
+	guarded_mapping = {};
+	return read_all;
+}
+
 OutputFile::OutputFile(std::intptr_t handle, std::filesystem::path temporary, std::filesystem::path destination,
 		       bool overwrite, bool flush) noexcept
 	: handle_(handle),

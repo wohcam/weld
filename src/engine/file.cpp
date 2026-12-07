@@ -99,6 +99,21 @@ Error explain(Error error, const OldFile &old_file, const PatchFile &patch, cons
 	return error;
 }
 
+#if defined(__linux__) || defined(_WIN32)
+// A mapped old file makes an executable-aware patch faster on Windows but any other slower: faulting the file in there
+// costs more than reading it in large blocks.
+bool worth_mapping([[maybe_unused]] InputFile &patch) noexcept
+{
+#ifdef _WIN32
+	PatchFile header{&patch};
+	const std::expected<PatchInfo, Error> info = inspect(patch_reader(header));
+	return info && info->executable_aware;
+#else
+	return true;
+#endif
+}
+#endif
+
 // Applies through the reader, or with old mapped into memory where that is asked for and supported. Any mapping is
 // gone when this returns, so before the output is renamed.
 std::expected<void, Error> apply_files([[maybe_unused]] InputFile &old_input, OldFile &old_source,
@@ -106,8 +121,9 @@ std::expected<void, Error> apply_files([[maybe_unused]] InputFile &old_input, Ol
 				       const ApplyOptions &options,
 				       [[maybe_unused]] const FileOptions &file_options) noexcept
 {
-#ifdef __linux__
-	if (file_options.map_old && old_input.size() != 0 && install_read_guard()) {
+#if defined(__linux__) || defined(_WIN32)
+	if (file_options.map_old && old_input.size() != 0 && worth_mapping(*patch_source.file) &&
+	    install_read_guard()) {
 		if (const std::expected<MappedFile, Error> mapped = MappedFile::open(old_input); mapped) {
 			std::expected<void, Error> applied = apply_in_memory(mapped->bytes(),
 									     patch_reader(patch_source), writer(sink),

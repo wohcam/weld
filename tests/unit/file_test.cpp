@@ -107,9 +107,9 @@ TEST_F(Files, RoundTrip)
 	EXPECT_EQ(entries(folder_), 4U);
 }
 
-// Linux maps the old file unless asked not to, and other systems ignore the option; either way the output is the
-// same, and a changed or truncated old file fails the apply and leaves no output. The unrelated new file makes a
-// patch large enough to decompress on a second thread.
+// Linux maps the old file unless asked not to, Windows only for an executable-aware patch, and other systems ignore
+// the option; either way the output is the same, and a changed or truncated old file fails the apply and leaves no
+// output. The unrelated new file makes a patch large enough to decompress on a second thread.
 TEST_F(Files, MapOldFile)
 {
 	write_file(folder_ / "unrelated.bin", weld_test::random_bytes(300'000, 3));
@@ -126,6 +126,15 @@ TEST_F(Files, MapOldFile)
 				EXPECT_EQ(read_file(folder_ / "out.bin"), read_file(folder_ / name));
 			}
 		}
+	}
+	const fs::path exe = fs::path(WELD_TEST_DATA_DIR) / "exe";
+	const auto info = weld::inspect_file(exe / "pe-shifted.weld");
+	ASSERT_TRUE(info.has_value() && info->executable_aware);
+	for (const bool map_old : {true, false}) {
+		const auto applied = weld::apply_file(exe / "pe-base.exe", exe / "pe-shifted.weld", folder_ / "out.bin",
+						      {}, {.overwrite = true, .map_old = map_old});
+		ASSERT_TRUE(applied.has_value()) << applied.error().detail;
+		EXPECT_EQ(read_file(folder_ / "out.bin"), read_file(exe / "pe-shifted.exe"));
 	}
 	fs::remove(folder_ / "out.bin");
 	Bytes changed = old_data_;

@@ -53,7 +53,7 @@ private:
 class MappedFile {
 public:
 	static std::expected<MappedFile, Error> open(const std::filesystem::path &path) noexcept;
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
 	// Maps a file that is open and not empty, without reading it ahead.
 	static std::expected<MappedFile, Error> open(const InputFile &file) noexcept;
 #endif
@@ -104,16 +104,19 @@ private:
 
 Error system_error(std::string_view what, const std::filesystem::path &path, std::error_code error) noexcept;
 
-#ifdef __linux__
-// Installs, on the first call, a SIGBUS handler for the process that ends a fault inside guard_mapped_read and hands
-// every other SIGBUS to the handler that was in place before. Returns whether it is installed.
+#if defined(__linux__) || defined(_WIN32)
+// Readies guard_mapped_read and returns whether it can guard reads. On Linux the first call installs a SIGBUS handler
+// for the process that ends a fault inside guard_mapped_read and hands every other SIGBUS to the handler that was in
+// place before.
 bool install_read_guard() noexcept;
 
 // Runs read(context) and returns false when read touches a page of mapped, a mapped file, that cannot be read, as when
-// the file was truncated under the mapping. install_read_guard() must have succeeded, and read must not leave
-// anything to destroy when it is cut short.
+// the file was truncated under the mapping or its disk failed. install_read_guard() must have succeeded, and read must
+// not leave anything to destroy when it is cut short.
 bool guard_mapped_read(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept;
+#endif
 
+#ifdef __linux__
 // Maps size bytes of zeroed memory on their own, from a 2 MiB boundary and asking for transparent huge pages.
 // Returns nullptr when it cannot, and always under AddressSanitizer; unmap_huge takes the same size back.
 std::byte *map_huge(std::size_t size) noexcept;
