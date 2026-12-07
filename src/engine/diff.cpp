@@ -571,10 +571,13 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			const std::size_t body1 = pending[1].prepared.body.size();
 			const unsigned j0 = zstd_workers(body0, probe, 0);
 			const unsigned j1 = zstd_workers(body1, probe, 0);
+			// Each body's jobs run on its own workers. Splitting the threads between the bodies leaves one whose
+			// job count is not a multiple of its share with a last round of few jobs. When a quarter more workers
+			// than threads would run every job of both bodies at once, that costs less than the idle last round.
 			const unsigned total_t = workers.count();
 			unsigned w0 = j0;
 			unsigned w1 = j1;
-			if (w0 + w1 > total_t) {
+			if (w0 + w1 > total_t + (total_t / 4)) {
 				w0 = std::clamp<unsigned>(
 					static_cast<unsigned>((std::uint64_t{total_t} * j0) / (j0 + j1)), 1U,
 					std::min(j0, total_t - 1U));
