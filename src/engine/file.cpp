@@ -18,6 +18,7 @@
 #include <optional>
 #include <span>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 #endif
@@ -170,7 +171,18 @@ std::expected<bool, Error> apply_side_by_side(InputFile &old_input, InputFile &p
 		}};
 	std::expected<bool, Error> applied = apply_parallel(mapped ? mapped->bytes() : std::span<const std::byte>{},
 							    guard, patch, target, options, threads);
-	output.unmap();
+	{
+		// Ending a large mapping takes a while, so old's ends on a thread of its own while the output's does.
+		std::jthread unmap_old;
+		if (mapped) {
+			try {
+				unmap_old = std::jthread([&mapped] { mapped.reset(); });
+			} catch (const std::exception &) {
+				mapped.reset();
+			}
+		}
+		output.unmap();
+	}
 	// With the patch in memory, any other failed read is of the mapped old file, which shrank under the mapping.
 	if (!applied && applied.error().code == ErrorCode::kIo && !out.failed) {
 		old_input.fail(std::make_error_code(std::errc::io_error));
