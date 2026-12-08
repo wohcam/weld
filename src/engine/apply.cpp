@@ -1825,7 +1825,8 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 				return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 			}
 			return std::span(bytes);
-		}};
+		},
+		.reuse = false};
 	std::expected<bool, Error> parallel = detail::apply_parallel(
 		old_data, nullptr, patch, target, options, threads,
 		options.memory_limit != 0 ? options.memory_limit : detail::default_apply_memory_limit());

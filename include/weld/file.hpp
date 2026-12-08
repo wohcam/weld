@@ -27,6 +27,10 @@ WELD_EXPORT struct FileOptions {
 	// and hands every other SIGBUS to the handler that was in place before; a handler installed after it replaces
 	// it.
 	bool map_old = true;
+	// apply_file writes the new file under its name with ".weld-partial" added, keeps that file when it fails, and
+	// when the file is there already, keeps those of its chunks that match the patch's chunk hashes instead of
+	// rebuilding them. Only a patch of several chunks that states their hashes, rebuilt side by side, reuses chunks.
+	bool resume = false;
 };
 
 // Reads and checks the patch header from a file. Concurrent calls are safe.

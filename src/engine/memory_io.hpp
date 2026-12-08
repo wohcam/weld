@@ -117,10 +117,12 @@ std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, 
 					   const ApplyOptions &options, const ApplyThreads &threads,
 					   ReadGuard guard = nullptr, const BufferSizes &sizes = {}) noexcept;
 
-// Where apply_parallel writes the new file: make returns room for its size, or an error, and is called once.
+// Where apply_parallel writes the new file: make returns room for its size, or an error, and is called once. With
+// reuse, the room can hold chunks of the new file already, which are kept when they match their hashes.
 struct OutputTarget {
 	void *context = nullptr;
 	std::expected<std::span<std::byte>, Error> (*make)(void *context, std::uint64_t size) noexcept = nullptr;
+	bool reuse = false;
 };
 
 // Applies a patch held whole in memory to old_data in memory, rebuilding the new file's chunks side by side on up to

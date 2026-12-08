@@ -188,6 +188,63 @@ TEST_F(Files, Verify)
 	EXPECT_EQ(entries(folder_), 5U);
 }
 
+// With resume, a failed apply keeps what it wrote beside the new file, and the next one keeps the chunks of it that
+// match their hashes: here chunk 0, which the damaged old file can no longer rebuild, while it rebuilds the garbled
+// chunk 2. A partial file longer than the new one is cut to size, also when the patch is read front to back.
+TEST_F(Files, ResumesFromAPartialOutput)
+{
+	constexpr std::size_t kChunk = 32768;
+	const Bytes old_data = weld_test::random_bytes(300'000, 8, 64);
+	Bytes new_data = weld_test::mutate(old_data, 9, 30);
+	const Bytes noise = weld_test::random_bytes(6000, 10);
+	new_data.insert(new_data.begin() + 150'000, noise.begin(), noise.end());
+	const auto patch = weld::detail::diff(old_data, new_data, {.level = 3},
+					      {.chunk_size = kChunk, .check_buffers = std::nullopt});
+	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+	ASSERT_EQ(weld::inspect(*patch)->hash_size, 32U);
+	write_file(folder_ / "chunks.weld", *patch);
+	write_file(folder_ / "big.bin", old_data);
+	Bytes damaged = old_data;
+	damaged[100] ^= std::byte{1};
+	write_file(folder_ / "damaged.bin", damaged);
+	const fs::path out = folder_ / "out.bin";
+	const fs::path partial = folder_ / "out.bin.weld-partial";
+
+	auto applied = weld::apply_file(folder_ / "damaged.bin", folder_ / "chunks.weld", out, {.threads = 4},
+					{.resume = true});
+	ASSERT_FALSE(applied.has_value());
+	EXPECT_EQ(applied.error().code, ErrorCode::kOldMismatch);
+	EXPECT_TRUE(fs::exists(partial));
+	EXPECT_FALSE(fs::exists(out));
+	applied = weld::apply_file(folder_ / "big.bin", folder_ / "chunks.weld", out, {.threads = 4}, {.resume = true});
+	ASSERT_TRUE(applied.has_value()) << applied.error().detail;
+	EXPECT_EQ(read_file(out), new_data);
+	EXPECT_FALSE(fs::exists(partial));
+	fs::remove(out);
+
+	ASSERT_EQ(weld::apply_file(folder_ / "damaged.bin", folder_ / "chunks.weld", out,
+				   {.verify_old = false, .threads = 4})
+			  .error()
+			  .code,
+		  ErrorCode::kNewMismatch);
+	Bytes stale = new_data;
+	for (std::size_t i = 2 * kChunk; i < 3 * kChunk; ++i) {
+		stale[i] ^= std::byte{0x5A};
+	}
+	stale.resize(stale.size() + 1000);
+	write_file(partial, stale);
+	applied = weld::apply_file(folder_ / "damaged.bin", folder_ / "chunks.weld", out,
+				   {.verify_old = false, .threads = 4}, {.resume = true});
+	ASSERT_TRUE(applied.has_value()) << applied.error().detail;
+	EXPECT_EQ(read_file(out), new_data);
+	fs::remove(out);
+	write_file(partial, stale);
+	applied = weld::apply_file(folder_ / "big.bin", folder_ / "chunks.weld", out, {.threads = 1}, {.resume = true});
+	ASSERT_TRUE(applied.has_value()) << applied.error().detail;
+	EXPECT_EQ(read_file(out), new_data);
+	EXPECT_FALSE(fs::exists(partial));
+}
+
 TEST_F(Files, MapOldFile)
 {
 	write_file(folder_ / "unrelated.bin", weld_test::random_bytes(300'000, 3));

@@ -274,6 +274,8 @@ OutputFile::OutputFile(OutputFile &&other) noexcept
 	  destination_(std::move(other.destination_)),
 	  overwrite_(other.overwrite_),
 	  flush_(other.flush_),
+	  keep_(other.keep_),
+	  resumed_(other.resumed_),
 	  error_(other.error_),
 	  mapped_(std::exchange(other.mapped_, {}))
 {
@@ -286,7 +288,7 @@ OutputFile::~OutputFile()
 	if (handle_ != kInvalid) {
 		CloseHandle(native(handle_));
 	}
-	if (!temporary_.empty()) {
+	if (!temporary_.empty() && !keep_) {
 		try {
 			DeleteFileW(long_path(temporary_).c_str());
 		} catch (const std::exception &) {
@@ -296,13 +298,29 @@ OutputFile::~OutputFile()
 }
 
 std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path &destination, bool overwrite,
-						    bool flush) noexcept
+						    bool flush, bool keep) noexcept
 {
 	try {
 		std::error_code error;
 		if (!overwrite && std::filesystem::exists(destination, error)) {
 			return std::unexpected(
 				make_error(ErrorCode::kExists, 0, destination.string() + " already exists"));
+		}
+		if (keep) {
+			std::filesystem::path kept = destination;
+			kept += L".weld-partial";
+			HANDLE file = CreateFileW(long_path(kept).c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0,
+						  nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (file == INVALID_HANDLE_VALUE) {
+				return std::unexpected(system_error("cannot open", kept, last_error()));
+			}
+			const bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
+			LARGE_INTEGER size{};
+			OutputFile output(reinterpret_cast<std::intptr_t>(file), std::move(kept), destination,
+					  overwrite, flush);
+			output.keep_ = true;
+			output.resumed_ = existed && GetFileSizeEx(file, &size) != FALSE && size.QuadPart > 0;
+			return output;
 		}
 		const std::wstring stem =
 			destination.filename().wstring() + L".weld-" + std::to_wstring(GetCurrentProcessId());
@@ -328,6 +346,13 @@ std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path 
 
 bool OutputFile::write(std::span<const std::byte> data) noexcept
 {
+	if (resumed_) {
+		if (SetEndOfFile(native(handle_)) == FALSE) {
+			error_ = last_error();
+			return false;
+		}
+		resumed_ = false;
+	}
 	while (!data.empty()) {
 		DWORD written = 0;
 		const auto length = static_cast<DWORD>(std::min<std::size_t>(data.size(), kMaxIo));

@@ -76,8 +76,10 @@ private:
 // destructor deletes it if commit() did not succeed.
 class OutputFile {
 public:
+	// With keep, the file is destination's name with ".weld-partial" added, opened as it is when it is there, and
+	// kept when it is not committed.
 	static std::expected<OutputFile, Error> create(const std::filesystem::path &destination, bool overwrite,
-						       bool flush) noexcept;
+						       bool flush, bool keep = false) noexcept;
 
 	OutputFile(const OutputFile &) = delete;
 	OutputFile(OutputFile &&other) noexcept;
@@ -93,6 +95,8 @@ public:
 	std::expected<void, Error> commit() noexcept;
 	// "cannot write <path>: <system message>" after a failed write.
 	Error error() const noexcept;
+	// Whether a kept file held bytes when it was opened. A write empties it first; map keeps what fits.
+	bool resumed() const noexcept { return resumed_; }
 
 private:
 	OutputFile(std::intptr_t handle, std::filesystem::path temporary, std::filesystem::path destination,
@@ -103,6 +107,8 @@ private:
 	std::filesystem::path destination_;
 	bool overwrite_;
 	bool flush_;
+	bool keep_ = false;
+	bool resumed_ = false;
 	std::error_code error_;
 	std::span<std::byte> mapped_;
 };

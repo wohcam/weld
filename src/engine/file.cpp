@@ -168,7 +168,8 @@ std::expected<bool, Error> apply_side_by_side(InputFile &old_input, InputFile &p
 			std::expected<std::span<std::byte>, Error> room = o->file->map(size);
 			o->failed = !room;
 			return room;
-		}};
+		},
+		.reuse = output.resumed()};
 	std::expected<bool, Error> applied = apply_parallel(mapped ? mapped->bytes() : std::span<const std::byte>{},
 							    guard, patch, target, options, threads);
 	{
@@ -296,7 +297,7 @@ std::expected<void, Error> apply_file(const std::filesystem::path &old_file, con
 		return std::unexpected(std::move(patch_input.error()));
 	}
 	std::expected<detail::OutputFile, Error> output =
-		detail::OutputFile::create(new_file, file_options.overwrite, file_options.flush);
+		detail::OutputFile::create(new_file, file_options.overwrite, file_options.flush, file_options.resume);
 	if (!output) {
 		return std::unexpected(std::move(output.error()));
 	}

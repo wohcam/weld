@@ -363,6 +363,8 @@ OutputFile::OutputFile(OutputFile &&other) noexcept
 	  destination_(std::move(other.destination_)),
 	  overwrite_(other.overwrite_),
 	  flush_(other.flush_),
+	  keep_(other.keep_),
+	  resumed_(other.resumed_),
 	  error_(other.error_),
 	  mapped_(std::exchange(other.mapped_, {}))
 {
@@ -375,19 +377,32 @@ OutputFile::~OutputFile()
 	if (handle_ != kInvalid) {
 		close(native(handle_));
 	}
-	if (!temporary_.empty()) {
+	if (!temporary_.empty() && !keep_) {
 		unlink(temporary_.c_str());
 	}
 }
 
 std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path &destination, bool overwrite,
-						    bool flush) noexcept
+						    bool flush, bool keep) noexcept
 {
 	try {
 		std::error_code error;
 		if (!overwrite && std::filesystem::exists(destination, error)) {
 			return std::unexpected(
 				make_error(ErrorCode::kExists, 0, destination.string() + " already exists"));
+		}
+		if (keep) {
+			std::filesystem::path kept = destination;
+			kept += ".weld-partial";
+			const int file = ::open(kept.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+			if (file < 0) {
+				return std::unexpected(system_error("cannot open", kept, last_error()));
+			}
+			struct stat status{};
+			OutputFile output(file, std::move(kept), destination, overwrite, flush);
+			output.keep_ = true;
+			output.resumed_ = fstat(file, &status) == 0 && status.st_size > 0;
+			return output;
 		}
 		const std::string stem = destination.filename().string() + ".weld-" + std::to_string(getpid());
 		for (int attempt = 0; attempt < 100; ++attempt) {
@@ -410,6 +425,13 @@ std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path 
 
 bool OutputFile::write(std::span<const std::byte> data) noexcept
 {
+	if (resumed_) {
+		if (ftruncate(native(handle_), 0) != 0) {
+			error_ = last_error();
+			return false;
+		}
+		resumed_ = false;
+	}
 	while (!data.empty()) {
 		const ssize_t written = ::write(native(handle_), data.data(), std::min(data.size(), kMaxIo));
 		if (written < 0 && errno == EINTR) {
@@ -427,6 +449,10 @@ bool OutputFile::write(std::span<const std::byte> data) noexcept
 // The blocks are allocated first, so a full disk fails here rather than as a fault on a write through the mapping.
 std::expected<std::span<std::byte>, Error> OutputFile::map(std::uint64_t size) noexcept
 {
+	if (resumed_ && ftruncate(native(handle_), static_cast<off_t>(size)) != 0) {
+		error_ = last_error();
+		return std::unexpected(error());
+	}
 #ifdef __linux__
 	int result = posix_fallocate(native(handle_), 0, static_cast<off_t>(size));
 	if (result == EOPNOTSUPP || result == EINVAL) {

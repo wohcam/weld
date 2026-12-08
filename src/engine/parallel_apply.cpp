@@ -325,6 +325,7 @@ public:
 			return std::unexpected(std::move(made.error()));
 		}
 		out_ = *made;
+		reuse_ = target.reuse && header_.chunk_hashes();
 		return rebuild(workers);
 	}
 
@@ -540,6 +541,10 @@ private:
 		if (failed_.load(std::memory_order_relaxed)) {
 			return;
 		}
+		if (reuse_ && chunk_hash(c, chunk_bytes(c)) == plan_.chunks[c].hash) {
+			hash_leaves(c);
+			return;
+		}
 		const std::optional<std::array<std::span<const std::byte>, kSections>> parts = chunk_parts(c);
 		if (!parts) {
 			return;
@@ -565,8 +570,7 @@ private:
 			return invalid(offset, wrong);
 		}
 		Runs runs(runs_bytes);
-		const std::span<std::byte> target = out_.subspan(static_cast<std::size_t>(c * header_.chunk_size),
-								 static_cast<std::size_t>(length));
+		const std::span<std::byte> target = chunk_bytes(c);
 		struct Job {
 			const Applier *self = nullptr;
 			std::span<const std::byte> control;
@@ -607,17 +611,30 @@ private:
 			return make_error(ErrorCode::kNewMismatch, offset,
 					  "a chunk of the new file does not match its hash in the patch");
 		}
+		hash_leaves(c);
+		return std::nullopt;
+	}
+
+	std::span<std::byte> chunk_bytes(std::size_t c) const noexcept
+	{
+		return out_.subspan(static_cast<std::size_t>(c * header_.chunk_size),
+				    static_cast<std::size_t>(header_.chunk_length(c)));
+	}
+
+	// Hashes the leaves of the new file that end in chunk c, which is complete.
+	void hash_leaves(std::size_t c) noexcept
+	{
 		const std::uint64_t start = c * header_.chunk_size;
+		const std::uint64_t end = start + header_.chunk_length(c);
 		for (std::uint64_t i = (start + kLeafSize - 1) / kLeafSize; i < new_leaves_.size(); ++i) {
 			const std::uint64_t leaf_end = std::min<std::uint64_t>((i + 1) * kLeafSize, header_.new_size);
-			if (leaf_end > start + length) {
+			if (leaf_end > end) {
 				break;
 			}
 			const auto at = static_cast<std::size_t>(i * kLeafSize);
 			new_leaves_[i] = leaf_digest(i, out_.subspan(at, static_cast<std::size_t>(leaf_end) - at));
 			new_leaf_done_[i] = 1;
 		}
-		return std::nullopt;
 	}
 
 	std::expected<void, Error> predict_old(Workers &workers, Overlay &overlay)
@@ -716,6 +733,7 @@ private:
 	std::optional<Error> old_error_;
 	std::atomic<bool> failed_{false};
 	std::atomic<bool> cancelled_{false};
+	bool reuse_ = false;
 	std::vector<std::size_t> coded_frames_;
 	// How many of coded_frames_, from the first, decode on threads of their own. They join before the members they
 	// use go.

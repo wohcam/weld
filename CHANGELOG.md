@@ -85,6 +85,8 @@
 - `weld::verify`, `verify_file` and `weld verify` check a patch without its old file: the header,
   the index, every frame and each chunk's sections. Given the old file, `verify_file` and
   `weld verify --old` also rebuild the new file without keeping it.
+- `FileOptions::resume` and `weld apply --resume` keep an unfinished new file as
+  `<new>.weld-partial`, and a later apply keeps those of its chunks that match their hashes.
 - `diff` compresses in zstd jobs of 512 KiB, or a quarter of the window when that is larger, on up
   to eight workers, so compression no longer runs on one core for bodies under 4 MiB.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with

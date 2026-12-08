@@ -38,6 +38,7 @@ Options:
   --memory MIB      memory budget or limit in MiB, 0 for default (default 0)
   --no-exe          diff codes executables the general way only
   --no-map-old      apply reads old without a memory mapping (Linux only)
+  --resume          apply keeps an unfinished new file as <new>.weld-partial and goes on from it
   --old PATH        verify also rebuilds the new file from this old file, keeping nothing
   --version         print the version
   --help            print this help
@@ -120,6 +121,8 @@ int run(std::span<char *> argv)
 			arguments.file.overwrite = true;
 		} else if (argument == "--no-map-old") {
 			arguments.file.map_old = false;
+		} else if (argument == "--resume") {
+			arguments.file.resume = true;
 		} else if (argument == "--no-exe") {
 			arguments.diff.executable_aware = false;
 		} else if (argument == "--level" || argument == "--window-log" || argument == "--threads") {
