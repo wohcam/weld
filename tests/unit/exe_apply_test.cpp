@@ -281,7 +281,7 @@ TEST(ExeApply, UnknownRulesOrFlagsAreUnsupported)
 	EXPECT_EQ(apply_everywhere(pair.old_data, with_header(pair.patch, header), pair.new_data),
 		  ErrorCode::kUnsupported);
 	header = header_of(pair.patch);
-	header.flags |= 2;
+	header.flags |= 4;
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
 }
 

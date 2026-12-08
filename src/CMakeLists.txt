@@ -32,14 +32,8 @@ add_library(weld STATIC
 	engine/file.cpp)
 add_library(weld::weld ALIAS weld)
 target_include_directories(weld PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-set_property(SOURCE core/hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
-	target_sources(weld PRIVATE core/hash_avx2.cpp)
 	set_property(SOURCE core/cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_CPU_X86_64=1)
-	set_property(SOURCE core/hash.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_HASH_AVX2=1)
-	set_property(SOURCE core/hash_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS XXH_INLINE_ALL)
-	set_property(SOURCE core/hash_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS
-		$<IF:$<STREQUAL:${CMAKE_CXX_COMPILER_FRONTEND_VARIANT},MSVC>,/arch:AVX2,-mavx2>)
 	# MSVC emits BMI2 instructions only under /arch:AVX2, so its build of zstd also needs AVX2 and FMA. The second
 	# build is the default wherever the CPU runs it: vcpkg's zstd checks for BMI2 with CPUID each time a stream
 	# starts, which under a hypervisor costs about as much as applying a small patch.
@@ -72,7 +66,7 @@ target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/inc
 	"${PROJECT_SOURCE_DIR}/include/weld/version.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/weld.hpp")
 target_compile_features(weld PUBLIC cxx_std_23 PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,cxx_std_23,cxx_std_26>)
-target_compile_definitions(weld PRIVATE WELD_VERSION="${PROJECT_VERSION}" XXH_STATIC_LINKING_ONLY ZSTD_STATIC_LINKING_ONLY)
+target_compile_definitions(weld PRIVATE WELD_VERSION="${PROJECT_VERSION}" ZSTD_STATIC_LINKING_ONLY)
 if(WIN32)
 	target_compile_definitions(weld PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
@@ -81,11 +75,6 @@ target_link_libraries(weld PRIVATE BLAKE3::blake3 liblzma::liblzma lz4::lz4 xxHa
 weld_target_defaults(weld)
 if(WELD_IPO_ENABLED)
 	set_property(TARGET weld PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
-	if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
-		# Keep AVX2 codegen isolated to hash_avx2.cpp so LTO cannot hoist AVX2 instructions into baseline code.
-		set_property(SOURCE core/hash_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS
-			$<IF:$<CXX_COMPILER_ID:MSVC>,/GL-,-fno-lto>)
-	endif()
 endif()
 
 if(WELD_BUILD_MODULE)

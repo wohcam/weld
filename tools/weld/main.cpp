@@ -64,7 +64,7 @@ bool parse_int(std::string_view text, int &value)
 	return error == std::errc{} && end == text.data() + text.size();
 }
 
-std::string hex(const weld::Hash &hash)
+std::string hex(std::span<const std::byte> hash)
 {
 	std::string text;
 	for (const std::byte b : hash) {
@@ -81,9 +81,9 @@ int info(const std::string &path)
 	}
 	std::println("version           {}", info->version);
 	std::println("old size          {}", info->old_size);
-	std::println("old XXH3-128      {}", hex(info->old_hash));
+	std::println("old BLAKE3-{}    {}", info->hash_size * 8, hex(std::span(info->old_hash).first(info->hash_size)));
 	std::println("new size          {}", info->new_size);
-	std::println("new XXH3-128      {}", hex(info->new_hash));
+	std::println("new BLAKE3-{}    {}", info->hash_size * 8, hex(std::span(info->new_hash).first(info->hash_size)));
 	std::println("apply memory      {}", info->memory);
 	std::println("executable-aware  {}", info->executable_aware ? "yes" : "no");
 	if (info->executable_aware) {

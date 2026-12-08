@@ -8,15 +8,34 @@ import std;
 #else
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #endif
 
 namespace weld::detail {
 
-// Whether XXH3 runs its AVX2 build, which the CPU decides at run time. Both builds give the same hashes.
-bool hash_uses_avx2() noexcept;
+class Workers;
 
-// Streaming XXH3-128.
+// A file is hashed in leaves of this many bytes.
+inline constexpr std::size_t kLeafSize = std::size_t{1} << 20;
+
+// The digest of the leaf at index: BLAKE3 keyed for leaves over the index as 8 little-endian bytes and the leaf.
+Hash leaf_digest(std::uint64_t index, std::span<const std::byte> leaf) noexcept;
+
+// Folds the digests of a file's leaves, pushed in order, into the file's hash.
+class HashTree {
+public:
+	void push(const Hash &leaf) noexcept;
+	// The hash of a file of total bytes whose leaves were all pushed.
+	Hash root(std::uint64_t total) const noexcept;
+
+private:
+	static constexpr std::size_t kMaxDepth = 64;
+	std::array<Hash, kMaxDepth> subtrees_{};
+	std::uint64_t mask_ = 0;
+};
+
+// The hash of a file given front to back in pieces of any size.
 class Hasher {
 public:
 	Hasher() noexcept;
@@ -24,11 +43,16 @@ public:
 	Hash digest() const noexcept;
 
 private:
-	alignas(64) std::array<std::byte, 640> state_{};
+	void start_leaf() noexcept;
+
+	alignas(64) std::array<std::byte, 1984> leaf_{};
+	HashTree tree_;
+	std::uint64_t leaf_index_ = 0;
+	std::size_t leaf_fill_ = 0;
+	std::uint64_t total_ = 0;
 };
 
-Hash hash_of(std::span<const std::byte> data) noexcept;
-// hash_of through the build for any x86-64 CPU, whatever the CPU has.
-Hash hash_of_portable(std::span<const std::byte> data) noexcept;
+// The hash of data, its leaves hashed on workers when there are any and more than one leaf.
+Hash hash_of(std::span<const std::byte> data, Workers *workers = nullptr);
 
 } // namespace weld::detail

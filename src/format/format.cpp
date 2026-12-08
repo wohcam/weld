@@ -101,8 +101,9 @@ std::vector<std::byte> encode_header(const Header &header)
 	put_uleb(out, header.flags);
 	put_uleb(out, header.old_size);
 	put_uleb(out, header.new_size);
-	out.insert(out.end(), header.old_hash.begin(), header.old_hash.end());
-	out.insert(out.end(), header.new_hash.begin(), header.new_hash.end());
+	const auto stated = static_cast<std::ptrdiff_t>(header.hash_size());
+	out.insert(out.end(), header.old_hash.begin(), header.old_hash.begin() + stated);
+	out.insert(out.end(), header.new_hash.begin(), header.new_hash.begin() + stated);
 	put_uleb(out, header.window_log);
 	put_uleb(out, header.chunk_size);
 	put_uleb(out, header.control_size);
@@ -140,7 +141,7 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 		return read.has_value();
 	};
 	const auto hash = [&](Hash &value) {
-		for (std::byte &byte : value) {
+		for (std::byte &byte : std::span(value).first(header.hash_size())) {
 			const std::optional<std::byte> read = input.next();
 			if (!read) {
 				return false;
@@ -158,7 +159,7 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 	if (!field(header.flags)) {
 		return std::unexpected(input_error(input, "the patch header has a bad flags field"));
 	}
-	if ((header.flags & ~kExecutableAware) != 0) {
+	if ((header.flags & ~(kExecutableAware | kCompactHashes)) != 0) {
 		return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(), "unknown patch flags"));
 	}
 	if (!field(header.old_size) || !field(header.new_size) || !hash(header.old_hash) || !hash(header.new_hash) ||
@@ -247,6 +248,7 @@ PatchInfo patch_info(const Header &header) noexcept
 	info.new_size = header.new_size;
 	info.old_hash = header.old_hash;
 	info.new_hash = header.new_hash;
+	info.hash_size = static_cast<std::uint32_t>(header.hash_size());
 	info.memory = memory_needed(header);
 	info.executable_aware = header.executable_aware();
 	if (info.executable_aware) {

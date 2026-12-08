@@ -928,7 +928,8 @@ public:
 			if (!decoded) {
 				return decoded;
 			}
-			if ((behind_ != nullptr ? behind_->digest() : hasher_.digest()) != header_.new_hash) {
+			if (!header_.matches(header_.new_hash,
+					     behind_ != nullptr ? behind_->digest() : hasher_.digest())) {
 				return std::unexpected(make_error(ErrorCode::kNewMismatch, body_.offset(),
 								  "the new file's hash does not match the patch"));
 			}
@@ -961,7 +962,7 @@ private:
 				   !result) {
 				return result;
 			}
-			if (verify_old_ && old_hasher_.digest() != header_.old_hash) {
+			if (verify_old_ && !header_.matches(header_.old_hash, old_hasher_.digest())) {
 				return std::unexpected(make_error(ErrorCode::kOldMismatch, body_.offset(),
 								  "the old file's hash does not match the patch"));
 			}

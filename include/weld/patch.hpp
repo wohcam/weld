@@ -20,8 +20,9 @@ import std;
 
 namespace weld {
 
-// XXH3-128 in its canonical (big-endian) byte order.
-WELD_EXPORT using Hash = std::array<std::byte, 16>;
+// A file's BLAKE3 hash as the patch format defines it. A compact patch states only its first 16 bytes, and the rest
+// are zero in what inspect reports.
+WELD_EXPORT using Hash = std::array<std::byte, 32>;
 
 // What an executable-aware patch reads old as.
 WELD_EXPORT enum class ExecutableFormat : std::uint8_t { kNone, kPe, kElf };
@@ -32,6 +33,8 @@ WELD_EXPORT struct PatchInfo {
 	std::uint64_t new_size = 0;
 	Hash old_hash{};
 	Hash new_hash{};
+	// Bytes of each hash the patch states: 32, or 16 for a compact patch.
+	std::uint32_t hash_size = 0;
 	// Heap bytes apply allocates for this patch.
 	std::uint64_t memory = 0;
 	bool executable_aware = false;

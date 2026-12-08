@@ -545,7 +545,12 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 		map_frame = std::move(*compressed);
 		header.window_log = std::max(header.window_log, map_window_log);
 	}
+	header.flags |= kCompactHashes;
 	std::vector<std::byte> patch = encode_header(header);
+	if (patch.size() + map_frame.size() + frame->size() >= kCompactPatch) {
+		header.flags &= ~kCompactHashes;
+		patch = encode_header(header);
+	}
 	patch.insert(patch.end(), map_frame.begin(), map_frame.end());
 	patch.insert(patch.end(), frame->begin(), frame->end());
 	return patch;

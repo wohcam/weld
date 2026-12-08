@@ -11,6 +11,7 @@
 #if WELD_IMPORT_STD
 import std;
 #else
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -43,6 +44,11 @@ inline constexpr std::size_t kHeaderBufferSize = 256;
 
 // flags bit 0: the patch is executable-aware and its header ends with the exe group.
 inline constexpr std::uint64_t kExecutableAware = 1;
+// flags bit 1: the patch states the first kCompactHashSize bytes of each hash, which it does when it is smaller than
+// kCompactPatch bytes that way.
+inline constexpr std::uint64_t kCompactHashes = 2;
+inline constexpr std::size_t kCompactHashSize = 16;
+inline constexpr std::uint64_t kCompactPatch = 4096;
 inline constexpr std::uint64_t kExeRules = 1;
 // A map block is two LEB128 values.
 inline constexpr std::uint64_t kMinMapBlock = 2;
@@ -78,6 +84,16 @@ struct Header {
 	ExeGroup exe;
 
 	bool executable_aware() const noexcept { return (flags & kExecutableAware) != 0; }
+	std::size_t hash_size() const noexcept
+	{
+		return (flags & kCompactHashes) != 0 ? kCompactHashSize : Hash{}.size();
+	}
+	// Whether a hash the applier worked out is the one the header states.
+	bool matches(const Hash &stated, const Hash &computed) const noexcept
+	{
+		return std::equal(stated.begin(), stated.begin() + static_cast<std::ptrdiff_t>(hash_size()),
+				  computed.begin());
+	}
 };
 
 // The patch read front to back through a buffer.

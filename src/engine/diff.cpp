@@ -321,8 +321,8 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 	Hash old_hash{};
 	Hash new_hash{};
 	{
-		old_hash = hash_of(old_data);
-		new_hash = hash_of(new_data);
+		old_hash = hash_of(old_data, &workers);
+		new_hash = hash_of(new_data, &workers);
 	}
 	const ExeEncoding exe{.group = predicted->group, .map = predicted->map_bytes, .old_hash = old_hash};
 	std::expected<std::vector<std::byte>, Error> patch = finish_patch(std::move(prepared), old_data.size(),
@@ -389,8 +389,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	Hash old_hash{};
 	Hash new_hash{};
 	{
-		old_hash = hash_of(old_data);
-		new_hash = hash_of(new_data);
+		old_hash = hash_of(old_data, &workers);
+		new_hash = hash_of(new_data, &workers);
 	}
 
 	const auto compress_c0 = [&](std::uint64_t extra_held) -> std::expected<std::vector<std::byte>, Error> {

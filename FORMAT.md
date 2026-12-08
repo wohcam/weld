@@ -21,8 +21,14 @@ offsets; the new file is written strictly in order.
   encoding.
 - **sleb**: a signed 64-bit integer stored as the uleb of its zigzag form,
   `(v << 1) ^ (v >> 63)` with an arithmetic shift: 0, -1, 1, -2, 2 ... become 0, 1, 2, 3, 4 ...
-- **hash**: XXH3-128 with seed 0, as 16 bytes in its canonical form (big-endian: the high 64 bits
-  first).
+- **hash**: a file's hash, built from BLAKE3 ([the BLAKE3 specification](https://github.com/BLAKE3-team/BLAKE3-specs))
+  in its key derivation mode with 32-byte outputs. `leaf(x)`, `node(x)` and `root(x)` are BLAKE3 of `x` with the
+  context strings `weld v1 blake3 leaf`, `weld v1 blake3 node` and `weld v1 blake3 root`, and `le64(v)` is `v` as 8
+  little-endian bytes. The file is cut into leaves of 2^20 bytes, the last one shorter; an empty file has one empty
+  leaf. Leaf `i` has the digest `leaf(le64(i) || bytes of leaf i)`. A file of one leaf hashes to that leaf's digest.
+  Otherwise its hash is `root(tree(all leaf digests) || le64(file size))`, where `tree` of one digest is that digest
+  and `tree` of n > 1 digests is `node(tree(first k) || tree(the rest))`, with k the largest power of two below n.
+  The patch states all 32 bytes of each hash, or the first 16 when flags bit 1 is set.
 - Byte values and the arithmetic on them are modulo 256. Nothing depends on the host's byte order
   or alignment.
 
@@ -40,11 +46,11 @@ body   = map_frame? frame
 |---|---|---|
 | `magic` | 4 bytes | `57 45 4C 44`, `WELD` in ASCII |
 | `version` | uleb | 1 |
-| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `runs_size`. All other bits are reserved |
+| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `runs_size`. Bit 1 (value 2): the hashes are 16 bytes instead of 32. All other bits are reserved |
 | `old_size` | uleb | Size of the old file in bytes |
 | `new_size` | uleb | Size of the new file in bytes |
-| `old_hash` | hash | Hash of the old file |
-| `new_hash` | hash | Hash of the new file |
+| `old_hash` | 32 or 16 bytes | Hash of the old file |
+| `new_hash` | 32 or 16 bytes | Hash of the new file |
 | `window_log` | uleb | 10 to 31; the zstd frame's window size is at most `2^window_log` bytes |
 | `chunk_size` | uleb | No chunk produces more new bytes than this. 0 exactly when `new_size` is 0, and never more than `new_size` |
 | `control_size` | uleb | No chunk has more `control` bytes than this |
@@ -60,8 +66,8 @@ An applier reads `magic`, `version` and `flags` first, and `exe_rules` before th
 A different `magic` makes the patch invalid; a `version`, `flags` or `exe_rules` value it does not
 know makes it unsupported. Either way it stops there.
 
-`inspect` and `weld info` report the wire version, old and new sizes and hashes, the computed apply
-memory bound and whether bit 0 is set. For executable-aware patches they also report `exe_rules`,
+`inspect` and `weld info` report the wire version, old and new sizes and hashes as far as the patch
+states them, the computed apply memory bound and whether bit 0 is set. For executable-aware patches they also report `exe_rules`,
 old's format, `map_blocks` and `overlay_fields`. Inspection reads the header. Applying the patch
 validates the body and checks the reconstructed bytes.
 
@@ -145,7 +151,7 @@ a chunk, cursors start at the first run, the first byte of `others` and the firs
 3. Write the next `literal_length` bytes of `literals`.
 
 After the last chunk the bytes written are the new file: exactly `new_size` of them, and their
-hash must equal `new_hash`.
+hash must equal `new_hash` in the bytes the patch states.
 
 ## Checks
 
@@ -184,9 +190,9 @@ patch that needs more than `ApplyOptions::memory_limit` (or a safe share of phys
 ## What weld writes
 
 weld's differ cuts the new file into chunks of 8 MiB, and its runs leave single zero bytes among
-`others`. When old and new are executables of one format and the general patch is at least a
-thousandth of new, it also writes two executable-aware patches and keeps the smallest of the three,
-the earlier on a tie. Each map comes from votes: in each copy of the patch before it, a reference
+`others`. It states 16-byte hashes when the patch is under 4096 bytes that way. When old and new
+are executables of one format and the general patch is at least a thousandth of new, it also
+writes two executable-aware patches and keeps the smallest of the three, the earlier on a tie. Each map comes from votes: in each copy of the patch before it, a reference
 field of old and the bytes at the same place in new name an old and a new target; each old target
 moves to the new target named most often, targets in a row that move alike form a block, and a
 block named fewer than twice is left out. None of this is part of the format: an applier accepts

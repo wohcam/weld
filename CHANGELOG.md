@@ -77,8 +77,8 @@
 - `apply` on spans reserves its result before it writes it, up to the size of the old file and the
   patch, instead of growing it as it goes.
 - On Linux the `weld` tool links libstdc++ and libgcc statically, which halves its start.
-- The XXH3-128 hashes of the old and new files run xxHash's AVX2 code where the CPU and the
-  system support it, chosen at run time; the hashes are the same either way.
+- The old and new files' hashes are BLAKE3 hashes built as a tree over 1 MiB leaves, so that diff
+  works them out on all its threads. A patch under 4 KiB states the first 16 of their 32 bytes.
 - `diff` compresses in zstd jobs of 512 KiB, or a quarter of the window when that is larger, on up
   to eight workers, so compression no longer runs on one core for bodies under 4 MiB.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with
