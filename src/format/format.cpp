@@ -143,7 +143,7 @@ std::vector<std::byte> encode_header(const Header &header)
 	put_uleb(out, header.window_log);
 	put_uleb(out, header.chunk_size);
 	put_uleb(out, header.control_size);
-	put_uleb(out, header.runs_size);
+	put_uleb(out, header.group_size);
 	if (header.executable_aware()) {
 		for (const std::uint64_t value :
 		     {header.exe.rules, header.exe.format, header.exe.map_size, header.exe.map_blocks,
@@ -155,23 +155,27 @@ std::vector<std::byte> encode_header(const Header &header)
 	return out;
 }
 
-void encode_index(std::span<const FrameEntry> frames, std::span<const ChunkEntry> chunks, bool hashes,
+void encode_index(std::span<const GroupEntry> groups, std::span<const ChunkEntry> chunks, bool hashes,
 		  std::vector<std::byte> &out)
 {
-	put_uleb(out, frames.size());
-	for (const FrameEntry &entry : frames) {
-		put_frame(out, entry.frame);
-		put_uleb(out, entry.chunks);
+	put_uleb(out, groups.size());
+	for (const GroupEntry &group : groups) {
+		put_uleb(out, group.chunks);
+		for (const Frame &frame : group.frames) {
+			put_frame(out, frame);
+		}
 	}
-	for (const ChunkEntry &entry : chunks) {
-		put_uleb(out, entry.content);
+	for (const ChunkEntry &chunk : chunks) {
+		for (const std::uint64_t size : chunk.sizes) {
+			put_uleb(out, size);
+		}
 		if (hashes) {
-			out.insert(out.end(), entry.hash.begin(), entry.hash.end());
+			out.insert(out.end(), chunk.hash.begin(), chunk.hash.end());
 		}
 	}
 }
 
-std::expected<std::size_t, Error> decode_index(PatchInput &input, const Header &header, std::span<FrameEntry> frames,
+std::expected<std::size_t, Error> decode_index(PatchInput &input, const Header &header, std::span<GroupEntry> groups,
 					       std::span<ChunkEntry> chunks) noexcept
 {
 	const auto next = [&] {
@@ -181,40 +185,45 @@ std::expected<std::size_t, Error> decode_index(PatchInput &input, const Header &
 		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(), what));
 	};
 	const std::uint64_t chunk_count = header.chunk_count();
-	const std::optional<std::uint64_t> frame_count = get_uleb(next);
-	if (!frame_count) {
+	const std::optional<std::uint64_t> group_count = get_uleb(next);
+	if (!group_count) {
 		return std::unexpected(input_error(input, "the index is malformed"));
 	}
-	if (*frame_count > chunk_count || (*frame_count == 0) != (chunk_count == 0)) {
-		return malformed("the index has a bad number of frames");
+	if (*group_count > chunk_count || (*group_count == 0) != (chunk_count == 0)) {
+		return malformed("the index has a bad number of groups");
 	}
 	std::uint64_t held = 0;
-	for (FrameEntry &entry : frames.first(static_cast<std::size_t>(*frame_count))) {
-		std::expected<Frame, Error> frame = get_frame(input);
-		if (!frame) {
-			return std::unexpected(std::move(frame.error()));
-		}
+	for (GroupEntry &group : groups.first(static_cast<std::size_t>(*group_count))) {
 		const std::optional<std::uint64_t> count = get_uleb(next);
 		if (!count) {
 			return std::unexpected(input_error(input, "the index is malformed"));
 		}
 		if (*count == 0 || *count > chunk_count - held) {
-			return malformed("a frame holds a bad number of chunks");
+			return malformed("a group holds a bad number of chunks");
 		}
-		entry = {.frame = *frame, .chunks = *count};
+		group.chunks = *count;
 		held += *count;
+		for (Frame &frame : group.frames) {
+			std::expected<Frame, Error> read = get_frame(input);
+			if (!read) {
+				return std::unexpected(std::move(read.error()));
+			}
+			frame = *read;
+		}
 	}
 	if (held != chunk_count) {
-		return malformed("the frames do not hold every chunk");
+		return malformed("the groups do not hold every chunk");
 	}
-	for (ChunkEntry &entry : chunks.first(static_cast<std::size_t>(chunk_count))) {
-		const std::optional<std::uint64_t> content = get_uleb(next);
-		if (!content) {
-			return std::unexpected(input_error(input, "the index is malformed"));
+	for (ChunkEntry &chunk : chunks.first(static_cast<std::size_t>(chunk_count))) {
+		for (std::uint64_t &size : chunk.sizes) {
+			const std::optional<std::uint64_t> read = get_uleb(next);
+			if (!read) {
+				return std::unexpected(input_error(input, "the index is malformed"));
+			}
+			size = *read;
 		}
-		entry.content = *content;
 		if (header.chunk_hashes()) {
-			for (std::byte &byte : entry.hash) {
+			for (std::byte &byte : chunk.hash) {
 				const std::optional<std::byte> read = input.next();
 				if (!read) {
 					return std::unexpected(input_error(input, "the patch ends inside its index"));
@@ -224,16 +233,39 @@ std::expected<std::size_t, Error> decode_index(PatchInput &input, const Header &
 		}
 	}
 	std::size_t chunk = 0;
-	for (const FrameEntry &entry : frames.first(static_cast<std::size_t>(*frame_count))) {
-		std::uint64_t content = 0;
-		for (std::uint64_t i = 0; i < entry.chunks; ++i, ++chunk) {
-			content = saturating_add(content, chunks[chunk].content);
+	for (const GroupEntry &group : groups.first(static_cast<std::size_t>(*group_count))) {
+		Sections sections{};
+		for (std::uint64_t i = 0; i < group.chunks; ++i, ++chunk) {
+			for (std::size_t s = 0; s < kSections; ++s) {
+				sections[s] = saturating_add(sections[s], chunks[chunk].sizes[s]);
+			}
 		}
-		if (entry.frame.codec == Codec::kRaw && content != entry.frame.size) {
-			return malformed("a stored frame's size is not that of its chunks");
+		std::uint64_t content = 0;
+		for (std::size_t s = 0; s < kSections; ++s) {
+			content = saturating_add(content, sections[s]);
+			if (group.frames[s].codec == Codec::kRaw && sections[s] != group.frames[s].size) {
+				return malformed("a stored frame's size is not that of its sections");
+			}
+		}
+		if (content > header.group_size) {
+			return malformed("a group holds more than the header allows");
 		}
 	}
-	return static_cast<std::size_t>(*frame_count);
+	return static_cast<std::size_t>(*group_count);
+}
+
+std::vector<Sections> group_sections(std::span<const GroupEntry> groups, std::span<const ChunkEntry> chunks)
+{
+	std::vector<Sections> out(groups.size());
+	std::size_t chunk = 0;
+	for (std::size_t g = 0; g < groups.size(); ++g) {
+		for (std::uint64_t i = 0; i < groups[g].chunks; ++i, ++chunk) {
+			for (std::size_t s = 0; s < kSections; ++s) {
+				out[g][s] += chunks[chunk].sizes[s];
+			}
+		}
+	}
+	return out;
 }
 
 std::expected<Header, Error> decode_header(PatchInput &input) noexcept
@@ -282,7 +314,7 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 	}
 	if (!field(header.old_size) || !field(header.new_size) || !hash(header.old_hash) || !hash(header.new_hash) ||
 	    !field(header.window_log) || !field(header.chunk_size) || !field(header.control_size) ||
-	    !field(header.runs_size)) {
+	    !field(header.group_size)) {
 		return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
 	}
 	if (header.window_log < kMinWindowLog || header.window_log > kMaxWindowLog) {
@@ -334,9 +366,7 @@ std::uint64_t memory_needed(const Header &header) noexcept
 	constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
 	const std::uint64_t jobs = (header.control_size / kMinControlEntry) + 1;
 	std::uint64_t total = zstd_stream_size(std::size_t{1} << header.window_log);
-	total = saturating_add(total, header.chunk_size);
-	total = saturating_add(total, header.control_size);
-	total = saturating_add(total, header.runs_size);
+	total = saturating_add(total, header.group_size);
 	total = saturating_add(total, header.chunk_size);
 	total = saturating_add(total, jobs > kMax / kJobBytes ? kMax : jobs * kJobBytes);
 	total = saturating_add(total, kPatchBufferSize);
@@ -355,8 +385,7 @@ std::uint64_t memory_needed(const Header &header) noexcept
 
 std::uint64_t finder_extra(const Header &header) noexcept
 {
-	const std::uint64_t borrowed =
-		saturating_add(saturating_add(header.chunk_size, header.chunk_size), kOldBufferSize);
+	const std::uint64_t borrowed = saturating_add(header.chunk_size, kOldBufferSize);
 	const std::uint64_t needed = saturating_add(taken_bytes(header.old_size), kFinderWindow);
 	return needed > borrowed ? needed - borrowed : 0;
 }

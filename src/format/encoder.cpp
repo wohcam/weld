@@ -13,6 +13,7 @@
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -204,10 +205,9 @@ public:
 		release(literals_);
 	}
 
-	std::vector<std::byte> &body() { return body_; }
-	std::vector<std::size_t> &chunk_ends() { return chunk_ends_; }
+	std::array<std::vector<std::byte>, kSections> &sections() { return sections_; }
+	std::vector<Sections> &chunk_sizes() { return chunk_sizes_; }
 	std::uint64_t max_control() const { return max_control_; }
-	std::uint64_t max_runs() const { return max_runs_; }
 
 private:
 	void start_entry(std::int64_t delta)
@@ -246,15 +246,15 @@ private:
 		runs_.clear();
 		others_.clear();
 		split_zero_runs(pairs_, runs_, others_);
-		put_uleb(body_, control_.size());
-		put_uleb(body_, runs_.size());
-		put_uleb(body_, others_.size());
-		for (const std::vector<std::byte> *section : {&control_, &runs_, &others_, &literals_}) {
-			body_.insert(body_.end(), section->begin(), section->end());
+		const std::array<const std::vector<std::byte> *, kSections> parts{&control_, &runs_, &others_,
+										  &literals_};
+		Sections sizes{};
+		for (std::size_t s = 0; s < kSections; ++s) {
+			sections_[s].insert(sections_[s].end(), parts[s]->begin(), parts[s]->end());
+			sizes[s] = parts[s]->size();
 		}
-		chunk_ends_.push_back(body_.size());
+		chunk_sizes_.push_back(sizes);
 		max_control_ = std::max<std::uint64_t>(max_control_, control_.size());
-		max_runs_ = std::max<std::uint64_t>(max_runs_, runs_.size());
 		control_.clear();
 		pairs_.clear();
 		literals_.clear();
@@ -265,8 +265,8 @@ private:
 	std::span<const std::byte> old_;
 	std::span<const std::byte> new_;
 	std::uint64_t chunk_size_;
-	std::vector<std::byte> body_;
-	std::vector<std::size_t> chunk_ends_;
+	std::array<std::vector<std::byte>, kSections> sections_;
+	std::vector<Sections> chunk_sizes_;
 	std::vector<std::byte> control_;
 	std::vector<DifferencePair> pairs_;
 	std::vector<std::byte> runs_;
@@ -279,7 +279,6 @@ private:
 	std::uint64_t literal_ = 0;
 	bool open_ = false;
 	std::uint64_t max_control_ = 0;
-	std::uint64_t max_runs_ = 0;
 };
 
 struct FreeCctx {
@@ -329,7 +328,7 @@ std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte>
 	frame.resize(result);
 
 	ZSTD_frameHeader header{};
-	if (ZSTD_getFrameHeader(&header, frame.data(), frame.size()) != 0) {
+	if (ZSTD_getFrameHeader_advanced(&header, frame.data(), frame.size(), ZSTD_f_zstd1_magicless) != 0) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "zstd wrote an unreadable frame"));
 	}
 	const std::uint64_t window = std::max<std::uint64_t>(header.windowSize, 1);
@@ -358,7 +357,7 @@ std::size_t configure(ZSTD_CCtx *context, const EncodeOptions &options, unsigned
 		result = ZSTD_CCtx_setParameter(context, ZSTD_c_windowLog, options.window_log);
 	}
 	if (ZSTD_isError(result) == 0) {
-		result = ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, 1);
+		result = ZSTD_CCtx_setParameter(context, ZSTD_c_format, ZSTD_f_zstd1_magicless);
 	}
 	if (ZSTD_isError(result) == 0) {
 		result = ZSTD_CCtx_setParameter(context, ZSTD_c_nbWorkers, static_cast<int>(workers));
@@ -429,19 +428,16 @@ PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const
 			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers)
 {
 	chunk_size = std::min<std::uint64_t>(chunk_size, new_data.size());
-	struct ChunkResult {
-		std::vector<std::byte> body;
-		std::uint64_t max_control = 0;
-		std::uint64_t max_runs = 0;
-	};
-	const auto result_of = [](BodyBuilder &builder) {
-		return ChunkResult{.body = std::move(builder.body()),
-				   .max_control = builder.max_control(),
-				   .max_runs = builder.max_runs(),
-		};
-	};
 	PreparedPatch out;
 	out.chunk_size = chunk_size;
+	const auto take = [&](BodyBuilder &builder) {
+		for (std::size_t s = 0; s < kSections; ++s) {
+			const std::vector<std::byte> &section = builder.sections()[s];
+			out.sections[s].insert(out.sections[s].end(), section.begin(), section.end());
+		}
+		out.chunks.insert(out.chunks.end(), builder.chunk_sizes().begin(), builder.chunk_sizes().end());
+		out.max_control = std::max(out.max_control, builder.max_control());
+	};
 	if (workers != nullptr && workers->count() > 1 && chunk_size > 0 && new_data.size() > chunk_size) {
 		// Every chunk starts at old position 0, so each is built on its own from the copies that reach it.
 		const auto num_chunks = static_cast<std::size_t>((new_data.size() + chunk_size - 1) / chunk_size);
@@ -455,11 +451,11 @@ PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const
 			}
 			first_copy[c] = idx;
 		}
-		std::vector<ChunkResult> results(num_chunks);
+		std::vector<std::optional<BodyBuilder>> builders(num_chunks);
 		workers->run(num_chunks, [&](std::size_t c) {
 			const std::uint64_t begin = static_cast<std::uint64_t>(c) * chunk_size;
 			const std::uint64_t end = std::min<std::uint64_t>(new_data.size(), begin + chunk_size);
-			BodyBuilder builder(old_data, new_data, chunk_size);
+			BodyBuilder &builder = builders[c].emplace(old_data, new_data, chunk_size);
 			std::uint64_t at = begin;
 			for (std::size_t k = first_copy[c]; k < copies.size() && copies[k].new_pos < end; ++k) {
 				const Copy &copy = copies[k];
@@ -483,20 +479,19 @@ PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const
 				builder.literal(at, end - at);
 			}
 			builder.finish();
-			results[c] = result_of(builder);
 		});
-		std::size_t total_body = 0;
-		for (const ChunkResult &r : results) {
-			total_body += r.body.size();
+		for (std::size_t s = 0; s < kSections; ++s) {
+			std::size_t total = 0;
+			for (std::optional<BodyBuilder> &builder : builders) {
+				// NOLINTNEXTLINE(bugprone-unchecked-optional-access): workers->run emplaced every builder.
+				total += builder->sections()[s].size();
+			}
+			out.sections[s].reserve(total);
 		}
-		out.body.reserve(total_body);
-		out.chunk_ends.reserve(num_chunks);
-		for (ChunkResult &r : results) {
-			out.body.insert(out.body.end(), r.body.begin(), r.body.end());
-			out.chunk_ends.push_back(out.body.size());
-			out.max_control = std::max(out.max_control, r.max_control);
-			out.max_runs = std::max(out.max_runs, r.max_runs);
-			release(r.body);
+		for (std::optional<BodyBuilder> &builder : builders) {
+			// NOLINTNEXTLINE(bugprone-unchecked-optional-access): workers->run emplaced every builder.
+			take(*builder);
+			builder.reset();
 		}
 		return out;
 	}
@@ -509,12 +504,38 @@ PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const
 	}
 	builder.literal(at, new_data.size() - at);
 	builder.finish();
-	out.chunk_ends = std::move(builder.chunk_ends());
-	ChunkResult result = result_of(builder);
-	out.body = std::move(result.body);
-	out.max_control = result.max_control;
-	out.max_runs = result.max_runs;
+	for (std::size_t s = 0; s < kSections; ++s) {
+		out.sections[s] = std::move(builder.sections()[s]);
+	}
+	out.chunks = std::move(builder.chunk_sizes());
+	out.max_control = builder.max_control();
 	return out;
+}
+
+std::uint64_t prepared_size(const PreparedPatch &prepared) noexcept
+{
+	std::uint64_t total = 0;
+	for (const std::vector<std::byte> &section : prepared.sections) {
+		total += section.size();
+	}
+	return total;
+}
+
+std::uint64_t prepared_capacity(const PreparedPatch &prepared) noexcept
+{
+	std::uint64_t total = prepared.chunks.capacity() * sizeof(Sections);
+	for (const std::vector<std::byte> &section : prepared.sections) {
+		total += section.capacity();
+	}
+	return total;
+}
+
+void release(PreparedPatch &prepared) noexcept
+{
+	for (std::vector<std::byte> &section : prepared.sections) {
+		release(section);
+	}
+	release(prepared.chunks);
 }
 
 std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared, std::uint64_t old_size,
@@ -529,62 +550,71 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 	header.new_hash = hashes.new_hash;
 	header.chunk_size = prepared.chunk_size;
 	header.control_size = prepared.max_control;
-	header.runs_size = prepared.max_runs;
-	const std::span<const std::byte> body = prepared.body;
-	std::vector<ChunkEntry> chunks(prepared.chunk_ends.size());
-	std::vector<FrameEntry> frames;
-	std::vector<std::size_t> frame_ends;
+	std::vector<ChunkEntry> chunks(prepared.chunks.size());
+	std::vector<GroupEntry> groups;
+	// Where each group's part of each section stream starts, with the end after the last group.
+	std::vector<Sections> starts{Sections{}};
 	{
-		std::size_t begin = 0;
-		std::uint64_t in_frame = 0;
-		std::uint64_t held = 0;
+		std::uint64_t in_group = 0;
+		Sections at{};
 		for (std::size_t c = 0; c < chunks.size(); ++c) {
-			const std::size_t end = prepared.chunk_ends[c];
-			chunks[c].content = end - begin;
+			chunks[c].sizes = prepared.chunks[c];
 			if (chunks.size() > 1) {
 				chunks[c].hash = hashes.chunks[c];
 			}
-			in_frame += end - begin;
-			++held;
-			begin = end;
-			if (in_frame >= options.frame_content || c + 1 == chunks.size()) {
-				frames.push_back({.frame = {}, .chunks = held});
-				frame_ends.push_back(end);
-				in_frame = 0;
-				held = 0;
+			if (groups.size() < starts.size()) {
+				groups.push_back({.chunks = 0, .frames = {}});
+			}
+			++groups.back().chunks;
+			for (std::size_t s = 0; s < kSections; ++s) {
+				at[s] += prepared.chunks[c][s];
+				in_group += prepared.chunks[c][s];
+			}
+			if (in_group >= options.group_content || c + 1 == chunks.size()) {
+				starts.push_back(at);
+				header.group_size = std::max(header.group_size, in_group);
+				in_group = 0;
 			}
 		}
 	}
-	const std::size_t count = frames.size();
+	const std::size_t count = groups.size() * kSections;
 	const auto content = [&](std::size_t f) {
-		const std::size_t begin = f == 0 ? 0 : frame_ends[f - 1];
-		return body.subspan(begin, frame_ends[f] - begin);
+		const std::size_t g = f / kSections;
+		const std::size_t s = f % kSections;
+		const auto begin = static_cast<std::size_t>(starts[g][s]);
+		return std::span<const std::byte>(prepared.sections[s])
+			.subspan(begin, static_cast<std::size_t>(starts[g + 1][s]) - begin);
 	};
 	std::vector<std::vector<std::byte>> compressed_frames(count);
 	std::vector<std::uint64_t> window_logs(count, kMinWindowLog);
 	std::vector<std::optional<Error>> failures(count);
 	// A frame that is no smaller than its content is replaced by the content as it is.
 	const auto code = [&](std::size_t f, const EncodeOptions &frame_options, std::uint64_t held) {
-		std::expected<std::vector<std::byte>, Error> frame =
+		Frame &frame = groups[f / kSections].frames[f % kSections];
+		if (content(f).empty()) {
+			frame = {.codec = Codec::kRaw, .size = 0};
+			return;
+		}
+		std::expected<std::vector<std::byte>, Error> compressed =
 			compress(content(f), frame_options, held, window_logs[f]);
-		if (!frame) {
-			failures[f] = std::move(frame.error());
-		} else if (frame->size() < content(f).size()) {
-			frames[f].frame = {.codec = Codec::kZstd, .size = frame->size()};
-			compressed_frames[f] = std::move(*frame);
+		if (!compressed) {
+			failures[f] = std::move(compressed.error());
+		} else if (compressed->size() < content(f).size()) {
+			frame = {.codec = Codec::kZstd, .size = compressed->size()};
+			compressed_frames[f] = std::move(*compressed);
 		} else {
-			frames[f].frame = {.codec = Codec::kRaw, .size = content(f).size()};
+			frame = {.codec = Codec::kRaw, .size = content(f).size()};
 		}
 	};
 	{
-		if (workers != nullptr && workers->count() > 1 && count > 1 && options.memory_budget == 0) {
+		if (workers != nullptr && workers->count() > 1 && options.memory_budget == 0) {
 			EncodeOptions shared = options;
 			shared.threads = std::max(1U, workers->count() / static_cast<unsigned>(std::min<std::size_t>(
 										 count, workers->count())));
 			workers->run(count, [&](std::size_t f) { code(f, shared, 0); });
 		} else {
 			for (std::size_t f = 0; f < count; ++f) {
-				code(f, options, options.held + prepared.body.capacity());
+				code(f, options, options.held + prepared_capacity(prepared));
 			}
 		}
 	}
@@ -592,7 +622,7 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 		if (std::optional<Error> &failure = failures[f]; failure) {
 			return std::unexpected(std::move(*failure));
 		}
-		if (frames[f].frame.codec == Codec::kZstd) {
+		if (groups[f / kSections].frames[f % kSections].codec == Codec::kZstd) {
 			header.window_log = std::max(header.window_log, window_logs[f]);
 		}
 	}
@@ -606,7 +636,7 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 			std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""));
 		{
 			compressed =
-				compress(exe->map, options, options.held + prepared.body.capacity(), map_window_log);
+				compress(exe->map, options, options.held + prepared_capacity(prepared), map_window_log);
 		}
 		if (!compressed) {
 			return compressed;
@@ -621,10 +651,12 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 		}
 	}
 	std::vector<std::byte> index;
-	encode_index(frames, chunks, false, index);
+	encode_index(groups, chunks, false, index);
 	std::uint64_t frames_size = 0;
-	for (const FrameEntry &entry : frames) {
-		frames_size += entry.frame.size;
+	for (const GroupEntry &group : groups) {
+		for (const Frame &frame : group.frames) {
+			frames_size += frame.size;
+		}
 	}
 	header.flags |= kCompactHashes;
 	std::vector<std::byte> patch = encode_header(header);
@@ -632,13 +664,13 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 		header.flags &= ~kCompactHashes;
 		patch = encode_header(header);
 		index.clear();
-		encode_index(frames, chunks, header.chunk_hashes(), index);
+		encode_index(groups, chunks, header.chunk_hashes(), index);
 	}
 	patch.reserve(patch.size() + index.size() + map_frame.size() + frames_size);
 	patch.insert(patch.end(), index.begin(), index.end());
 	patch.insert(patch.end(), map_frame.begin(), map_frame.end());
 	for (std::size_t f = 0; f < count; ++f) {
-		if (frames[f].frame.codec == Codec::kRaw) {
+		if (groups[f / kSections].frames[f % kSections].codec == Codec::kRaw) {
 			const std::span<const std::byte> raw = content(f);
 			patch.insert(patch.end(), raw.begin(), raw.end());
 		} else {

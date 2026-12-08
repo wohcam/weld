@@ -8,7 +8,6 @@
 #include "core/memory.hpp"
 #include "core/parallel.hpp"
 #include "core/types.hpp"
-#include "core/varint.hpp"
 #include "engine/chunk_reader.hpp"
 #include "engine/memory_io.hpp"
 #include "exe/exe_image.hpp"
@@ -25,7 +24,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -97,67 +95,26 @@ private:
 
 using Buffer = Array<std::byte>;
 
-// The contents of the patch's frames, read in order: the map's, then those of the frames that hold the chunks. A
-// frame's content is read through its codec from exactly the frame's bytes in the patch, and each chunk's content is
-// exactly the size the index states.
-class Body {
+// The patch's frames, read in order, each through its codec from exactly its bytes in the patch.
+class FrameReader {
 public:
-	Body(PatchInput &input, const ZstdDecoder &decoder, ZSTD_DStream *stream, const Header &header,
-	     std::span<const FrameEntry> frames, std::span<const ChunkEntry> chunks) noexcept
-		: input_(input), decoder_(decoder), stream_(stream), header_(header), frames_(frames), chunks_(chunks)
+	FrameReader(PatchInput &input, const ZstdDecoder &decoder, ZSTD_DStream *stream, const Header &header) noexcept
+		: input_(input), decoder_(decoder), stream_(stream), header_(header)
 	{
 	}
 
-	std::expected<void, Error> start_map() noexcept
+	// Starts the next frame. The one before must have been ended.
+	std::expected<void, Error> start(const Frame &frame) noexcept
 	{
-		left_ = header_.exe.map_size;
-		return start(header_.exe.map_frame);
+		done_ = false;
+		codec_ = frame.codec;
+		remaining_ = frame.size;
+		return codec_ == Codec::kZstd ? check_zstd() : std::expected<void, Error>{};
 	}
 
-	// Starts the chunk at index, unless it is the one in progress; chunks start in order. What came before must be
-	// used up.
-	std::expected<void, Error> start_chunk(std::uint64_t index) noexcept
-	{
-		if (chunk_ == index) {
-			return {};
-		}
-		if (left_ != 0) {
-			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
-							  "a frame holds more than what it is read for"));
-		}
-		if (frame_chunks_ == 0) {
-			const FrameEntry &frame = frames_[frame_];
-			if (std::expected<void, Error> started = start(frame.frame); !started) {
-				return started;
-			}
-			frame_chunks_ = frame.chunks;
-			++frame_;
-		}
-		--frame_chunks_;
-		chunk_ = index;
-		left_ = chunks_[static_cast<std::size_t>(index)].content;
-		return {};
-	}
-
+	// The next bytes of the frame's content.
 	std::expected<void, Error> read(std::span<std::byte> out) noexcept
 	{
-		if (out.size() > left_) {
-			return std::unexpected(
-				make_error(ErrorCode::kInvalidPatch, input_.offset(), "a chunk or the map ends early"));
-		}
-		left_ -= out.size();
-		if (preloaded_at_ < preloaded_.size()) {
-			const std::size_t take = std::min(out.size(), preloaded_.size() - preloaded_at_);
-			std::memcpy(out.data(), preloaded_.data() + preloaded_at_, take);
-			preloaded_at_ += take;
-			out = out.subspan(take);
-			if (out.empty()) {
-				return {};
-			}
-		}
-		if (preload_error_) {
-			return std::unexpected(std::move(*preload_error_));
-		}
 		ZSTD_outBuffer output{out.data(), out.size(), 0};
 		while (output.pos < output.size) {
 			if (done_) {
@@ -171,58 +128,37 @@ public:
 		return {};
 	}
 
-	// Decompresses ahead into buffer, within the frame in progress, while stop remains false, so read() drains
-	// memory before resuming.
-	void preload(std::span<std::byte> buffer, const std::atomic<bool> &stop) noexcept
-	{
-		constexpr std::size_t kSlice = std::size_t{64} << 10;
-		std::size_t filled = 0;
-		while (filled < buffer.size() && !done_ && !stop.load(std::memory_order_relaxed)) {
-			const std::size_t piece = std::min(buffer.size() - filled, kSlice);
-			ZSTD_outBuffer output{buffer.data() + filled, piece, 0};
-			while (output.pos < output.size && !done_ && !stop.load(std::memory_order_relaxed)) {
-				if (std::expected<void, Error> step = decompress(output); !step) {
-					preload_error_ = std::move(step.error());
-					filled += output.pos;
-					preloaded_ = buffer.first(filled);
-					preloaded_at_ = 0;
-					return;
-				}
-			}
-			filled += output.pos;
-		}
-		preloaded_ = buffer.first(filled);
-		preloaded_at_ = 0;
-	}
-
-	// Whether preload() took the whole content of the last frame there is.
-	bool preloaded_all() const noexcept { return done_ && !preload_error_ && open_ && frame_ == frames_.size(); }
-
-	std::optional<std::byte> next() noexcept
+	// Checks that the frame holds nothing more than what was read, and that all its bytes were read.
+	std::expected<void, Error> end(const char *extra) noexcept
 	{
 		std::byte byte{};
-		if (std::expected<void, Error> result = read({&byte, 1}); !result) {
-			error_ = std::move(result.error());
-			return std::nullopt;
-		}
-		return byte;
-	}
-
-	// The error behind the last failed next(), if reading failed rather than the value being malformed.
-	std::optional<Error> take_error() noexcept { return std::exchange(error_, std::nullopt); }
-
-	// Checks that the last frame is used up and the patch ends after it.
-	std::expected<void, Error> finish() noexcept
-	{
-		if (left_ != 0) {
-			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
-							  "a frame holds more than what it is read for"));
-		}
-		if (open_) {
-			if (std::expected<void, Error> ended = end(); !ended) {
-				return ended;
+		while (!done_) {
+			ZSTD_outBuffer output{&byte, 1, 0};
+			if (std::expected<void, Error> step = decompress(output); !step) {
+				return step;
+			}
+			if (output.pos > 0) {
+				return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(), extra));
 			}
 		}
+		return {};
+	}
+
+	std::expected<void, Error> read_frame(const Frame &frame, std::span<std::byte> content) noexcept
+	{
+		std::expected<void, Error> result = start(frame);
+		if (result) {
+			result = read(content);
+		}
+		if (result) {
+			result = end("a frame holds more than its sections");
+		}
+		return result;
+	}
+
+	// Checks that the patch ends here.
+	std::expected<void, Error> finish() noexcept
+	{
 		if (input_.fill()) {
 			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
 							  "the patch has data after its last frame"));
@@ -233,52 +169,9 @@ public:
 		return {};
 	}
 
+	std::uint64_t offset() const noexcept { return input_.offset(); }
+
 private:
-	static constexpr std::uint64_t kNoChunk = ~std::uint64_t{0};
-
-	std::expected<void, Error> start(const Frame &frame) noexcept
-	{
-		if (open_) {
-			if (std::expected<void, Error> ended = end(); !ended) {
-				return ended;
-			}
-		}
-		open_ = true;
-		done_ = false;
-		codec_ = frame.codec;
-		remaining_ = frame.size;
-		preloaded_ = {};
-		preloaded_at_ = 0;
-		return codec_ == Codec::kZstd ? check_zstd() : std::expected<void, Error>{};
-	}
-
-	// Checks that the frame in progress holds nothing more and that all its bytes were read.
-	std::expected<void, Error> end() noexcept
-	{
-		const auto extra = [&] {
-			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
-							  "a frame holds more than its chunks"));
-		};
-		if (preloaded_at_ < preloaded_.size()) {
-			return extra();
-		}
-		if (preload_error_) {
-			return std::unexpected(std::move(*preload_error_));
-		}
-		std::byte byte{};
-		while (!done_) {
-			ZSTD_outBuffer output{&byte, 1, 0};
-			if (std::expected<void, Error> step = decompress(output); !step) {
-				return step;
-			}
-			if (output.pos > 0) {
-				return extra();
-			}
-		}
-		open_ = false;
-		return {};
-	}
-
 	std::expected<void, Error> check_zstd() noexcept
 	{
 		input_.ensure(static_cast<std::size_t>(std::min<std::uint64_t>(ZSTD_FRAMEHEADERSIZE_MAX, remaining_)));
@@ -287,14 +180,13 @@ private:
 		}
 		const std::span<const std::byte> pending = input_.pending();
 		ZSTD_frameHeader frame{};
-		if (ZSTD_getFrameHeader(
+		if (ZSTD_getFrameHeader_advanced(
 			    &frame, pending.data(),
-			    static_cast<std::size_t>(std::min<std::uint64_t>(pending.size(), remaining_))) != 0 ||
-		    frame.frameType != ZSTD_frame || frame.checksumFlag == 0 ||
-		    frame.windowSize > (std::uint64_t{1} << header_.window_log)) {
-			return std::unexpected(
-				make_error(ErrorCode::kInvalidPatch, input_.offset(),
-					   "a frame is not a zstd frame with a checksum that fits the stated window"));
+			    static_cast<std::size_t>(std::min<std::uint64_t>(pending.size(), remaining_)),
+			    ZSTD_f_zstd1_magicless) != 0 ||
+		    frame.frameType != ZSTD_frame || frame.windowSize > (std::uint64_t{1} << header_.window_log)) {
+			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
+							  "a frame is not a zstd frame that fits the stated window"));
 		}
 		return {};
 	}
@@ -344,344 +236,39 @@ private:
 	const ZstdDecoder &decoder_;
 	ZSTD_DStream *stream_;
 	const Header &header_;
-	std::span<const FrameEntry> frames_;
-	std::span<const ChunkEntry> chunks_;
-	bool open_ = false;
-	bool done_ = false;
+	bool done_ = true;
 	Codec codec_ = Codec::kRaw;
 	// Bytes of the frame in progress not read from the patch yet.
 	std::uint64_t remaining_ = 0;
-	// Bytes of the chunk or map in progress not read yet.
-	std::uint64_t left_ = 0;
-	std::uint64_t chunk_ = kNoChunk;
-	std::size_t frame_ = 0;
-	std::uint64_t frame_chunks_ = 0;
-	std::optional<Error> error_;
-	std::span<const std::byte> preloaded_;
-	std::size_t preloaded_at_ = 0;
-	std::optional<Error> preload_error_;
 };
 
-// The lengths of a chunk's control, run and difference bytes.
-using ChunkSizes = std::array<std::uint64_t, 3>;
-
-// The body as the decoder reads it, a chunk at a time. Pipelined, a second thread decompresses ahead of the decoder:
-// a chunk's header, control and runs as soon as the decoder asks for the chunk, then its data while the decoder reads
-// old and applies the copies, and data() waits until the bytes asked for are in. Otherwise each call decompresses at
-// once. While the thread runs, only it touches the zstd stream and the patch input.
-class BodyStream {
-public:
-	BodyStream(Body &body, PatchInput &input, std::span<std::byte> control, std::span<std::byte> runs,
-		   std::size_t slice) noexcept
-		: body_(body), input_(input), control_(control), runs_(runs), slice_(slice)
-	{
+// Reads a group's four frames into content, each section stream after the one before, as the index sizes them.
+std::expected<void, Error> read_group(FrameReader &reader, const GroupEntry &group, const Sections &sections,
+				      std::span<std::byte> content) noexcept
+{
+	std::size_t at = 0;
+	for (std::size_t s = 0; s < kSections; ++s) {
+		const auto size = static_cast<std::size_t>(sections[s]);
+		if (std::expected<void, Error> read = reader.read_frame(group.frames[s], content.subspan(at, size));
+		    !read) {
+			return read;
+		}
+		at += size;
 	}
-	BodyStream(const BodyStream &) = delete;
-	BodyStream(BodyStream &&) = delete;
-	BodyStream &operator=(const BodyStream &) = delete;
-	BodyStream &operator=(BodyStream &&) = delete;
-	~BodyStream() { stop(); }
+	return {};
+}
 
-	// Moves decompression to a second thread; returns false and stays synchronous when the thread cannot start.
-	bool start() noexcept
-	{
-		offset_ = input_.offset();
-		try {
-			thread_ = std::thread([this] { run(); });
-			return true;
-		} catch (const std::exception &) {
-			return false;
+// The bytes of each section of a group's chunks.
+Sections sections_of(std::span<const ChunkEntry> chunks) noexcept
+{
+	Sections sections{};
+	for (const ChunkEntry &chunk : chunks) {
+		for (std::size_t s = 0; s < kSections; ++s) {
+			sections[s] += chunk.sizes[s];
 		}
 	}
-
-	std::expected<ChunkSizes, Error> chunk_header(std::uint64_t chunk) noexcept
-	{
-		if (!thread_.joinable()) {
-			return read_chunk_header(chunk);
-		}
-		chunk_at_ = posted_;
-		enqueue({.kind = Request::Kind::kChunk, .chunk = chunk, .into = {}});
-		if (std::expected<void, Error> result = wait(chunk_at_ + 1); !result) {
-			return std::unexpected(std::move(result.error()));
-		}
-		offset_ = reached_;
-		if (header_) {
-			control_end_ = chunk_at_ + 1 + (*header_)[0];
-			runs_end_ = control_end_ + (*header_)[1];
-		}
-		return std::move(header_);
-	}
-
-	// The chunk's control bytes, into the start of the control buffer.
-	std::expected<void, Error> control(std::size_t length) noexcept
-	{
-		if (!thread_.joinable()) {
-			return body_.read(control_.first(length));
-		}
-		return wait(control_end_);
-	}
-
-	// The chunk's run bytes, into the start of the runs buffer, and then its data: in the pipelined case the data
-	// keeps arriving after this returns.
-	std::expected<void, Error> runs_and_data(std::size_t runs_length, std::span<std::byte> data) noexcept
-	{
-		data_known_ = 0;
-		if (!thread_.joinable()) {
-			if (std::expected<void, Error> result = body_.read(runs_.first(runs_length)); !result) {
-				return result;
-			}
-			data_known_ = data.size();
-			return body_.read(data);
-		}
-		data_at_ = runs_end_;
-		posted_ = data_at_ + data.size();
-		enqueue({.kind = Request::Kind::kData, .chunk = 0, .into = data});
-		return wait(runs_end_);
-	}
-
-	// Waits until the chunk's data holds its first count bytes.
-	std::expected<void, Error> data(std::uint64_t count) noexcept
-	{
-		if (count <= data_known_) {
-			return {};
-		}
-		std::expected<std::uint64_t, Error> delivered = wait_for(data_at_ + count);
-		if (!delivered) {
-			return std::unexpected(std::move(delivered.error()));
-		}
-		data_known_ = *delivered - data_at_;
-		return {};
-	}
-
-	std::uint64_t known() const noexcept { return data_known_; }
-
-	// Checks that the body and then the patch end here.
-	std::expected<void, Error> finish() noexcept
-	{
-		if (!thread_.joinable()) {
-			return body_.finish();
-		}
-		const std::uint64_t at = posted_;
-		posted_ = at + 1;
-		enqueue({.kind = Request::Kind::kFinish, .chunk = 0, .into = {}});
-		if (std::expected<void, Error> result = wait(at + 1); !result) {
-			return result;
-		}
-		offset_ = reached_;
-		return {};
-	}
-
-	// Pipelined, how far the thread has read depends on timing, so the offset is where the current chunk's header
-	// ends, or the end of the patch once finish() has passed.
-	std::uint64_t offset() const noexcept { return thread_.joinable() ? offset_ : input_.offset(); }
-
-private:
-	struct Request {
-		enum class Kind : std::uint8_t { kChunk, kData, kFinish };
-		Kind kind = Kind::kChunk;
-		std::uint64_t chunk = 0;
-		std::span<std::byte> into;
-	};
-
-	static constexpr std::uint64_t kFailed = ~std::uint64_t{0};
-
-	std::expected<ChunkSizes, Error> read_chunk_header(std::uint64_t chunk) noexcept
-	{
-		if (std::expected<void, Error> started = body_.start_chunk(chunk); !started) {
-			return std::unexpected(std::move(started.error()));
-		}
-		ChunkSizes sizes{};
-		const auto next = [&] {
-			return body_.next();
-		};
-		for (std::uint64_t &size : sizes) {
-			const std::optional<std::uint64_t> value = get_uleb(next);
-			if (!value) {
-				if (std::optional<Error> error = body_.take_error()) {
-					return std::unexpected(std::move(*error));
-				}
-				return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
-								  "a chunk header is malformed"));
-			}
-			size = *value;
-		}
-		return sizes;
-	}
-
-	void enqueue(Request request) noexcept
-	{
-		{
-			const std::scoped_lock lock(mutex_);
-			requests_[tail_ % requests_.size()] = request;
-			++tail_;
-			queued_.store(tail_, std::memory_order_release);
-		}
-		wake_.notify_one();
-	}
-
-	// Each side spins for a while before it sleeps: a handoff that waits for the system to wake a thread costs
-	// tens of microseconds, as much as a small patch takes.
-	std::expected<std::uint64_t, Error> wait_for(std::uint64_t position) noexcept
-	{
-		for (int done = 0, step = 1; done < kSpins; done += step, step = std::min(step * 2, 16)) {
-			const std::uint64_t delivered = delivered_.load(std::memory_order_acquire);
-			if (delivered == kFailed && failure_) {
-				return std::unexpected(std::move(*failure_));
-			}
-			if (delivered >= position) {
-				return delivered;
-			}
-			spin_step(step);
-		}
-		decoder_sleeps_.store(true, std::memory_order_seq_cst);
-		for (;;) {
-			const std::uint64_t delivered = delivered_.load(std::memory_order_seq_cst);
-			if (delivered == kFailed && failure_) {
-				decoder_sleeps_.store(false, std::memory_order_relaxed);
-				return std::unexpected(std::move(*failure_));
-			}
-			if (delivered >= position) {
-				decoder_sleeps_.store(false, std::memory_order_relaxed);
-				return delivered;
-			}
-			delivered_.wait(delivered, std::memory_order_seq_cst);
-		}
-	}
-
-	std::expected<void, Error> wait(std::uint64_t position) noexcept
-	{
-		if (std::expected<std::uint64_t, Error> delivered = wait_for(position); !delivered) {
-			return std::unexpected(std::move(delivered.error()));
-		}
-		return {};
-	}
-
-	void stop() noexcept
-	{
-		if (!thread_.joinable()) {
-			return;
-		}
-		stopping_.store(true, std::memory_order_relaxed);
-		{
-			const std::scoped_lock lock(mutex_);
-			stop_requested_ = true;
-		}
-		wake_.notify_one();
-		thread_.join();
-	}
-
-	void publish(std::uint64_t delivered) noexcept
-	{
-		delivered_.store(delivered, std::memory_order_seq_cst);
-		if (decoder_sleeps_.load(std::memory_order_seq_cst)) {
-			delivered_.notify_one();
-		}
-	}
-
-	void fail(Error error) noexcept
-	{
-		failure_ = std::move(error);
-		publish(kFailed);
-	}
-
-	bool decompress(std::span<std::byte> into, std::uint64_t &delivered) noexcept
-	{
-		while (!into.empty()) {
-			if (stopping_.load(std::memory_order_relaxed)) {
-				return false;
-			}
-			const std::size_t piece = std::min(into.size(), slice_);
-			std::expected<void, Error> result = body_.read(into.first(piece));
-			if (!result) {
-				fail(std::move(result.error()));
-				return false;
-			}
-			into = into.subspan(piece);
-			delivered += piece;
-			publish(delivered);
-		}
-		return true;
-	}
-
-	// The decompressing thread: takes the decoder's requests in order. A chunk's header is followed at once by its
-	// control and runs when they fit their buffers; otherwise the decoder rejects the header and asks no more.
-	void run() noexcept
-	{
-		std::uint64_t delivered = 0;
-		for (;;) {
-			Request request;
-			for (int done = 0, step = 1;
-			     done < kSpins && queued_.load(std::memory_order_acquire) == head_ &&
-			     !stopping_.load(std::memory_order_relaxed);
-			     done += step, step = std::min(step * 2, 16)) {
-				spin_step(step);
-			}
-			{
-				std::unique_lock lock(mutex_);
-				wake_.wait(lock, [&] { return stop_requested_ || head_ != tail_; });
-				if (stop_requested_) {
-					return;
-				}
-				request = requests_[head_ % requests_.size()];
-				++head_;
-			}
-			if (request.kind == Request::Kind::kChunk) {
-				header_ = read_chunk_header(request.chunk);
-				reached_ = input_.offset();
-				const bool fits = header_ && (*header_)[0] <= control_.size() &&
-						  (*header_)[1] <= runs_.size();
-				publish(++delivered);
-				if (fits &&
-				    (!decompress(control_.first(static_cast<std::size_t>((*header_)[0])), delivered) ||
-				     !decompress(runs_.first(static_cast<std::size_t>((*header_)[1])), delivered))) {
-					return;
-				}
-			} else if (request.kind == Request::Kind::kData) {
-				if (!decompress(request.into, delivered)) {
-					return;
-				}
-			} else {
-				std::expected<void, Error> result = body_.finish();
-				reached_ = input_.offset();
-				if (!result) {
-					fail(std::move(result.error()));
-					return;
-				}
-				publish(++delivered);
-			}
-		}
-	}
-
-	Body &body_;
-	PatchInput &input_;
-	std::span<std::byte> control_;
-	std::span<std::byte> runs_;
-	std::size_t slice_;
-	std::thread thread_;
-	std::mutex mutex_;
-	std::condition_variable wake_;
-	// The decoder has at most a data request and a finish outstanding.
-	std::array<Request, 4> requests_{};
-	std::size_t head_ = 0;
-	std::size_t tail_ = 0;
-	std::atomic<std::size_t> queued_{0};
-	bool stop_requested_ = false;
-	std::atomic<bool> stopping_{false};
-	std::atomic<bool> decoder_sleeps_{false};
-	std::atomic<std::uint64_t> delivered_{0};
-	// Written by the thread before it publishes the position that makes them visible to the decoder.
-	std::expected<ChunkSizes, Error> header_{ChunkSizes{}};
-	std::optional<Error> failure_;
-	std::uint64_t reached_ = 0;
-	// The decoder's side.
-	std::uint64_t offset_ = 0;
-	std::uint64_t posted_ = 0;
-	std::uint64_t chunk_at_ = 0;
-	std::uint64_t control_end_ = 0;
-	std::uint64_t runs_end_ = 0;
-	std::uint64_t data_at_ = 0;
-	std::uint64_t data_known_ = 0;
-};
+	return sections;
+}
 
 // Writes the new file and takes its hash on a further thread, in the order the pieces are queued, and with chunks
 // checks each chunk's hash where end_chunk() marks its end. A queued piece's bytes must stay as they are until
@@ -878,9 +465,8 @@ struct Job {
 class Decoder {
 public:
 	struct Buffers {
-		std::span<std::byte> chunk;
-		std::span<std::byte> control;
-		std::span<std::byte> runs;
+		// A group's section streams, one after another.
+		std::span<std::byte> group;
 		std::span<std::byte> source;
 		std::span<std::byte> out;
 		std::span<Job> jobs;
@@ -890,10 +476,12 @@ public:
 	};
 
 	// memory, when set, holds the whole old file, and copies read it in place, under guard when that is set. behind,
-	// when set, writes the new file and takes its hash instead of out.
+	// when set, writes the new file and takes its hash instead of out. With loaded set, the group buffer holds the
+	// first group already.
 	Decoder(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard, Writer out,
-		WriteBehind *behind, BodyStream &body, const Header &header, std::span<const ChunkEntry> index,
-		const Buffers &buffers, const BufferSizes &sizes, bool verify_old) noexcept
+		WriteBehind *behind, FrameReader &body, const Header &header, std::span<const GroupEntry> groups,
+		std::span<const ChunkEntry> index, bool loaded, const Buffers &buffers, const BufferSizes &sizes,
+		bool verify_old) noexcept
 		: old_(old_file),
 		  memory_(memory),
 		  guard_(guard),
@@ -901,7 +489,9 @@ public:
 		  behind_(behind),
 		  body_(body),
 		  header_(header),
+		  groups_(groups),
 		  index_(index),
+		  loaded_(loaded),
 		  buffers_(buffers),
 		  sizes_(sizes),
 		  verify_old_(verify_old),
@@ -952,12 +542,41 @@ private:
 
 	std::expected<void, Error> decode(const ApplyOptions &options) noexcept
 	{
-		while (produced_ < header_.new_size) {
-			if (options.stop.stop_requested()) {
-				return std::unexpected(make_error(ErrorCode::kCancelled, body_.offset(), "cancelled"));
+		std::size_t first = 0;
+		for (std::size_t g = 0; g < groups_.size(); ++g) {
+			const std::span<const ChunkEntry> members =
+				index_.subspan(first, static_cast<std::size_t>(groups_[g].chunks));
+			first += members.size();
+			const Sections sections = sections_of(members);
+			if (g != 0 || !loaded_) {
+				// Writes queued from the group before can still point into its buffer.
+				if (behind_ != nullptr) {
+					behind_->wait_all();
+				}
+				if (std::expected<void, Error> read =
+					    read_group(body_, groups_[g], sections, buffers_.group);
+				    !read) {
+					return read;
+				}
 			}
-			if (std::expected<void, Error> result = chunk(); !result) {
-				return result;
+			std::array<std::size_t, kSections> at{};
+			for (std::size_t s = 1; s < kSections; ++s) {
+				at[s] = at[s - 1] + static_cast<std::size_t>(sections[s - 1]);
+			}
+			for (const ChunkEntry &member : members) {
+				if (options.stop.stop_requested()) {
+					return std::unexpected(
+						make_error(ErrorCode::kCancelled, body_.offset(), "cancelled"));
+				}
+				std::array<std::span<const std::byte>, kSections> parts{};
+				for (std::size_t s = 0; s < kSections; ++s) {
+					parts[s] = buffers_.group.subspan(at[s],
+									  static_cast<std::size_t>(member.sizes[s]));
+					at[s] += parts[s].size();
+				}
+				if (std::expected<void, Error> result = chunk(parts); !result) {
+					return result;
+				}
 			}
 		}
 		{
@@ -988,28 +607,18 @@ private:
 		return std::unexpected(make_error(ErrorCode::kInvalidPatch, body_.offset(), what));
 	}
 
-	std::expected<void, Error> chunk() noexcept
+	std::expected<void, Error> chunk(const std::array<std::span<const std::byte>, kSections> &parts) noexcept
 	{
 		const std::uint64_t length = header_.chunk_length(chunk_);
-		std::uint64_t runs_length = 0;
-		std::uint64_t others_length = 0;
+		const std::span<const std::byte> control = parts[kControl];
+		const std::span<const std::byte> runs_bytes = parts[kRuns];
+		const std::span<const std::byte> others = parts[kOthers];
+		const std::span<const std::byte> literals = parts[kLiterals];
 		std::uint64_t copied = 0;
 		std::size_t count = 0;
 		{
-			std::expected<ChunkSizes, Error> sizes = body_.chunk_header(chunk_);
-			if (!sizes) {
-				return std::unexpected(std::move(sizes.error()));
-			}
-			const auto [control_length, chunk_runs, chunk_others] = *sizes;
-			runs_length = chunk_runs;
-			others_length = chunk_others;
-			if (control_length > header_.control_size || runs_length > header_.runs_size) {
-				return invalid("a chunk has more control or run bytes than the header allows");
-			}
-			const std::span<std::byte> control =
-				buffers_.control.first(static_cast<std::size_t>(control_length));
-			if (std::expected<void, Error> result = body_.control(control.size()); !result) {
-				return result;
+			if (control.size() > header_.control_size) {
+				return invalid("a chunk has more control bytes than the header allows");
 			}
 			Control entries(control, 0, header_.old_size, length);
 			while (!entries.at_end()) {
@@ -1026,24 +635,21 @@ private:
 			if (entries.room() != 0) {
 				return invalid("a chunk's control entries do not add up to its size");
 			}
-			if (others_length > copied) {
+			if (others.size() > copied) {
 				return invalid("a chunk has more difference bytes than copied bytes");
+			}
+			if (literals.size() != length - copied) {
+				return invalid("a chunk's literals do not fill it");
 			}
 		}
 
-		const std::span<std::byte> runs_bytes = buffers_.runs.first(static_cast<std::size_t>(runs_length));
-		const std::span<std::byte> data =
-			buffers_.chunk.first(static_cast<std::size_t>(others_length + (length - copied)));
-		// The data, the gathered copies and the back window overwrite what the last chunk queued.
+		// The gathered copies and the back window overwrite what the last chunk queued.
 		if (behind_ != nullptr) {
 			behind_->wait_all();
 		}
 		Runs runs(runs_bytes);
 		{
-			if (std::expected<void, Error> result = body_.runs_and_data(runs_bytes.size(), data); !result) {
-				return result;
-			}
-			if (!runs.check(copied, others_length)) {
+			if (!runs.check(copied, others.size())) {
 				return invalid("a chunk's zero runs do not match its copies");
 			}
 		}
@@ -1060,13 +666,12 @@ private:
 			}
 		}
 
-		const std::span<const std::byte> others = data.first(static_cast<std::size_t>(others_length));
 		std::size_t other_at = 0;
-		auto literal_at = static_cast<std::size_t>(others_length);
+		std::size_t literal_at = 0;
 		{
 			if (memory_ != nullptr && guard_ != nullptr) {
 				if (std::expected<void, Error> result = apply_guarded(
-					    buffers_.jobs.first(count), runs, data, others, other_at, literal_at);
+					    buffers_.jobs.first(count), runs, literals, others, other_at, literal_at);
 				    !result) {
 					return result;
 				}
@@ -1080,12 +685,8 @@ private:
 					}
 					for (auto left = static_cast<std::size_t>(job.literal); left > 0;) {
 						const std::size_t piece = std::min(left, slot_size_);
-						if (std::expected<void, Error> result = body_.data(literal_at + piece);
-						    !result) {
-							return result;
-						}
 						if (std::expected<void, Error> result =
-							    write(data.subspan(literal_at, piece));
+							    write(literals.subspan(literal_at, piece));
 						    !result) {
 							return result;
 						}
@@ -1373,10 +974,6 @@ private:
 				std::memcpy(target.data(), from + done, piece);
 			}
 			predicted(job.old_pos + done, target);
-			if (std::expected<void, Error> result = body_.data(std::min(others.size(), other_at + piece));
-			    !result) {
-				return result;
-			}
 			runs.apply(target, others, other_at);
 			out_fill_ += piece;
 			done += piece;
@@ -1461,11 +1058,6 @@ private:
 					const std::span<std::byte> target =
 						rest.first(std::min(rest.size(), slot_size_));
 					predicted(job.old_pos + (job.copy - rest.size()), target);
-					if (std::expected<void, Error> result =
-						    body_.data(std::min(others.size(), other_at + target.size()));
-					    !result) {
-						return result;
-					}
 					runs.apply(target, others, other_at);
 					if (std::expected<void, Error> result = emit(target); !result) {
 						return result;
@@ -1484,10 +1076,6 @@ private:
 			const std::span<std::byte> target = slot().subspan(out_fill_, piece);
 			std::memcpy(target.data(), from + done, piece);
 			predicted(job.old_pos + done, target);
-			if (std::expected<void, Error> result = body_.data(std::min(others.size(), other_at + piece));
-			    !result) {
-				return result;
-			}
 			runs.apply(target, others, other_at);
 			out_fill_ += piece;
 			done += piece;
@@ -1553,18 +1141,18 @@ private:
 	}
 
 	// Reconstructs a chunk from a guarded mapped old file, batching copies per output slot under one fault guard
-	// instead of entering the guard on every copy. Waiting for decompressed data and flushing slots stay outside
-	// the guard so a SIGBUS longjmp never crosses locks or writer calls.
-	std::expected<void, Error> apply_guarded(std::span<const Job> jobs, Runs &runs, std::span<const std::byte> data,
-						 std::span<const std::byte> others, std::size_t &other_at,
-						 std::size_t &literal_at) noexcept
+	// instead of entering the guard on every copy. Flushing slots stays outside the guard so a SIGBUS longjmp never
+	// crosses locks or writer calls.
+	std::expected<void, Error> apply_guarded(std::span<const Job> jobs, Runs &runs,
+						 std::span<const std::byte> literals, std::span<const std::byte> others,
+						 std::size_t &other_at, std::size_t &literal_at) noexcept
 	{
 		struct State {
 			std::span<const Job> jobs;
 			const std::byte *memory = nullptr;
 			std::span<const OverlayField> overlay;
 			Runs *runs = nullptr;
-			std::span<const std::byte> data;
+			std::span<const std::byte> literals;
 			std::span<const std::byte> others;
 			std::span<std::byte> out_slot;
 			std::size_t job_index = 0;
@@ -1574,14 +1162,13 @@ private:
 			std::size_t other_at = 0;
 			std::size_t literal_at = 0;
 			std::size_t overlay_hint = 0;
-			std::uint64_t data_known = 0;
 		};
 		State state{
 			.jobs = jobs,
 			.memory = memory_->data(),
 			.overlay = buffers_.overlay,
 			.runs = &runs,
-			.data = data,
+			.literals = literals,
 			.others = others,
 			.out_slot = {},
 			.job_index = 0,
@@ -1591,7 +1178,6 @@ private:
 			.other_at = other_at,
 			.literal_at = literal_at,
 			.overlay_hint = overlay_hint_,
-			.data_known = 0,
 		};
 		while (state.job_index < jobs.size()) {
 			if (state.out_fill == slot_size_) {
@@ -1601,24 +1187,7 @@ private:
 				}
 				state.out_fill = out_fill_;
 			}
-			const Job &current = jobs[state.job_index];
-			if (state.copy_done < current.copy) {
-				const auto need = static_cast<std::size_t>(std::min<std::uint64_t>(
-					current.copy - state.copy_done, slot_size_ - state.out_fill));
-				if (std::expected<void, Error> result =
-					    body_.data(std::min(others.size(), state.other_at + need));
-				    !result) {
-					return result;
-				}
-			} else if (state.literal_done < current.literal) {
-				const auto need = static_cast<std::size_t>(std::min<std::uint64_t>(
-					current.literal - state.literal_done, slot_size_ - state.out_fill));
-				if (std::expected<void, Error> result = body_.data(state.literal_at + need); !result) {
-					return result;
-				}
-			}
 			state.out_slot = slot();
-			state.data_known = body_.known();
 			const bool ok = guard_(
 				*memory_,
 				[](void *context) {
@@ -1627,18 +1196,9 @@ private:
 					while (s->job_index < s->jobs.size() && s->out_fill < slot_cap) {
 						const Job &job = s->jobs[s->job_index];
 						if (s->copy_done < job.copy) {
-							const std::size_t room = slot_cap - s->out_fill;
-							std::uint64_t limit = room;
-							if (s->other_at < s->others.size()) {
-								if (s->data_known <= s->other_at) {
-									break;
-								}
-								limit = std::min<std::uint64_t>(
-									limit, s->data_known - s->other_at);
-							}
 							const auto piece = static_cast<std::size_t>(
 								std::min<std::uint64_t>(job.copy - s->copy_done,
-											limit));
+											slot_cap - s->out_fill));
 							const std::span<std::byte> target =
 								s->out_slot.subspan(s->out_fill, piece);
 							std::memcpy(target.data(),
@@ -1653,16 +1213,11 @@ private:
 							continue;
 						}
 						if (s->literal_done < job.literal) {
-							if (s->data_known <= s->literal_at) {
-								break;
-							}
-							const std::size_t room = slot_cap - s->out_fill;
-							const auto piece =
-								static_cast<std::size_t>(std::min<std::uint64_t>(
-									{job.literal - s->literal_done, room,
-									 s->data_known - s->literal_at}));
+							const auto piece = static_cast<std::size_t>(
+								std::min<std::uint64_t>(job.literal - s->literal_done,
+											slot_cap - s->out_fill));
 							std::memcpy(s->out_slot.data() + s->out_fill,
-								    s->data.data() + s->literal_at, piece);
+								    s->literals.data() + s->literal_at, piece);
 							s->out_fill += piece;
 							s->literal_at += piece;
 							s->literal_done += piece;
@@ -1732,9 +1287,11 @@ private:
 	ReadGuard guard_;
 	Writer out_;
 	WriteBehind *behind_;
-	BodyStream &body_;
+	FrameReader &body_;
 	const Header &header_;
+	std::span<const GroupEntry> groups_;
 	std::span<const ChunkEntry> index_;
+	bool loaded_;
 	Buffers buffers_;
 	BufferSizes sizes_;
 	bool verify_old_;
@@ -1762,10 +1319,10 @@ private:
 };
 
 // Reads the map from its frame through staging.
-std::expected<void, Error> read_map(Body &body, PatchInput &input, const Header &header, std::span<std::byte> staging,
-				    std::vector<Block> &map)
+std::expected<void, Error> read_map(FrameReader &body, PatchInput &input, const Header &header,
+				    std::span<std::byte> staging, std::vector<Block> &map)
 {
-	if (std::expected<void, Error> started = body.start_map(); !started) {
+	if (std::expected<void, Error> started = body.start(header.exe.map_frame); !started) {
 		return started;
 	}
 	const ExeGroup &exe = header.exe;
@@ -1805,8 +1362,42 @@ std::expected<void, Error> read_map(Body &body, PatchInput &input, const Header 
 		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
 						  "the map's blocks do not take up its size"));
 	}
-	return {};
+	return body.end("the map's frame holds more than the map");
 }
+
+// Reads the first group on a thread of its own while old is predicted, which does not read the patch.
+struct GroupPreload {
+	FrameReader *reader = nullptr;
+	const GroupEntry *group = nullptr;
+	Sections sections{};
+	std::span<std::byte> buffer;
+	std::expected<void, Error> result;
+	std::thread thread;
+
+	GroupPreload() = default;
+	GroupPreload(const GroupPreload &) = delete;
+	GroupPreload(GroupPreload &&) = delete;
+	GroupPreload &operator=(const GroupPreload &) = delete;
+	GroupPreload &operator=(GroupPreload &&) = delete;
+	~GroupPreload() { join(); }
+
+	bool start() noexcept
+	{
+		try {
+			thread = std::thread([this] { result = read_group(*reader, *group, sections, buffer); });
+			return true;
+		} catch (const std::exception &) {
+			return false;
+		}
+	}
+
+	void join() noexcept
+	{
+		if (thread.joinable()) {
+			thread.join();
+		}
+	}
+};
 
 // Uninitialized storage for OverlayField so the finder's worker threads fault and populate their slices in parallel
 // instead of zeroing the whole buffer serially on one thread.
@@ -1847,8 +1438,8 @@ private:
 // start, so they start while the map is read, old parsed and the finder's first steps run; they spin between the
 // finder's jobs, many of which are short; they end before it returns, so that what starting them allocated is free
 // again for the threads that start after it.
-std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Header &header, ExeFile &old,
-				       std::span<std::byte> scratch, std::span<std::byte> preload_buf, unsigned threads,
+std::expected<void, Error> predict_old(FrameReader &body, PatchInput &input, const Header &header, ExeFile &old,
+				       std::span<std::byte> scratch, GroupPreload *preload, unsigned threads,
 				       std::vector<Block> &map, RawOverlay &overlay) noexcept
 {
 	// The preload thread reads input once it starts, so errors from then on report where the map ended.
@@ -1872,30 +1463,10 @@ std::expected<void, Error> predict_old(Body &body, PatchInput &input, const Head
 				return result;
 			}
 		}
-		// Overlap body decompression with parsing and reference prediction using already-budgeted headroom.
-		struct PreloadGuard {
-			std::atomic<bool> stop{false};
-			std::thread thread;
-			PreloadGuard() = default;
-			PreloadGuard(const PreloadGuard &) = delete;
-			PreloadGuard &operator=(const PreloadGuard &) = delete;
-			~PreloadGuard()
-			{
-				if (thread.joinable()) {
-					stop.store(true, std::memory_order_relaxed);
-					thread.join();
-				}
-			}
-		} preloader;
-		if (!preload_buf.empty() && header.chunk_count() > 0) {
-			if (std::expected<void, Error> started = body.start_chunk(0); !started) {
-				return started;
-			}
+		if (preload != nullptr) {
 			map_end = input.offset();
-			try {
-				preloader.thread = std::thread([&] { body.preload(preload_buf, preloader.stop); });
-			} catch (const std::exception &) {
-				preload_buf = {};
+			if (!preload->start()) {
+				preload->reader = nullptr;
 			}
 		}
 		TableBudget budget(header.exe.table_entries);
@@ -1982,16 +1553,14 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	const std::size_t workspace_size = zstd_stream_size(std::size_t{1} << header->window_log);
 	Buffer workspace;
 	Buffer patch_buffer;
-	// The chunk and source buffers in one, which the finder of an executable-aware patch borrows, enlarged when it
-	// needs more, before the first chunk.
+	Buffer group;
+	// The source buffer, which the finder of an executable-aware patch borrows, enlarged when it needs more, before
+	// the first chunk.
 	Buffer work;
-	Buffer preload;
-	Buffer control;
-	Buffer runs;
 	Buffer out_buffer;
 	Array<Job> jobs;
 	Array<std::uint32_t> order;
-	Array<FrameEntry> frames;
+	Array<GroupEntry> groups;
 	Array<ChunkEntry> chunks;
 	const std::uint64_t job_count = (header->control_size / kMinControlEntry) + 1;
 	BufferSizes effective = sizes;
@@ -2020,51 +1589,42 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	if (header->executable_aware() && header->exe.map_size > 0) {
 		finder = std::max<std::uint64_t>(finder, std::min<std::uint64_t>(header->exe.map_size, 4096));
 	}
-	const std::uint64_t work_size = std::max(header->chunk_size + source_size, finder);
-	std::uint64_t preload_size = 0;
-	if (memory != nullptr && header->executable_aware() && threads.decompress &&
-	    old_size >= (std::uint64_t{4} << 20)) {
-		constexpr std::uint64_t kExtraThreadHeadroom = std::uint64_t{8} << 10;
-		const std::uint64_t budgeted = std::max(header->chunk_size + header->chunk_size + kOldBufferSize,
-							taken_bytes(old_size) + kFinderWindow);
-		if (budgeted > work_size + kExtraThreadHeadroom) {
-			preload_size = std::min<std::uint64_t>(budgeted - work_size - kExtraThreadHeadroom,
-							       std::uint64_t{16} << 20);
-		}
-	}
+	const std::uint64_t work_size = std::max(source_size, finder);
 	const std::size_t map_from = sizes.map_from;
 	const ZstdDecoder &zstd = zstd_decoder();
 	ZSTD_DStream *stream = nullptr;
-	std::size_t frame_count = 0;
+	std::size_t group_count = 0;
 	{
 		if (!workspace.allocate(workspace_size, map_from) ||
-		    !patch_buffer.allocate(kPatchBufferSize, map_from) || !work.allocate(work_size, map_from) ||
-		    !preload.allocate(preload_size, map_from) || !control.allocate(header->control_size, map_from) ||
-		    !runs.allocate(header->runs_size, map_from) || !out_buffer.allocate(out_size, map_from) ||
-		    !jobs.allocate(job_count, map_from) || !order.allocate(order_count, map_from) ||
-		    !frames.allocate(header->chunk_count(), map_from) ||
+		    !patch_buffer.allocate(kPatchBufferSize, map_from) ||
+		    !group.allocate(header->group_size, map_from) || !work.allocate(work_size, map_from) ||
+		    !out_buffer.allocate(out_size, map_from) || !jobs.allocate(job_count, map_from) ||
+		    !order.allocate(order_count, map_from) || !groups.allocate(header->chunk_count(), map_from) ||
 		    !chunks.allocate(header->chunk_count(), map_from)) {
 			return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
 		}
 		input.rebind(patch_buffer.span());
-		std::expected<std::size_t, Error> read = decode_index(input, *header, frames.span(), chunks.span());
+		std::expected<std::size_t, Error> read = decode_index(input, *header, groups.span(), chunks.span());
 		if (!read) {
 			return std::unexpected(std::move(read.error()));
 		}
-		frame_count = *read;
+		group_count = *read;
 		stream = zstd.init_static(workspace.span().data(), workspace_size);
-		if (stream == nullptr || ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_windowLogMax,
-									 static_cast<int>(header->window_log))) != 0) {
+		if (stream == nullptr ||
+		    ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_windowLogMax,
+						    static_cast<int>(header->window_log))) != 0 ||
+		    ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_format, ZSTD_f_zstd1_magicless)) != 0) {
 			return std::unexpected(
 				make_error(ErrorCode::kOutOfMemory, input.offset(), "zstd could not start"));
 		}
 	}
-	const std::span<std::byte> chunk = work.span().first(static_cast<std::size_t>(header->chunk_size));
-	const std::span<std::byte> source = work.span().subspan(static_cast<std::size_t>(header->chunk_size),
-								static_cast<std::size_t>(source_size));
-	Body body(input, zstd, stream, *header, frames.span().first(frame_count), chunks.span());
+	const std::span<std::byte> source = work.span().first(static_cast<std::size_t>(source_size));
+	const std::span<const GroupEntry> group_entries = groups.span().first(group_count);
+	FrameReader body(input, zstd, stream, *header);
 	std::vector<Block> map;
 	RawOverlay overlay;
+	GroupPreload preload;
+	bool loaded = false;
 	if (header->executable_aware()) {
 		if (options.stop.stop_requested()) {
 			return std::unexpected(make_error(ErrorCode::kCancelled, input.offset(), "cancelled"));
@@ -2079,25 +1639,35 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 		} else {
 			old_view.emplace(*memory, guard, window);
 		}
-		if (std::expected<void, Error> result = predict_old(body, input, *header, *old_view, work.span(),
-								    preload.span(), threads.finder, map, overlay);
-		    !result) {
-			return result;
+		const bool preloads = threads.decompress && group_count > 0;
+		if (preloads) {
+			preload.reader = &body;
+			preload.group = group_entries.data();
+			preload.sections =
+				sections_of(chunks.span().first(static_cast<std::size_t>(group_entries[0].chunks)));
+			preload.buffer = group.span();
 		}
-	}
-	BodyStream body_stream(body, input, control.span(), runs.span(), effective.slice);
-	if (threads.decompress && !body.preloaded_all()) {
-		body_stream.start();
+		std::expected<void, Error> predicted = predict_old(body, input, *header, *old_view, work.span(),
+								   preloads ? &preload : nullptr, threads.finder, map,
+								   overlay);
+		preload.join();
+		if (!predicted) {
+			return predicted;
+		}
+		if (preload.reader != nullptr) {
+			if (!preload.result) {
+				return std::unexpected(std::move(preload.result.error()));
+			}
+			loaded = true;
+		}
 	}
 	WriteBehind behind(out, header->chunk_hashes());
 	const bool writes_behind = threads.write_from && header->new_size >= *threads.write_from &&
 				   (header->executable_aware() || header->new_size <= threads.write_up_to) &&
 				   behind.start();
-	Decoder decoder(old_file, memory, guard, out, writes_behind ? &behind : nullptr, body_stream, *header,
-			chunks.span(),
-			{.chunk = chunk,
-			 .control = control.span(),
-			 .runs = runs.span(),
+	Decoder decoder(old_file, memory, guard, out, writes_behind ? &behind : nullptr, body, *header, group_entries,
+			chunks.span(), loaded,
+			{.group = group.span(),
 			 .source = source,
 			 .out = out_buffer.span(),
 			 .jobs = jobs.span(),

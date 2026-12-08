@@ -42,8 +42,8 @@ namespace {
 constexpr std::size_t kSlice = std::size_t{1} << 20;
 // Leaves of old one task hashes.
 constexpr std::size_t kOldLeavesPerTask = 4;
-// What the applier holds per chunk besides the index: its frame, where its content starts, and its error.
-constexpr std::uint64_t kChunkStateBytes = 64;
+// What the applier holds per chunk besides the index: its group, where its sections start, and its error.
+constexpr std::uint64_t kChunkStateBytes = 96;
 constexpr std::uint64_t kFailed = ~std::uint64_t{0};
 
 std::uint64_t add(std::uint64_t a, std::uint64_t b) noexcept
@@ -68,21 +68,23 @@ Error invalid(std::uint64_t offset, const char *what) noexcept
 	return make_error(ErrorCode::kInvalidPatch, offset, what);
 }
 
-// What the applier knows from the header and the index before it starts: where every frame is in the patch and
-// where every chunk's content is in its frame's.
+// What the applier knows from the header and the index before it starts: where every frame is in the patch, where
+// the content of each zstd frame goes, and where each chunk's sections are in its group's streams. Frame f is section
+// f % kSections of group f / kSections.
 struct Plan {
 	Header header;
-	std::vector<FrameEntry> frames;
+	std::vector<GroupEntry> groups;
 	std::vector<ChunkEntry> chunks;
 	std::size_t map_at = 0;
 	std::vector<std::size_t> frame_at;
-	// Where each zstd frame's content goes in the content buffer, and each chunk's content in its frame's.
 	std::vector<std::uint64_t> content_at;
 	std::vector<std::uint64_t> content_size;
-	std::vector<std::uint64_t> chunk_at;
-	std::vector<std::uint32_t> chunk_frame;
+	std::vector<Sections> chunk_at;
+	std::vector<std::uint32_t> chunk_group;
 	std::uint64_t content_total = 0;
 	unsigned workers = 1;
+
+	const Frame &frame(std::size_t f) const noexcept { return groups[f / kSections].frames[f % kSections]; }
 };
 
 std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptions &options, unsigned threads,
@@ -102,13 +104,13 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 	Plan plan;
 	plan.header = *header;
 	const auto count = static_cast<std::size_t>(header->chunk_count());
-	plan.frames.resize(count);
+	plan.groups.resize(count);
 	plan.chunks.resize(count);
-	const std::expected<std::size_t, Error> frames = decode_index(input, *header, plan.frames, plan.chunks);
-	if (!frames) {
+	const std::expected<std::size_t, Error> groups = decode_index(input, *header, plan.groups, plan.chunks);
+	if (!groups) {
 		return std::nullopt;
 	}
-	plan.frames.resize(*frames);
+	plan.groups.resize(*groups);
 	std::uint64_t at = input.offset();
 	const auto skip = [&](std::uint64_t size) {
 		at = add(at, size);
@@ -120,38 +122,39 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 			return std::nullopt;
 		}
 	}
-	const std::uint64_t bound =
-		add(add(add(header->control_size, header->runs_size), header->chunk_size), std::uint64_t{30});
-	plan.frame_at.resize(plan.frames.size());
-	plan.content_at.resize(plan.frames.size());
-	plan.content_size.resize(plan.frames.size());
+	const std::vector<Sections> sections = group_sections(plan.groups, plan.chunks);
+	const std::size_t frames = plan.groups.size() * kSections;
+	plan.frame_at.resize(frames);
+	plan.content_at.resize(frames);
+	plan.content_size.resize(frames);
 	plan.chunk_at.resize(count);
-	plan.chunk_frame.resize(count);
-	std::size_t chunk = 0;
+	plan.chunk_group.resize(count);
 	std::uint64_t zstd_frames = 0;
-	for (std::size_t f = 0; f < plan.frames.size(); ++f) {
+	for (std::size_t f = 0; f < frames; ++f) {
 		plan.frame_at[f] = static_cast<std::size_t>(at);
-		if (!skip(plan.frames[f].frame.size)) {
+		if (!skip(plan.frame(f).size)) {
 			return std::nullopt;
 		}
-		std::uint64_t content = 0;
-		for (std::uint64_t i = 0; i < plan.frames[f].chunks; ++i, ++chunk) {
-			if (plan.chunks[chunk].content > bound) {
-				return std::nullopt;
-			}
-			plan.chunk_at[chunk] = content;
-			plan.chunk_frame[chunk] = static_cast<std::uint32_t>(f);
-			content += plan.chunks[chunk].content;
-		}
-		plan.content_size[f] = content;
-		if (plan.frames[f].frame.codec == Codec::kZstd) {
+		plan.content_size[f] = sections[f / kSections][f % kSections];
+		if (plan.frame(f).codec == Codec::kZstd) {
 			plan.content_at[f] = plan.content_total;
-			plan.content_total = add(plan.content_total, content);
+			plan.content_total = add(plan.content_total, plan.content_size[f]);
 			++zstd_frames;
 		}
 	}
 	if (at != patch.size()) {
 		return std::nullopt;
+	}
+	std::size_t chunk = 0;
+	for (std::size_t g = 0; g < plan.groups.size(); ++g) {
+		Sections offset{};
+		for (std::uint64_t i = 0; i < plan.groups[g].chunks; ++i, ++chunk) {
+			plan.chunk_at[chunk] = offset;
+			plan.chunk_group[chunk] = static_cast<std::uint32_t>(g);
+			for (std::size_t s = 0; s < kSections; ++s) {
+				offset[s] += plan.chunks[chunk].sizes[s];
+			}
+		}
 	}
 	std::uint64_t memory = plan.content_total;
 	memory = add(memory, times(zstd_frames, zstd_stream_size(std::size_t{1} << header->window_log)));
@@ -203,12 +206,52 @@ private:
 	std::size_t count_ = 0;
 };
 
-// A zstd frame's checks before it is decompressed: one frame with a checksum, in a window the header allows.
+// A zstd frame's checks before it is decompressed: a magicless frame in a window the header allows.
 bool zstd_frame_fits(std::span<const std::byte> frame, std::uint64_t window_log) noexcept
 {
 	ZSTD_frameHeader header{};
-	return ZSTD_getFrameHeader(&header, frame.data(), frame.size()) == 0 && header.frameType == ZSTD_frame &&
-	       header.checksumFlag != 0 && header.windowSize <= (std::uint64_t{1} << window_log);
+	return ZSTD_getFrameHeader_advanced(&header, frame.data(), frame.size(), ZSTD_f_zstd1_magicless) == 0 &&
+	       header.frameType == ZSTD_frame && header.windowSize <= (std::uint64_t{1} << window_log);
+}
+
+// A magicless zstd stream in workspace for a window of 2^window_log, or none when zstd cannot start one.
+ZSTD_DStream *start_stream(const ZstdDecoder &zstd, std::span<std::byte> workspace, std::uint64_t window_log) noexcept
+{
+	ZSTD_DStream *stream = zstd.init_static(workspace.data(), workspace.size());
+	if (stream == nullptr ||
+	    ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_windowLogMax, static_cast<int>(window_log))) != 0 ||
+	    ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_format, ZSTD_f_zstd1_magicless)) != 0) {
+		return nullptr;
+	}
+	return stream;
+}
+
+// Decompresses the whole of a zstd frame into out, which it must fill exactly.
+bool decompress_whole(std::span<const std::byte> frame, std::span<std::byte> out, std::uint64_t window_log)
+{
+	const ZstdDecoder &zstd = zstd_decoder();
+	const std::size_t workspace_size = zstd_stream_size(std::size_t{1} << window_log);
+	const std::unique_ptr<std::byte[]> workspace = std::make_unique_for_overwrite<std::byte[]>(workspace_size);
+	ZSTD_DStream *stream = start_stream(zstd, {workspace.get(), workspace_size}, window_log);
+	if (stream == nullptr || !zstd_frame_fits(frame, window_log)) {
+		return false;
+	}
+	ZSTD_inBuffer in{frame.data(), frame.size(), 0};
+	ZSTD_outBuffer whole{out.data(), out.size(), 0};
+	std::size_t result = zstd.decompress(stream, &whole, &in);
+	if (ZSTD_isError(result) != 0 || whole.pos != out.size()) {
+		return false;
+	}
+	std::byte extra{};
+	ZSTD_outBuffer more{&extra, 1, 0};
+	while (result != 0) {
+		const std::size_t before = in.pos;
+		result = zstd.decompress(stream, &more, &in);
+		if (ZSTD_isError(result) != 0 || more.pos != 0 || (result != 0 && in.pos == before)) {
+			return false;
+		}
+	}
+	return in.pos == in.size;
 }
 
 class Applier {
@@ -228,14 +271,15 @@ public:
 		if (options_.stop.stop_requested()) {
 			return std::unexpected(make_error(ErrorCode::kCancelled, 0, "cancelled"));
 		}
-		for (std::size_t f = 0; f < plan_.frames.size(); ++f) {
-			if (plan_.frames[f].frame.codec == Codec::kZstd) {
+		const std::size_t frames = plan_.frame_at.size();
+		for (std::size_t f = 0; f < frames; ++f) {
+			if (plan_.frame(f).codec == Codec::kZstd) {
 				zstd_frames_.push_back(f);
 			}
 		}
 		content_ = std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(plan_.content_total));
-		progress_ = std::make_unique<std::atomic<std::uint64_t>[]>(plan_.frames.size());
-		frame_errors_.resize(plan_.frames.size());
+		progress_ = std::make_unique<std::atomic<std::uint64_t>[]>(frames);
+		frame_errors_.resize(frames);
 		Workers workers(plan_.workers, Workers::Wait::kSpin);
 		std::optional<Overlay> overlay;
 		if (header_.executable_aware()) {
@@ -289,9 +333,10 @@ private:
 		}
 		std::optional<Error> first;
 		for (std::size_t c = 0; c < chunks && !first; ++c) {
-			if (const std::optional<Error> &frame = frame_errors_[plan_.chunk_frame[c]]) {
-				first = frame;
-			} else if (chunk_errors_[c]) {
+			for (std::size_t s = 0; s < kSections && !first; ++s) {
+				first = frame_errors_[(plan_.chunk_group[c] * kSections) + s];
+			}
+			if (!first) {
 				first = chunk_errors_[c];
 			}
 		}
@@ -374,24 +419,22 @@ private:
 	void decode(std::size_t f)
 	{
 		const std::span<const std::byte> frame =
-			patch_.subspan(plan_.frame_at[f], static_cast<std::size_t>(plan_.frames[f].frame.size));
+			patch_.subspan(plan_.frame_at[f], static_cast<std::size_t>(plan_.frame(f).size));
 		const std::span<std::byte> content =
 			std::span(content_.get(), static_cast<std::size_t>(plan_.content_total))
 				.subspan(static_cast<std::size_t>(plan_.content_at[f]),
 					 static_cast<std::size_t>(plan_.content_size[f]));
 		if (!zstd_frame_fits(frame, header_.window_log)) {
-			fail_frame(f,
-				   invalid(plan_.frame_at[f],
-					   "a frame is not a zstd frame with a checksum that fits the stated window"));
+			fail_frame(f, invalid(plan_.frame_at[f],
+					      "a frame is not a zstd frame that fits the stated window"));
 			return;
 		}
 		const ZstdDecoder &zstd = zstd_decoder();
 		const std::size_t workspace_size = zstd_stream_size(std::size_t{1} << header_.window_log);
 		const std::unique_ptr<std::byte[]> workspace =
 			std::make_unique_for_overwrite<std::byte[]>(workspace_size);
-		ZSTD_DStream *stream = zstd.init_static(workspace.get(), workspace_size);
-		if (stream == nullptr || ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_windowLogMax,
-									 static_cast<int>(header_.window_log))) != 0) {
+		ZSTD_DStream *stream = start_stream(zstd, {workspace.get(), workspace_size}, header_.window_log);
+		if (stream == nullptr) {
 			fail_frame(f, make_error(ErrorCode::kOutOfMemory, plan_.frame_at[f], "zstd could not start"));
 			return;
 		}
@@ -467,30 +510,35 @@ private:
 		return guard_(old_, read, context);
 	}
 
-	// The chunk's content once its frame has decoded that far, or none when the frame failed.
-	std::optional<std::span<const std::byte>> chunk_content(std::size_t c) const noexcept
+	// The chunk's sections once their frames have decoded that far, or none when a frame failed.
+	std::optional<std::array<std::span<const std::byte>, kSections>> chunk_parts(std::size_t c) const noexcept
 	{
-		const std::size_t f = plan_.chunk_frame[c];
-		const std::uint64_t at = plan_.chunk_at[c];
-		const auto size = static_cast<std::size_t>(plan_.chunks[c].content);
-		if (plan_.frames[f].frame.codec == Codec::kRaw) {
-			return patch_.subspan(plan_.frame_at[f] + static_cast<std::size_t>(at), size);
+		std::array<std::span<const std::byte>, kSections> parts{};
+		for (std::size_t s = 0; s < kSections; ++s) {
+			const std::size_t f = (plan_.chunk_group[c] * kSections) + s;
+			const std::uint64_t at = plan_.chunk_at[c][s];
+			const auto size = static_cast<std::size_t>(plan_.chunks[c].sizes[s]);
+			if (plan_.frame(f).codec == Codec::kRaw) {
+				parts[s] = patch_.subspan(plan_.frame_at[f] + static_cast<std::size_t>(at), size);
+				continue;
+			}
+			const std::uint64_t need = at + size;
+			std::uint64_t seen = progress_[f].load(std::memory_order_acquire);
+			for (int done = 0, step = 1; seen < need && done < kSpins;
+			     done += step, step = std::min(step * 2, 16)) {
+				spin_step(step);
+				seen = progress_[f].load(std::memory_order_acquire);
+			}
+			while (seen < need) {
+				progress_[f].wait(seen, std::memory_order_acquire);
+				seen = progress_[f].load(std::memory_order_acquire);
+			}
+			if (seen == kFailed) {
+				return std::nullopt;
+			}
+			parts[s] = std::span<const std::byte>(content_.get() + plan_.content_at[f] + at, size);
 		}
-		const std::uint64_t need = at + size;
-		std::uint64_t seen = progress_[f].load(std::memory_order_acquire);
-		for (int done = 0, step = 1; seen < need && done < kSpins;
-		     done += step, step = std::min(step * 2, 16)) {
-			spin_step(step);
-			seen = progress_[f].load(std::memory_order_acquire);
-		}
-		while (seen < need) {
-			progress_[f].wait(seen, std::memory_order_acquire);
-			seen = progress_[f].load(std::memory_order_acquire);
-		}
-		if (seen == kFailed) {
-			return std::nullopt;
-		}
-		return std::span<const std::byte>(content_.get() + plan_.content_at[f] + at, size);
+		return parts;
 	}
 
 	void rebuild_chunk(std::size_t c)
@@ -503,44 +551,29 @@ private:
 		if (failed_.load(std::memory_order_relaxed)) {
 			return;
 		}
-		const std::optional<std::span<const std::byte>> content = chunk_content(c);
-		if (!content) {
+		const std::optional<std::array<std::span<const std::byte>, kSections>> parts = chunk_parts(c);
+		if (!parts) {
 			return;
 		}
-		if (std::optional<Error> error = rebuild_content(c, *content)) {
+		if (std::optional<Error> error = rebuild_content(c, *parts)) {
 			chunk_errors_[c] = std::move(error);
 			failed_.store(true, std::memory_order_relaxed);
 		}
 	}
 
-	std::optional<Error> rebuild_content(std::size_t c, std::span<const std::byte> content)
+	std::optional<Error> rebuild_content(std::size_t c,
+					     const std::array<std::span<const std::byte>, kSections> &parts)
 	{
-		const std::uint64_t offset = plan_.frame_at[plan_.chunk_frame[c]];
+		const std::uint64_t offset = plan_.frame_at[plan_.chunk_group[c] * kSections];
 		const std::uint64_t length = header_.chunk_length(c);
-		const std::byte *p = content.data();
-		const std::byte *const end = p + content.size();
-		std::uint64_t control_length = 0;
-		std::uint64_t runs_length = 0;
-		std::uint64_t others_length = 0;
-		if (!read_uleb(p, end, control_length) || !read_uleb(p, end, runs_length) ||
-		    !read_uleb(p, end, others_length)) {
-			return invalid(offset, "a chunk header is malformed");
+		const std::span<const std::byte> control = parts[kControl];
+		const std::span<const std::byte> runs_bytes = parts[kRuns];
+		const std::span<const std::byte> others = parts[kOthers];
+		const std::span<const std::byte> literals = parts[kLiterals];
+		const std::uint64_t others_length = others.size();
+		if (control.size() > header_.control_size) {
+			return invalid(offset, "a chunk has more control bytes than the header allows");
 		}
-		if (control_length > header_.control_size || runs_length > header_.runs_size) {
-			return invalid(offset, "a chunk has more control or run bytes than the header allows");
-		}
-		const auto left = static_cast<std::uint64_t>(end - p);
-		if (control_length > left || runs_length > left - control_length ||
-		    others_length > left - control_length - runs_length) {
-			return invalid(offset, "a chunk or the map ends early");
-		}
-		const std::span<const std::byte> control(p, static_cast<std::size_t>(control_length));
-		const std::span<const std::byte> runs_bytes(p + control_length, static_cast<std::size_t>(runs_length));
-		const std::span<const std::byte> others(p + control_length + runs_length,
-							static_cast<std::size_t>(others_length));
-		const std::span<const std::byte> literals(
-			p + control_length + runs_length + others_length,
-			static_cast<std::size_t>(left - control_length - runs_length - others_length));
 		Control check(control, 0, header_.old_size, length);
 		std::uint64_t copied = 0;
 		while (!check.at_end()) {
@@ -561,9 +594,7 @@ private:
 			return invalid(offset, "a chunk's zero runs do not match its copies");
 		}
 		if (literals.size() != length - copied) {
-			return invalid(offset, literals.size() < length - copied
-						       ? "a chunk or the map ends early"
-						       : "a frame holds more than what it is read for");
+			return invalid(offset, "a chunk's literals do not fill it");
 		}
 		const std::span<std::byte> target = out_.subspan(static_cast<std::size_t>(c * header_.chunk_size),
 								 static_cast<std::size_t>(length));
@@ -632,15 +663,7 @@ private:
 		std::span<const std::byte> map_bytes = frame;
 		if (exe.map_frame.codec == Codec::kZstd) {
 			decoded.resize(static_cast<std::size_t>(exe.map_size));
-			if (!zstd_frame_fits(frame, header_.window_log)) {
-				return failed(
-					ErrorCode::kInvalidPatch,
-					"a frame is not a zstd frame with a checksum that fits the stated window");
-			}
-			const std::size_t size =
-				ZSTD_decompress(decoded.data(), decoded.size(), frame.data(), frame.size());
-			if (ZSTD_isError(size) != 0 || size != decoded.size() ||
-			    ZSTD_findFrameCompressedSize(frame.data(), frame.size()) != frame.size()) {
+			if (!decompress_whole(frame, decoded, header_.window_log)) {
 				return failed(ErrorCode::kInvalidPatch, "the map's frame does not hold the map");
 			}
 			map_bytes = decoded;

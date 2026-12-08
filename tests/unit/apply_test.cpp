@@ -14,8 +14,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <zstd.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -86,7 +84,7 @@ Bytes with_header(const Bytes &patch, const weld::detail::Header &header)
 
 // A patch's index and where its frames start.
 struct Index {
-	std::vector<weld::detail::FrameEntry> frames;
+	std::vector<weld::detail::GroupEntry> groups;
 	std::vector<weld::detail::ChunkEntry> chunks;
 	std::size_t end = 0;
 };
@@ -98,12 +96,12 @@ Index index_of(const Bytes &patch)
 	weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
 	const weld::detail::Header header = *weld::detail::decode_header(input);
 	const auto count = static_cast<std::size_t>(header.chunk_count());
-	Index index{.frames = std::vector<weld::detail::FrameEntry>(count),
+	Index index{.groups = std::vector<weld::detail::GroupEntry>(count),
 		    .chunks = std::vector<weld::detail::ChunkEntry>(count),
 		    .end = 0};
-	const auto frames = weld::detail::decode_index(input, header, index.frames, index.chunks);
-	EXPECT_TRUE(frames.has_value());
-	index.frames.resize(frames ? *frames : 0);
+	const auto groups = weld::detail::decode_index(input, header, index.groups, index.chunks);
+	EXPECT_TRUE(groups.has_value());
+	index.groups.resize(groups ? *groups : 0);
 	index.end = static_cast<std::size_t>(input.offset());
 	return index;
 }
@@ -120,7 +118,7 @@ Bytes with_index_bytes(const Bytes &patch, const Bytes &index)
 Bytes with_index(const Bytes &patch, const Index &index)
 {
 	Bytes bytes;
-	weld::detail::encode_index(index.frames, index.chunks, header_of(patch).chunk_hashes(), bytes);
+	weld::detail::encode_index(index.groups, index.chunks, header_of(patch).chunk_hashes(), bytes);
 	return with_index_bytes(patch, bytes);
 }
 
@@ -186,7 +184,7 @@ TEST(ApplyErrors, InvalidPatch)
 
 	const Bytes unrelated = random_bytes(5000, 2, 4);
 	const Bytes literal_patch = *weld::diff(pair.old_data, unrelated);
-	ASSERT_EQ(index_of(literal_patch).frames[0].frame.codec, weld::detail::Codec::kZstd);
+	ASSERT_EQ(index_of(literal_patch).groups[0].frames[weld::detail::kLiterals].codec, weld::detail::Codec::kZstd);
 	header = header_of(literal_patch);
 	header.window_log = weld::detail::kMinWindowLog;
 	EXPECT_EQ(apply_error(pair.old_data, with_header(literal_patch, header)), ErrorCode::kInvalidPatch);
@@ -204,24 +202,24 @@ TEST(ApplyErrors, Unsupported)
 	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kUnsupported);
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
 	Index index = index_of(pair.patch);
-	index.frames[0].frame.codec = static_cast<weld::detail::Codec>(weld::detail::kCodecs);
+	index.groups[0].frames[0].codec = static_cast<weld::detail::Codec>(weld::detail::kCodecs);
 	EXPECT_EQ(apply_error(pair.old_data, with_index(pair.patch, index)), ErrorCode::kUnsupported);
 }
 
-// A patch of a few small chunks, in frames of about frame_content bytes of content.
+// A patch of a few small chunks, in groups of about group_content bytes of sections.
 Pair small_chunks_pair(std::size_t size, std::uint32_t seed, std::uint64_t chunk_size,
-		       std::uint64_t frame_content = weld::detail::kFrameContent)
+		       std::uint64_t group_content = weld::detail::kGroupContent)
 {
 	Pair pair{random_bytes(size, seed, 64), {}, {}};
 	pair.new_data = weld_test::mutate(pair.old_data, seed + 1, 3);
 	pair.patch = *weld::detail::diff(
 		pair.old_data, pair.new_data, {.level = 3},
-		{.chunk_size = chunk_size, .check_buffers = std::nullopt, .frame_content = frame_content});
+		{.chunk_size = chunk_size, .check_buffers = std::nullopt, .group_content = group_content});
 	return pair;
 }
 
 // A patch of a few chunks that is too large to be compact, so its index states the chunks' hashes.
-Pair hashed_chunks_pair(std::uint64_t frame_content)
+Pair hashed_chunks_pair(std::uint64_t group_content)
 {
 	Pair pair{random_bytes(6000, 21, 64), {}, {}};
 	pair.new_data = weld_test::mutate(pair.old_data, 22, 3);
@@ -229,19 +227,19 @@ Pair hashed_chunks_pair(std::uint64_t frame_content)
 	pair.new_data.insert(pair.new_data.begin() + 2000, noise.begin(), noise.end());
 	pair.patch = *weld::detail::diff(
 		pair.old_data, pair.new_data, {.level = 3},
-		{.chunk_size = 2500, .check_buffers = std::nullopt, .frame_content = frame_content});
+		{.chunk_size = 2500, .check_buffers = std::nullopt, .group_content = group_content});
 	return pair;
 }
 
 TEST(ApplyErrors, IndexAndFrames)
 {
-	for (const std::uint64_t frame_content : {std::uint64_t{1}, weld::detail::kFrameContent}) {
-		SCOPED_TRACE(frame_content);
-		const Pair pair = hashed_chunks_pair(frame_content);
+	for (const std::uint64_t group_content : {std::uint64_t{1}, weld::detail::kGroupContent}) {
+		SCOPED_TRACE(group_content);
+		const Pair pair = hashed_chunks_pair(group_content);
 		const Index index = index_of(pair.patch);
 		ASSERT_TRUE(header_of(pair.patch).chunk_hashes());
 		ASSERT_GT(index.chunks.size(), 2U);
-		ASSERT_EQ(index.frames.size(), frame_content == 1 ? index.chunks.size() : 1U);
+		ASSERT_EQ(index.groups.size(), group_content == 1 ? index.chunks.size() : 1U);
 		ASSERT_EQ(apply_error(pair.old_data, pair.patch), std::nullopt);
 		// A changed old file fails a chunk's hash first, and is reported as the old file that does not match.
 		for (const std::size_t at : {std::size_t{100}, pair.old_data.size() - 1}) {
@@ -262,11 +260,13 @@ TEST(ApplyErrors, IndexAndFrames)
 		// A frame stated one byte longer or shorter than it is, and a chunk's content one byte larger or smaller.
 		for (const bool longer : {true, false}) {
 			Index changed = index;
-			changed.frames[0].frame.size = index.frames[0].frame.size + (longer ? 1 : 0) - (longer ? 0 : 1);
+			weld::detail::Frame &frame = changed.groups[0].frames[weld::detail::kControl];
+			frame.size = frame.size + (longer ? 1 : 0) - (longer ? 0 : 1);
 			EXPECT_EQ(apply_error(pair.old_data, with_index(pair.patch, changed)), ErrorCode::kInvalidPatch)
 				<< longer;
 			changed = index;
-			changed.chunks[1].content = index.chunks[1].content + (longer ? 1 : 0) - (longer ? 0 : 1);
+			std::uint64_t &size = changed.chunks[1].sizes[weld::detail::kControl];
+			size = size + (longer ? 1 : 0) - (longer ? 0 : 1);
 			EXPECT_EQ(apply_error(pair.old_data, with_index(pair.patch, changed)), ErrorCode::kInvalidPatch)
 				<< longer;
 		}
@@ -279,8 +279,8 @@ TEST(ApplyErrors, IndexAndFrames)
 						   testing::Optional(ErrorCode::kNewMismatch)));
 			for (const bool more : {true, false}) {
 				changed = index;
-				changed.frames.back().chunks =
-					index.frames.back().chunks + (more ? 1 : 0) - (more ? 0 : 1);
+				changed.groups.back().chunks =
+					index.groups.back().chunks + (more ? 1 : 0) - (more ? 0 : 1);
 				EXPECT_EQ(apply_error(pair.old_data, with_index(pair.patch, changed)),
 					  ErrorCode::kInvalidPatch)
 					<< more;
@@ -289,31 +289,37 @@ TEST(ApplyErrors, IndexAndFrames)
 		// An empty zstd frame, a size that overflows 64 bits, and one in more bytes than it needs.
 		const auto with_first_size = [&](const Bytes &size, weld::detail::Codec codec) {
 			Bytes out;
-			weld::detail::put_uleb(out, index.frames.size());
-			for (std::size_t f = 0; f < index.frames.size(); ++f) {
-				weld::detail::put_uleb(
-					out, static_cast<std::uint64_t>(f == 0 ? codec : index.frames[f].frame.codec));
-				if (f == 0) {
-					out.insert(out.end(), size.begin(), size.end());
-				} else {
-					weld::detail::put_uleb(out, index.frames[f].frame.size);
+			weld::detail::put_uleb(out, index.groups.size());
+			for (std::size_t g = 0; g < index.groups.size(); ++g) {
+				weld::detail::put_uleb(out, index.groups[g].chunks);
+				for (std::size_t s = 0; s < weld::detail::kSections; ++s) {
+					const weld::detail::Frame &frame = index.groups[g].frames[s];
+					const bool first = g == 0 && s == 0;
+					weld::detail::put_uleb(out,
+							       static_cast<std::uint64_t>(first ? codec : frame.codec));
+					if (first) {
+						out.insert(out.end(), size.begin(), size.end());
+					} else {
+						weld::detail::put_uleb(out, frame.size);
+					}
 				}
-				weld::detail::put_uleb(out, index.frames[f].chunks);
 			}
 			for (const weld::detail::ChunkEntry &chunk : index.chunks) {
-				weld::detail::put_uleb(out, chunk.content);
+				for (const std::uint64_t part : chunk.sizes) {
+					weld::detail::put_uleb(out, part);
+				}
 				out.insert(out.end(), chunk.hash.begin(), chunk.hash.end());
 			}
 			EXPECT_TRUE(header_of(pair.patch).chunk_hashes());
 			return with_index_bytes(pair.patch, out);
 		};
-		const weld::detail::Codec codec = index.frames[0].frame.codec;
+		const weld::detail::Codec codec = index.groups[0].frames[0].codec;
 		EXPECT_EQ(apply_error(pair.old_data, with_first_size(Bytes{std::byte{0}}, weld::detail::Codec::kZstd)),
 			  ErrorCode::kInvalidPatch);
 		Bytes overflow(9, std::byte{0xFF});
 		overflow.push_back(std::byte{0x02});
 		EXPECT_EQ(apply_error(pair.old_data, with_first_size(overflow, codec)), ErrorCode::kInvalidPatch);
-		const std::uint64_t size = index.frames[0].frame.size;
+		const std::uint64_t size = index.groups[0].frames[0].size;
 		ASSERT_LT(size, std::uint64_t{1} << 21);
 		const Bytes padded{static_cast<std::byte>((size & 0x7F) | 0x80),
 				   static_cast<std::byte>(((size >> 7) & 0x7F) | 0x80),
@@ -424,8 +430,7 @@ TEST(ApplyErrors, OutOfMemory)
 	}
 	const Pair pair = make_pair(3000, 6);
 	weld::detail::Header header = header_of(pair.patch);
-	header.new_size = std::uint64_t{1} << 62;
-	header.chunk_size = header.new_size;
+	header.group_size = std::uint64_t{1} << 62;
 	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header), {.memory_limit = ~std::uint64_t{0}}),
 		  ErrorCode::kOutOfMemory);
 }
@@ -809,20 +814,7 @@ TEST(ApplyHardening, OffsetsAboveFourGiB)
 	Bytes runs;
 	put_uleb(runs, 300);
 	put_uleb(runs, 200);
-	Bytes body;
-	put_uleb(body, control.size());
-	put_uleb(body, runs.size());
-	put_uleb(body, 200);
-	body.insert(body.end(), control.begin(), control.end());
-	body.insert(body.end(), runs.begin(), runs.end());
-	body.insert(body.end(), 200, std::byte{1});
-	body.insert(body.end(), literal.begin(), literal.end());
-
-	Bytes frame(ZSTD_compressBound(body.size()));
-	ZSTD_CCtx *context = ZSTD_createCCtx();
-	ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, 1);
-	frame.resize(ZSTD_compress2(context, frame.data(), frame.size(), body.data(), body.size()));
-	ZSTD_freeCCtx(context);
+	const Bytes others(200, std::byte{1});
 
 	weld::detail::Header header;
 	header.old_size = HugeOld::kSize;
@@ -831,13 +823,19 @@ TEST(ApplyHardening, OffsetsAboveFourGiB)
 	header.window_log = 20;
 	header.chunk_size = new_data.size();
 	header.control_size = control.size();
-	header.runs_size = runs.size();
+	header.group_size = control.size() + runs.size() + others.size() + literal.size();
 	Bytes patch = weld::detail::encode_header(header);
-	const std::array<weld::detail::FrameEntry, 1> frames{
-		{{.frame = {.codec = weld::detail::Codec::kZstd, .size = frame.size()}, .chunks = 1}}};
-	const std::array<weld::detail::ChunkEntry, 1> chunks{{{.content = body.size(), .hash = {}}}};
-	weld::detail::encode_index(frames, chunks, false, patch);
-	patch.insert(patch.end(), frame.begin(), frame.end());
+	const weld::detail::Sections sizes{control.size(), runs.size(), others.size(), literal.size()};
+	weld::detail::GroupEntry group{.chunks = 1, .frames = {}};
+	for (std::size_t s = 0; s < weld::detail::kSections; ++s) {
+		group.frames[s] = {.codec = weld::detail::Codec::kRaw, .size = sizes[s]};
+	}
+	const std::array<weld::detail::ChunkEntry, 1> chunks{{{.sizes = sizes, .hash = {}}}};
+	weld::detail::encode_index(std::span(&group, 1), chunks, false, patch);
+	for (const Bytes *section :
+	     std::array<const Bytes *, weld::detail::kSections>{&control, &runs, &others, &literal}) {
+		patch.insert(patch.end(), section->begin(), section->end());
+	}
 
 	HugeOld old_file;
 	weld::detail::SpanSource source{patch};

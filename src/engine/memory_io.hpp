@@ -50,8 +50,8 @@ struct SpanSource {
 	}
 };
 
-// Patches of fewer bytes are decompressed on the calling thread: a second thread takes about 0.1 ms to start and
-// stop, longer than their bodies take to decompress.
+// The first group of patches of fewer bytes is read on the calling thread: a second thread takes about 0.1 ms to
+// start and stop, longer than their bodies take to decompress.
 inline constexpr std::uint64_t kPipelinedPatch = std::uint64_t{128} << 10;
 // The finder starts at most this many threads on large in-memory inputs (and at most 16 when buffered, keeping what
 // starting them allocates within kThreadAllowance), scaling up from one per kFinderBytesPerThread bytes of old.
@@ -65,7 +65,8 @@ inline constexpr std::uint64_t kWriteBehindRatio = 100;
 
 // The threads apply_buffered and apply_in_memory use besides the calling one.
 struct ApplyThreads {
-	// zstd decompression on a second thread that works ahead of the copies; the patch reader then runs there.
+	// For an executable-aware patch, the first group read on a second thread while old is predicted; the patch reader
+	// then runs there.
 	bool decompress = false;
 	// The new file's writes and hash on a further thread, for new files of write_from to write_up_to bytes; the writer
 	// then runs there.
@@ -87,8 +88,6 @@ struct BufferSizes {
 	// A short second window for copies away from the first; copies at least this long are read straight in.
 	std::size_t back_window = std::size_t{64} << 10;
 	std::size_t output = kOutputBufferSize;
-	// How much the decompressing thread delivers at a time.
-	std::size_t slice = std::size_t{64} << 10;
 	// On Linux, byte buffers of this size or more are mapped on their own with transparent huge pages: a fresh
 	// 4 KiB page can cost more to fault in than the copies through it.
 	std::size_t map_from = std::size_t{2} << 20;
@@ -97,18 +96,13 @@ struct BufferSizes {
 	std::uint64_t stream_percent = 125;
 };
 
-// Small enough that inputs of a few KB, in chunks of 1 KB, cross every boundary of the chunks, windows and slices.
-inline constexpr BufferSizes kSmallBuffers{.old_window = 4096, .back_window = 256, .output = 1024, .slice = 512};
+// Small enough that inputs of a few KB, in chunks of 1 KB, cross every boundary of the chunks and windows.
+inline constexpr BufferSizes kSmallBuffers{.old_window = 4096, .back_window = 256, .output = 1024};
 // kSmallBuffers that gather every chunk, and that stream every chunk short of reading ten thousand times as much.
-inline constexpr BufferSizes kSmallGathered{.old_window = 4096,
-					    .back_window = 256,
-					    .output = 1024,
-					    .slice = 512,
-					    .stream_percent = 0};
+inline constexpr BufferSizes kSmallGathered{.old_window = 4096, .back_window = 256, .output = 1024, .stream_percent = 0};
 inline constexpr BufferSizes kSmallStreamed{.old_window = 4096,
 					    .back_window = 256,
 					    .output = 1024,
-					    .slice = 512,
 					    .stream_percent = 1'000'000};
 
 // apply with the given threads and buffer sizes. The patch reader and the writer must not need the calling thread
@@ -144,7 +138,7 @@ struct DiffLayout {
 	std::uint64_t chunk_size = kChunkSize;
 	// When set, the check reads old through buffers of these sizes instead of in place.
 	std::optional<BufferSizes> check_buffers;
-	std::uint64_t frame_content = kFrameContent;
+	std::uint64_t group_content = kGroupContent;
 };
 
 std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old_data,

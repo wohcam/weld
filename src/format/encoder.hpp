@@ -13,6 +13,7 @@
 #if WELD_IMPORT_STD
 import std;
 #else
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -33,18 +34,22 @@ struct EncodeOptions {
 	std::uint64_t memory_budget = 0;
 	std::uint64_t held = 0;
 	std::uint64_t chunk_size = kChunkSize;
-	std::uint64_t frame_content = kFrameContent;
+	std::uint64_t group_content = kGroupContent;
 };
 
-// The chunks' contents, one after another, before they are compressed.
+// The chunks' sections before they are compressed: each kind of section of every chunk one after another, and each
+// chunk's sizes.
 struct PreparedPatch {
-	std::vector<std::byte> body;
-	// Where each chunk's content ends in body.
-	std::vector<std::size_t> chunk_ends;
+	std::array<std::vector<std::byte>, kSections> sections;
+	std::vector<Sections> chunks;
 	std::uint64_t chunk_size = 0;
 	std::uint64_t max_control = 0;
-	std::uint64_t max_runs = 0;
 };
+
+// Bytes of a prepared patch's sections, and what holding them takes.
+std::uint64_t prepared_size(const PreparedPatch &prepared) noexcept;
+std::uint64_t prepared_capacity(const PreparedPatch &prepared) noexcept;
+void release(PreparedPatch &prepared) noexcept;
 
 // The hashes a patch states: of old as it is, of new, and of each chunk of new when there is more than one.
 struct PatchHashes {
@@ -92,9 +97,9 @@ struct ExeEncoding {
 PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers = nullptr);
 
-// Groups the chunks into frames of about options.frame_content bytes of content, compresses each frame and any
-// executable map, kept as it is where that is no larger, and writes the final patch bytes. With workers, frames are
-// compressed side by side on them.
+// Groups the chunks into groups of about options.group_content bytes of sections, compresses each group's section
+// streams and any executable map in frames of their own, kept as they are where that is no larger, and writes the final
+// patch bytes. With workers, frames are compressed side by side on them.
 std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared, std::uint64_t old_size,
 							  std::uint64_t new_size, const PatchHashes &hashes,
 							  const EncodeOptions &options,

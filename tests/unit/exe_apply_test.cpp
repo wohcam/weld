@@ -100,13 +100,15 @@ Bytes with_header(const Bytes &patch, const Header &header)
 	return result;
 }
 
-// content as one zstd frame. A window_log leaves the content's size out of the frame header, which then states
-// that window.
-Bytes frame_of(const Bytes &content, bool checksum = true, int window_log = 0)
+// content as one zstd frame, without its magic number unless asked. A window_log leaves the content's size out of the
+// frame header, which then states that window.
+Bytes frame_of(const Bytes &content, bool magicless = true, int window_log = 0)
 {
 	Bytes frame(ZSTD_compressBound(content.size()) + ZSTD_CStreamOutSize());
 	ZSTD_CCtx *context = ZSTD_createCCtx();
-	ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, checksum ? 1 : 0);
+	if (magicless) {
+		ZSTD_CCtx_setParameter(context, ZSTD_c_format, ZSTD_f_zstd1_magicless);
+	}
 	ZSTD_inBuffer in{content.data(), content.size(), 0};
 	ZSTD_outBuffer out{frame.data(), frame.size(), 0};
 	if (window_log != 0) {
@@ -126,9 +128,9 @@ std::size_t index_end(const Bytes &patch)
 	weld::detail::SpanSource source{patch};
 	weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
 	const Header header = *weld::detail::decode_header(input);
-	std::vector<weld::detail::FrameEntry> frames(static_cast<std::size_t>(header.chunk_count()));
-	std::vector<weld::detail::ChunkEntry> chunks(frames.size());
-	EXPECT_TRUE(weld::detail::decode_index(input, header, frames, chunks).has_value());
+	std::vector<weld::detail::GroupEntry> groups(static_cast<std::size_t>(header.chunk_count()));
+	std::vector<weld::detail::ChunkEntry> chunks(groups.size());
+	EXPECT_TRUE(weld::detail::decode_index(input, header, groups, chunks).has_value());
 	return static_cast<std::size_t>(input.offset());
 }
 
@@ -396,7 +398,7 @@ TEST(ExeApply, TheMapHasAFrameOfItsOwn)
 	longer.push_back(std::byte{0});
 	EXPECT_EQ(result(with_frame(frame_of(longer))), ErrorCode::kInvalidPatch);
 	EXPECT_EQ(result(with_frame(frame_of(Bytes(map.begin(), map.end() - 1)))), ErrorCode::kInvalidPatch);
-	// A frame without a checksum, and one with a larger window than the header states.
+	// A frame with zstd's magic number, and one with a larger window than the header states.
 	EXPECT_EQ(result(with_frame(frame_of(map, false))), ErrorCode::kInvalidPatch);
 	EXPECT_EQ(result(with_frame(frame_of(map, true, static_cast<int>(header.window_log) + 1))),
 		  ErrorCode::kInvalidPatch);

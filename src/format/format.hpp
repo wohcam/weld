@@ -60,7 +60,7 @@ inline constexpr std::uint64_t kTableUnitBytes = 8;
 // The finder reads old through a window of this size when old is not in memory.
 inline constexpr std::uint64_t kFinderWindow = std::uint64_t{1} << 20;
 
-// How a frame of the patch holds its content.
+// How a frame of the patch holds its content: as it is, or as a zstd frame in the magicless format.
 enum class Codec : std::uint8_t { kRaw = 0, kZstd = 1 };
 inline constexpr std::uint64_t kCodecs = 2;
 
@@ -70,24 +70,33 @@ struct Frame {
 	std::uint64_t size = 0;
 };
 
-// A frame of the index: its codec and size, and how many chunks after those of the frames before it it holds.
-struct FrameEntry {
-	Frame frame;
+// A chunk's sections, in the order their streams follow each other in a group.
+inline constexpr std::size_t kControl = 0;
+inline constexpr std::size_t kRuns = 1;
+inline constexpr std::size_t kOthers = 2;
+inline constexpr std::size_t kLiterals = 3;
+inline constexpr std::size_t kSections = 4;
+using Sections = std::array<std::uint64_t, kSections>;
+
+// A group of the index: how many chunks, after those of the groups before it, it holds, and the frame of each of its
+// sections' streams. Each stream is its chunks' sections of that kind one after another.
+struct GroupEntry {
 	std::uint64_t chunks = 0;
+	std::array<Frame, kSections> frames{};
 };
 
-// A chunk of the index: the bytes of its content in its frame, and its hash, stated only when there is more than one
-// chunk.
+// A chunk of the index: the bytes of each of its sections, and its hash, which the index states only when there is
+// more than one chunk and the patch is not compact.
 struct ChunkEntry {
-	std::uint64_t content = 0;
+	Sections sizes{};
 	ChunkHash hash{};
 };
 
-// What the applier holds of the index per chunk: there are no more frames than chunks.
-inline constexpr std::uint64_t kEntryBytes = 48;
-static_assert(sizeof(FrameEntry) + sizeof(ChunkEntry) <= kEntryBytes);
-// weld's differ starts a new frame after the chunk that brings a frame's content to this many bytes.
-inline constexpr std::uint64_t kFrameContent = std::uint64_t{32} << 20;
+// What the applier holds of the index per chunk: there are no more groups than chunks.
+inline constexpr std::uint64_t kEntryBytes = 128;
+static_assert(sizeof(GroupEntry) + sizeof(ChunkEntry) <= kEntryBytes);
+// weld's differ starts a new group after the chunk that brings a group's sections to this many bytes.
+inline constexpr std::uint64_t kGroupContent = std::uint64_t{32} << 20;
 
 struct ExeGroup {
 	std::uint64_t rules = kExeRules;
@@ -110,7 +119,8 @@ struct Header {
 	std::uint64_t window_log = kMinWindowLog;
 	std::uint64_t chunk_size = 0;
 	std::uint64_t control_size = 0;
-	std::uint64_t runs_size = 0;
+	// No group's sections hold more bytes than this.
+	std::uint64_t group_size = 0;
 	// Present when flags has kExecutableAware.
 	ExeGroup exe;
 
@@ -176,16 +186,18 @@ Error input_error(const PatchInput &input, std::string_view what) noexcept;
 std::vector<std::byte> encode_header(const Header &header);
 std::expected<Header, Error> decode_header(PatchInput &input) noexcept;
 // Appends the index to out, with the chunks' hashes when hashes is set.
-void encode_index(std::span<const FrameEntry> frames, std::span<const ChunkEntry> chunks, bool hashes,
+void encode_index(std::span<const GroupEntry> groups, std::span<const ChunkEntry> chunks, bool hashes,
 		  std::vector<std::byte> &out);
-// Reads the index into frames and chunks, which hold the header's chunk_count() entries each, and returns how many
-// frames it has.
-std::expected<std::size_t, Error> decode_index(PatchInput &input, const Header &header, std::span<FrameEntry> frames,
+// Reads the index into groups and chunks, which hold the header's chunk_count() entries each, and returns how many
+// groups it has.
+std::expected<std::size_t, Error> decode_index(PatchInput &input, const Header &header, std::span<GroupEntry> groups,
 					       std::span<ChunkEntry> chunks) noexcept;
+// The bytes of each section stream of each group, from the chunks the index gives it.
+std::vector<Sections> group_sections(std::span<const GroupEntry> groups, std::span<const ChunkEntry> chunks);
 
 std::uint64_t memory_needed(const Header &header) noexcept;
-// The bytes the applier's finder needs for its taken-bytes bitmap and read window beyond the chunk and source
-// buffers, which it borrows before the first chunk.
+// The bytes the applier's finder needs for its taken-bytes bitmap and read window beyond the source buffers, which it
+// borrows before the first chunk.
 std::uint64_t finder_extra(const Header &header) noexcept;
 PatchInfo patch_info(const Header &header) noexcept;
 

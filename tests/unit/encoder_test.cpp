@@ -157,11 +157,10 @@ TEST(PreparePatch, ParallelMatchesSerialAcrossChunkBoundaries)
 		weld::detail::Workers workers(threads);
 		const weld::detail::PreparedPatch parallel =
 			weld::detail::prepare_patch(old_data, new_data, copies, kChunk, &workers);
-		EXPECT_EQ(parallel.body, serial.body) << threads;
-		EXPECT_EQ(parallel.chunk_ends, serial.chunk_ends) << threads;
+		EXPECT_EQ(parallel.sections, serial.sections) << threads;
+		EXPECT_EQ(parallel.chunks, serial.chunks) << threads;
 		EXPECT_EQ(parallel.chunk_size, serial.chunk_size) << threads;
 		EXPECT_EQ(parallel.max_control, serial.max_control) << threads;
-		EXPECT_EQ(parallel.max_runs, serial.max_runs) << threads;
 	}
 }
 

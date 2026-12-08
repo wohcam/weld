@@ -334,7 +334,7 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 									   .memory_budget = options.memory_budget,
 									   .held = inputs_held,
 									   .chunk_size = layout.chunk_size,
-									   .frame_content = layout.frame_content},
+									   .group_content = layout.group_content},
 									  &exe, &workers);
 	if (!patch) {
 		return patch;
@@ -386,7 +386,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		return std::unexpected(cancelled());
 	}
 	PreparedPatch c0_prep = prepare_patch(old_data, new_data, copies, layout.chunk_size, &workers);
-	const std::uint64_t c0_raw = c0_prep.body.size();
+	const std::uint64_t c0_raw = prepared_size(c0_prep);
 
 	PatchHashes hashes;
 	{
@@ -404,7 +404,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 										 .memory_budget = options.memory_budget,
 										 .held = inputs_held + extra_held,
 										 .chunk_size = layout.chunk_size,
-										 .frame_content = layout.frame_content},
+										 .group_content = layout.group_content},
 										nullptr, &workers);
 		return res;
 	};
@@ -488,10 +488,10 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		}
 		std::uint64_t pending_held = 0;
 		for (const PendingCandidate &p : pending) {
-			pending_held += p.prepared.body.capacity() + p.map_bytes.capacity();
+			pending_held += prepared_capacity(p.prepared) + p.map_bytes.capacity();
 		}
 		const std::uint64_t retained = (best ? best->capacity() : 0) +
-					       (old_refs.capacity() * sizeof(Reference)) + c0_prep.body.capacity() +
+					       (old_refs.capacity() * sizeof(Reference)) + prepared_capacity(c0_prep) +
 					       pending_held;
 		copies = find_copies(predicted->old_prime_span(), new_data, workers, options,
 				     defer_workers ? requested_workers : 1U,
@@ -505,15 +505,15 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		if (candidate + 1 == kCandidates) {
 			release(copies);
 		}
-		const std::uint64_t cand_raw = cand_prep.body.size() + predicted->map_bytes.size();
+		const std::uint64_t cand_raw = prepared_size(cand_prep) + predicted->map_bytes.size();
 
 		if (candidate == 0 && !best) {
 			if (c0_raw >= kSkipC0MinRaw && cand_raw < c0_raw - (c0_raw / 20)) {
-				release(c0_prep.body);
+				release(c0_prep);
 			} else {
 				const std::uint64_t extra = (old_refs.capacity() * sizeof(Reference)) +
 							    (copies.capacity() * sizeof(Copy)) +
-							    cand_prep.body.capacity();
+							    prepared_capacity(cand_prep);
 				std::expected<std::vector<std::byte>, Error> c0 = compress_c0(extra);
 				if (!c0) {
 					return c0;
@@ -527,7 +527,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 
 		const bool defer_compress =
 			candidate + 1 == kCandidates ||
-			(workers.count() > 1 && (options.memory_budget == 0 || cand_prep.body.capacity() <= c0_raw));
+			(workers.count() > 1 && (options.memory_budget == 0 || prepared_capacity(cand_prep) <= c0_raw));
 		if (defer_compress) {
 			pending.push_back({.prepared = std::move(cand_prep),
 					   .map_bytes = std::move(predicted->map_bytes),
@@ -551,7 +551,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 				      .memory_budget = options.memory_budget,
 				      .held = encode_held,
 				      .chunk_size = layout.chunk_size,
-				      .frame_content = layout.frame_content},
+				      .group_content = layout.group_content},
 				     &exe, &workers);
 		if (!patch) {
 			return patch;
@@ -574,9 +574,9 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 						  .window_log = options.window_log,
 						  .threads = workers.count(),
 						  .chunk_size = layout.chunk_size,
-						  .frame_content = layout.frame_content};
-			const std::size_t body0 = pending[0].prepared.body.size();
-			const std::size_t body1 = pending[1].prepared.body.size();
+						  .group_content = layout.group_content};
+			const auto body0 = static_cast<std::size_t>(prepared_size(pending[0].prepared));
+			const auto body1 = static_cast<std::size_t>(prepared_size(pending[1].prepared));
 			const unsigned j0 = zstd_workers(body0, probe, 0);
 			const unsigned j1 = zstd_workers(body1, probe, 0);
 			// Each body's jobs run on its own workers. Splitting the threads between the bodies leaves one whose
@@ -592,8 +592,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 				w1 = std::min(j1, total_t - w0);
 			}
 			const std::uint64_t both_held =
-				base_held + pending[0].prepared.body.capacity() + pending[0].map_bytes.capacity() +
-				pending[1].prepared.body.capacity() + pending[1].map_bytes.capacity() +
+				base_held + prepared_capacity(pending[0].prepared) + pending[0].map_bytes.capacity() +
+				prepared_capacity(pending[1].prepared) + pending[1].map_bytes.capacity() +
 				ZSTD_compressBound(body0) + ZSTD_compressBound(body1);
 			bool parallel = true;
 			if (options.memory_budget != 0) {
@@ -627,7 +627,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 								   .memory_budget = 0,
 								   .held = 0,
 								   .chunk_size = layout.chunk_size,
-								   .frame_content = layout.frame_content},
+								   .group_content = layout.group_content},
 								  &exe);
 				});
 				for (std::size_t i = 0; i < 2; ++i) {
@@ -644,7 +644,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		for (std::size_t i = 0; i < pending.size(); ++i) {
 			std::uint64_t rest_held = 0;
 			for (std::size_t j = i + 1; j < pending.size(); ++j) {
-				rest_held += pending[j].prepared.body.capacity() + pending[j].map_bytes.capacity();
+				rest_held += prepared_capacity(pending[j].prepared) + pending[j].map_bytes.capacity();
 			}
 			const ExeEncoding exe{.group = pending[i].group,
 					      .map = pending[i].map_bytes,
@@ -657,7 +657,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 					      .memory_budget = options.memory_budget,
 					      .held = inputs_held + (best ? best->capacity() : 0) + rest_held,
 					      .chunk_size = layout.chunk_size,
-					      .frame_content = layout.frame_content},
+					      .group_content = layout.group_content},
 					     &exe, &workers);
 			if (!patch) {
 				return patch;

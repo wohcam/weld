@@ -66,7 +66,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 	const weld::DiffOptions options{.level = kLevels[settings % kLevels.size()], .threads = 1};
 	const weld::detail::DiffLayout layout{.chunk_size = std::uint64_t{64} << ((settings / kLevels.size()) % 8),
 					      .check_buffers = weld::detail::kSmallBuffers,
-					      .frame_content = std::uint64_t{1} << (((settings / 32) % 8) * 3)};
+					      .group_content = std::uint64_t{1} << (((settings / 32) % 8) * 3)};
 
 	// Any map is valid: a poor one only gives the copies a worse old to read.
 	const auto forced = weld::detail::diff_executable(old_data, new_data, map, options, layout);
