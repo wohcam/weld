@@ -27,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -38,6 +39,8 @@ namespace {
 // A frame's decoder publishes its progress at least this often, so that the chunks it holds can be rebuilt while it
 // goes on.
 constexpr std::size_t kSlice = std::size_t{1} << 20;
+// The pages that touch_output and touch_old fault in, at most as large as the system's.
+constexpr std::size_t kPage = 4096;
 // Leaves of old one task hashes.
 constexpr std::size_t kOldLeavesPerTask = 4;
 // What the applier holds per chunk besides the index: its group, where its sections start, and its error.
@@ -173,7 +176,7 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 	const std::uint64_t old_tasks = (leaves_of(header->old_size) + kOldLeavesPerTask - 1) / kOldLeavesPerTask;
 	plan.workers = static_cast<unsigned>(
 		std::min<std::uint64_t>(threads, add(add(coded_frames, count), options.verify_old ? old_tasks : 0)));
-	memory = add(memory, times(plan.workers, kThreadAllowance));
+	memory = add(memory, times(add(plan.workers, header->executable_aware() ? 2 : 0), kThreadAllowance));
 	if (memory > limit) {
 		return std::nullopt;
 	}
@@ -208,6 +211,16 @@ private:
 	std::size_t capacity_;
 	std::size_t count_ = 0;
 };
+
+// A thread that runs body until asked to stop, or none when the system cannot start one.
+template<class Body> std::jthread thread_of(Body body) noexcept
+{
+	try {
+		return std::jthread(std::move(body));
+	} catch (const std::exception &) {
+		return {};
+	}
+}
 
 // Why a frame failed to decode, and where in the frame.
 struct FrameFault {
@@ -306,13 +319,24 @@ public:
 		progress_ = std::make_unique<std::atomic<std::uint64_t>[]>(frames);
 		frame_errors_.resize(frames);
 		Workers workers(plan_.workers, Workers::Wait::kSpin);
+		std::expected<std::span<std::byte>, Error> made = target.make(target.context, header_.new_size);
+		if (!made) {
+			return std::unexpected(std::move(made.error()));
+		}
+		out_ = *made;
+		reuse_ = target.reuse && header_.chunk_hashes();
 		std::optional<Overlay> overlay;
 		if (header_.executable_aware()) {
 			// The frames do not depend on old as the map predicts it, so they decode on threads of their own
-			// meanwhile.
+			// meanwhile, and two more threads fault the output's and old's pages in: faulted in by all the workers
+			// at once later, they cost them several times as much.
 			while (threaded_ < coded_frames_.size() && start_decoder(coded_frames_[threaded_])) {
 				++threaded_;
 			}
+			const std::jthread output_pages =
+				thread_of([this](const std::stop_token &stop) { touch_output(stop); });
+			const std::jthread old_pages =
+				thread_of([this](const std::stop_token &stop) { touch_old(stop); });
 			overlay.emplace(static_cast<std::size_t>(header_.exe.overlay_fields));
 			if (std::expected<void, Error> predicted = predict_old(workers, *overlay); !predicted) {
 				failed_.store(true, std::memory_order_relaxed);
@@ -320,12 +344,6 @@ public:
 			}
 			overlay_ = overlay->fields();
 		}
-		std::expected<std::span<std::byte>, Error> made = target.make(target.context, header_.new_size);
-		if (!made) {
-			return std::unexpected(std::move(made.error()));
-		}
-		out_ = *made;
-		reuse_ = target.reuse && header_.chunk_hashes();
 		return rebuild(workers);
 	}
 
@@ -399,6 +417,34 @@ private:
 							  "the new file's hash does not match the patch"));
 		}
 		return {};
+	}
+
+	// Writes each page of the output with what it holds, until stopped.
+	void touch_output(const std::stop_token &stop) const noexcept
+	{
+		for (std::size_t at = 0; at < out_.size() && !stop.stop_requested(); at += kPage) {
+			volatile std::byte *page = out_.data() + at;
+			*page = *page;
+		}
+	}
+
+	// Reads a byte of each page of old, until stopped.
+	void touch_old(const std::stop_token &stop) const noexcept
+	{
+		struct Job {
+			std::span<const std::byte> old;
+			const std::stop_token *stop = nullptr;
+		} job{old_, &stop};
+		guarded(
+			[](void *context) {
+				const auto *j = static_cast<const Job *>(context);
+				for (std::size_t at = 0; at < j->old.size() && !j->stop->stop_requested();
+				     at += kPage) {
+					const volatile std::byte *page = j->old.data() + at;
+					static_cast<void>(*page);
+				}
+			},
+			&job);
 	}
 
 	// Returns false when the system cannot start the thread; the workers then decode the frame.
