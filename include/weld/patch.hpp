@@ -24,6 +24,9 @@ namespace weld {
 // are zero in what inspect reports.
 WELD_EXPORT using Hash = std::array<std::byte, 32>;
 
+// How a patch holds its frames: as they are, or compressed by zstd, LZMA2 or LZ4.
+WELD_EXPORT enum class Codec : std::uint8_t { kRaw, kZstd, kLzma2, kLz4 };
+
 // What an executable-aware patch reads old as.
 WELD_EXPORT enum class ExecutableFormat : std::uint8_t { kNone, kPe, kElf };
 
@@ -62,8 +65,13 @@ WELD_EXPORT struct ApplyOptions {
 };
 
 WELD_EXPORT struct DiffOptions {
+	// 1 to 22 for every codec: LZMA2 maps it onto xz's presets 0 to 9, extreme from 19, and LZ4 runs fast below 3
+	// and high-compression to 12 from it.
 	int level = 19;
+	// zstd's window and LZMA2's dictionary, as a power of two.
 	int window_log = 23;
+	// A frame that the codec does not shrink is stored as it is, as every frame is for kRaw.
+	Codec codec = Codec::kZstd;
 	// 0 uses every core. The patch does not depend on the thread count.
 	int threads = 0;
 	// Bytes diff aims to stay within besides old and new, or 0 for no budget. It runs fewer threads and zstd

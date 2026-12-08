@@ -5,6 +5,7 @@
 #include "core/parallel.hpp"
 #include "core/types.hpp"
 #include "core/varint.hpp"
+#include "format/codecs.hpp"
 #include "format/encoder.hpp"
 #include "format/format.hpp"
 
@@ -336,6 +337,24 @@ std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte>
 	return frame;
 }
 
+std::expected<std::vector<std::byte>, Error> compress_frame(std::span<const std::byte> content,
+							    const EncodeOptions &options, std::uint64_t held,
+							    std::uint64_t &window_log)
+{
+	switch (options.codec) {
+	case Codec::kZstd:
+		return compress(content, options, held, window_log);
+	case Codec::kLzma2:
+		return compress_lzma2(content, options.level, static_cast<std::uint64_t>(options.window_log),
+				      window_log);
+	case Codec::kLz4:
+		return compress_lz4(content, options.level);
+	case Codec::kRaw:
+		break;
+	}
+	return std::vector<std::byte>(content.begin(), content.end());
+}
+
 } // namespace
 
 void split_zero_runs(std::span<const DifferencePair> pairs, std::vector<std::byte> &runs,
@@ -591,16 +610,16 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 	// A frame that is no smaller than its content is replaced by the content as it is.
 	const auto code = [&](std::size_t f, const EncodeOptions &frame_options, std::uint64_t held) {
 		Frame &frame = groups[f / kSections].frames[f % kSections];
-		if (content(f).empty()) {
-			frame = {.codec = Codec::kRaw, .size = 0};
+		if (content(f).empty() || options.codec == Codec::kRaw) {
+			frame = {.codec = Codec::kRaw, .size = content(f).size()};
 			return;
 		}
 		std::expected<std::vector<std::byte>, Error> compressed =
-			compress(content(f), frame_options, held, window_logs[f]);
+			compress_frame(content(f), frame_options, held, window_logs[f]);
 		if (!compressed) {
 			failures[f] = std::move(compressed.error());
 		} else if (compressed->size() < content(f).size()) {
-			frame = {.codec = Codec::kZstd, .size = compressed->size()};
+			frame = {.codec = options.codec, .size = compressed->size()};
 			compressed_frames[f] = std::move(*compressed);
 		} else {
 			frame = {.codec = Codec::kRaw, .size = content(f).size()};
@@ -622,27 +641,30 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 		if (std::optional<Error> &failure = failures[f]; failure) {
 			return std::unexpected(std::move(*failure));
 		}
-		if (groups[f / kSections].frames[f % kSections].codec == Codec::kZstd) {
+		const Codec codec = groups[f / kSections].frames[f % kSections].codec;
+		header.flags |= codec_flag(codec);
+		if (codec != Codec::kRaw) {
 			header.window_log = std::max(header.window_log, window_logs[f]);
 		}
 	}
 	std::vector<std::byte> map_frame;
 	if (exe != nullptr) {
-		header.flags = kExecutableAware;
+		header.flags |= kExecutableAware;
 		header.exe = exe->group;
 		header.exe.map_size = exe->map.size();
 		std::uint64_t map_window_log = 0;
 		std::expected<std::vector<std::byte>, Error> compressed =
 			std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""));
 		{
-			compressed =
-				compress(exe->map, options, options.held + prepared_capacity(prepared), map_window_log);
+			compressed = compress_frame(exe->map, options, options.held + prepared_capacity(prepared),
+						    map_window_log);
 		}
 		if (!compressed) {
 			return compressed;
 		}
-		if (compressed->size() < exe->map.size()) {
-			header.exe.map_frame = {.codec = Codec::kZstd, .size = compressed->size()};
+		if (options.codec != Codec::kRaw && compressed->size() < exe->map.size()) {
+			header.exe.map_frame = {.codec = options.codec, .size = compressed->size()};
+			header.flags |= codec_flag(options.codec);
 			map_frame = std::move(*compressed);
 			header.window_log = std::max(header.window_log, map_window_log);
 		} else {

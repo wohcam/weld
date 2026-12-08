@@ -28,6 +28,8 @@ class Workers;
 struct EncodeOptions {
 	int level = 19;
 	int window_log = 23;
+	// Frames that the codec does not shrink, and all frames for kRaw, are stored as they are.
+	Codec codec = Codec::kZstd;
 	unsigned threads = 1;
 	// Memory the encoder may hold while it compresses, zstd's included, or 0 for no budget. It runs fewer zstd
 	// workers to fit, down to one.

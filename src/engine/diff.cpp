@@ -197,6 +197,9 @@ std::expected<void, Error> validate_options(const DiffOptions &options) noexcept
 	if (std::cmp_less(options.window_log, kMinWindowLog) || std::cmp_greater(options.window_log, kMaxWindowLog)) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the window log is out of range"));
 	}
+	if (static_cast<std::uint64_t>(options.codec) >= kCodecs) {
+		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the codec is unknown"));
+	}
 	if (options.threads < 0) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
 	}
@@ -330,6 +333,7 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 									  new_data.size(), hashes,
 									  {.level = options.level,
 									   .window_log = options.window_log,
+									   .codec = options.codec,
 									   .threads = workers.count(),
 									   .memory_budget = options.memory_budget,
 									   .held = inputs_held,
@@ -401,6 +405,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 										new_data.size(), hashes,
 										{.level = options.level,
 										 .window_log = options.window_log,
+										 .codec = options.codec,
 										 .threads = workers.count(),
 										 .memory_budget = options.memory_budget,
 										 .held = inputs_held + extra_held,
@@ -547,6 +552,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			finish_patch(std::move(cand_prep), old_data.size(), new_data.size(), hashes,
 				     {.level = options.level,
 				      .window_log = options.window_log,
+				      .codec = options.codec,
 				      .threads = workers.count(),
 				      .memory_budget = options.memory_budget,
 				      .held = encode_held,
@@ -572,6 +578,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		if (pending.size() == 2 && workers.count() > 1) {
 			const EncodeOptions probe{.level = options.level,
 						  .window_log = options.window_log,
+						  .codec = options.codec,
 						  .threads = workers.count(),
 						  .chunk_size = chunk_size,
 						  .group_content = layout.group_content};
@@ -623,6 +630,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 								  new_data.size(), hashes,
 								  {.level = options.level,
 								   .window_log = options.window_log,
+								   .codec = options.codec,
 								   .threads = slot_workers[i],
 								   .memory_budget = 0,
 								   .held = 0,
@@ -653,6 +661,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 				finish_patch(std::move(pending[i].prepared), old_data.size(), new_data.size(), hashes,
 					     {.level = options.level,
 					      .window_log = options.window_log,
+					      .codec = options.codec,
 					      .threads = workers.count(),
 					      .memory_budget = options.memory_budget,
 					      .held = inputs_held + (best ? best->capacity() : 0) + rest_held,

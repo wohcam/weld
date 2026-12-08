@@ -1,5 +1,3 @@
-#include <zstd.h>
-
 #ifdef __linux__
 #include "core/file_system.hpp"
 #endif
@@ -13,8 +11,8 @@
 #include "exe/exe_image.hpp"
 #include "exe/exe_predict.hpp"
 #include "exe/exe_references.hpp"
+#include "format/codecs.hpp"
 #include "format/format.hpp"
-#include "format/zstd_decoder.hpp"
 
 #include <weld/error.hpp>
 #include <weld/io.hpp>
@@ -98,10 +96,7 @@ using Buffer = Array<std::byte>;
 // The patch's frames, read in order, each through its codec from exactly its bytes in the patch.
 class FrameReader {
 public:
-	FrameReader(PatchInput &input, const ZstdDecoder &decoder, ZSTD_DStream *stream, const Header &header) noexcept
-		: input_(input), decoder_(decoder), stream_(stream), header_(header)
-	{
-	}
+	FrameReader(PatchInput &input, FrameDecoder &decoder) noexcept : input_(input), decoder_(decoder) {}
 
 	// Starts the next frame. The one before must have been ended.
 	std::expected<void, Error> start(const Frame &frame) noexcept
@@ -109,21 +104,23 @@ public:
 		done_ = false;
 		codec_ = frame.codec;
 		remaining_ = frame.size;
-		return codec_ == Codec::kZstd ? check_zstd() : std::expected<void, Error>{};
+		return codec_ == Codec::kRaw ? std::expected<void, Error>{} : start_decoder();
 	}
 
 	// The next bytes of the frame's content.
 	std::expected<void, Error> read(std::span<std::byte> out) noexcept
 	{
-		ZSTD_outBuffer output{out.data(), out.size(), 0};
-		while (output.pos < output.size) {
+		std::size_t at = 0;
+		while (at < out.size()) {
 			if (done_) {
 				return std::unexpected(
 					make_error(ErrorCode::kInvalidPatch, input_.offset(), "a frame ends early"));
 			}
-			if (std::expected<void, Error> step = decompress(output); !step) {
-				return step;
+			std::expected<std::size_t, Error> given = decompress(out.subspan(at));
+			if (!given) {
+				return std::unexpected(std::move(given.error()));
 			}
+			at += *given;
 		}
 		return {};
 	}
@@ -133,11 +130,11 @@ public:
 	{
 		std::byte byte{};
 		while (!done_) {
-			ZSTD_outBuffer output{&byte, 1, 0};
-			if (std::expected<void, Error> step = decompress(output); !step) {
-				return step;
+			std::expected<std::size_t, Error> given = decompress(std::span(&byte, 1));
+			if (!given) {
+				return std::unexpected(std::move(given.error()));
 			}
-			if (output.pos > 0) {
+			if (*given > 0) {
 				return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(), extra));
 			}
 		}
@@ -172,26 +169,30 @@ public:
 	std::uint64_t offset() const noexcept { return input_.offset(); }
 
 private:
-	std::expected<void, Error> check_zstd() noexcept
+	std::expected<void, Error> start_decoder() noexcept
 	{
-		input_.ensure(static_cast<std::size_t>(std::min<std::uint64_t>(ZSTD_FRAMEHEADERSIZE_MAX, remaining_)));
+		input_.ensure(static_cast<std::size_t>(std::min<std::uint64_t>(FrameDecoder::kStartBytes, remaining_)));
 		if (input_.failed()) {
 			return std::unexpected(input_error(input_, ""));
 		}
 		const std::span<const std::byte> pending = input_.pending();
-		ZSTD_frameHeader frame{};
-		if (ZSTD_getFrameHeader_advanced(
-			    &frame, pending.data(),
-			    static_cast<std::size_t>(std::min<std::uint64_t>(pending.size(), remaining_)),
-			    ZSTD_f_zstd1_magicless) != 0 ||
-		    frame.frameType != ZSTD_frame || frame.windowSize > (std::uint64_t{1} << header_.window_log)) {
-			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
-							  "a frame is not a zstd frame that fits the stated window"));
+		switch (decoder_.start(codec_, pending.first(static_cast<std::size_t>(
+						       std::min<std::uint64_t>(pending.size(), remaining_))))) {
+		case FrameStart::kReady:
+			return {};
+		case FrameStart::kOutOfMemory:
+			return std::unexpected(
+				make_error(ErrorCode::kOutOfMemory, input_.offset(), "a decoder could not start"));
+		case FrameStart::kBadStart:
+			break;
 		}
-		return {};
+		return std::unexpected(
+			make_error(ErrorCode::kInvalidPatch, input_.offset(),
+				   "a frame does not start as its codec's frames do in the stated window"));
 	}
 
-	std::expected<void, Error> decompress(ZSTD_outBuffer &output) noexcept
+	// Decodes into out and returns how many bytes it gave.
+	std::expected<std::size_t, Error> decompress(std::span<std::byte> out) noexcept
 	{
 		std::span<const std::byte> pending = input_.pending();
 		if (pending.empty() && remaining_ > 0) {
@@ -202,40 +203,41 @@ private:
 		}
 		pending = pending.first(static_cast<std::size_t>(std::min<std::uint64_t>(pending.size(), remaining_)));
 		if (codec_ == Codec::kRaw) {
-			const std::size_t take = std::min(pending.size(), output.size - output.pos);
-			std::memcpy(static_cast<std::byte *>(output.dst) + output.pos, pending.data(), take);
-			output.pos += take;
+			const std::size_t take = std::min(pending.size(), out.size());
+			std::memcpy(out.data(), pending.data(), take);
 			input_.consume(take);
 			remaining_ -= take;
 			done_ = remaining_ == 0;
-			return {};
+			return take;
 		}
-		ZSTD_inBuffer in{pending.data(), pending.size(), 0};
-		const std::size_t before = output.pos;
-		const std::size_t result = decoder_.decompress(stream_, &output, &in);
-		input_.consume(in.pos);
-		remaining_ -= in.pos;
-		if (ZSTD_isError(result) != 0) {
+		const DecodeStep step = decoder_.decode(pending, out);
+		input_.consume(step.taken);
+		remaining_ -= step.taken;
+		switch (step.status) {
+		case StepStatus::kCorrupt:
 			return std::unexpected(
 				make_error(ErrorCode::kInvalidPatch, input_.offset(), "a compressed frame is corrupt"));
-		}
-		if (result == 0) {
+		case StepStatus::kOutOfMemory:
+			return std::unexpected(make_error(ErrorCode::kOutOfMemory, input_.offset(), "out of memory"));
+		case StepStatus::kEnded:
 			done_ = true;
 			if (remaining_ != 0) {
 				return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
 								  "a frame ends before its stated size"));
 			}
-		} else if (output.pos == before && in.pos == 0) {
-			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
-							  "a compressed frame is cut short"));
+			break;
+		case StepStatus::kMore:
+			if (step.given == 0 && step.taken == 0) {
+				return std::unexpected(make_error(ErrorCode::kInvalidPatch, input_.offset(),
+								  "a compressed frame is cut short"));
+			}
+			break;
 		}
-		return {};
+		return step.given;
 	}
 
 	PatchInput &input_;
-	const ZstdDecoder &decoder_;
-	ZSTD_DStream *stream_;
-	const Header &header_;
+	FrameDecoder &decoder_;
 	bool done_ = true;
 	Codec codec_ = Codec::kRaw;
 	// Bytes of the frame in progress not read from the patch yet.
@@ -1550,7 +1552,8 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 		}
 	}
 
-	const std::size_t workspace_size = zstd_stream_size(std::size_t{1} << header->window_log);
+	const std::size_t workspace_size =
+		(header->flags & codec_flag(Codec::kZstd)) != 0 ? decoder_memory(Codec::kZstd, header->window_log) : 0;
 	Buffer workspace;
 	Buffer patch_buffer;
 	Buffer group;
@@ -1591,8 +1594,6 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	}
 	const std::uint64_t work_size = std::max(source_size, finder);
 	const std::size_t map_from = sizes.map_from;
-	const ZstdDecoder &zstd = zstd_decoder();
-	ZSTD_DStream *stream = nullptr;
 	std::size_t group_count = 0;
 	{
 		if (!workspace.allocate(workspace_size, map_from) ||
@@ -1609,18 +1610,11 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 			return std::unexpected(std::move(read.error()));
 		}
 		group_count = *read;
-		stream = zstd.init_static(workspace.span().data(), workspace_size);
-		if (stream == nullptr ||
-		    ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_windowLogMax,
-						    static_cast<int>(header->window_log))) != 0 ||
-		    ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_format, ZSTD_f_zstd1_magicless)) != 0) {
-			return std::unexpected(
-				make_error(ErrorCode::kOutOfMemory, input.offset(), "zstd could not start"));
-		}
 	}
 	const std::span<std::byte> source = work.span().first(static_cast<std::size_t>(source_size));
 	const std::span<const GroupEntry> group_entries = groups.span().first(group_count);
-	FrameReader body(input, zstd, stream, *header);
+	FrameDecoder frames(header->window_log, workspace.span());
+	FrameReader body(input, frames);
 	std::vector<Block> map;
 	RawOverlay overlay;
 	GroupPreload preload;

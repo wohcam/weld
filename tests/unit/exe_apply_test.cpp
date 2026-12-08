@@ -148,7 +148,8 @@ Bytes with_map_frame(const Bytes &patch, const Bytes &frame, std::uint64_t map_s
 	Header header = header_of(patch);
 	header.exe.map_size = map_size;
 	header.exe.map_blocks = blocks;
-	header.exe.map_frame = {.codec = weld::detail::Codec::kZstd, .size = frame.size()};
+	header.exe.map_frame = {.codec = weld::Codec::kZstd, .size = frame.size()};
+	header.flags |= weld::detail::codec_flag(weld::Codec::kZstd);
 	Bytes result = weld::detail::encode_header(header);
 	result.insert(result.end(), patch.begin() + static_cast<std::ptrdiff_t>(header_size(patch)),
 		      patch.begin() + static_cast<std::ptrdiff_t>(map_at));
@@ -326,7 +327,7 @@ TEST(ExeApply, UnknownRulesOrFlagsAreUnsupported)
 	EXPECT_EQ(apply_everywhere(pair.old_data, with_header(pair.patch, header), pair.new_data),
 		  ErrorCode::kUnsupported);
 	header = header_of(pair.patch);
-	header.flags |= 4;
+	header.flags |= std::uint64_t{1} << 5;
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
 }
 
@@ -467,7 +468,7 @@ TEST(ExeApply, TheMemoryFigureHoldsTheFinder)
 	const Pair pair = make_pair("elf/exec");
 	Header header = header_of(pair.patch);
 	const std::uint64_t memory = weld::inspect(pair.patch)->memory;
-	header.flags = 0;
+	header.flags &= ~weld::detail::kExecutableAware;
 	EXPECT_EQ(memory, weld::detail::memory_needed(header) + (header.exe.map_blocks * 16) +
 				  (header.exe.overlay_fields * 16) + (header.exe.table_entries * 8) +
 				  weld::detail::finder_extra(header));

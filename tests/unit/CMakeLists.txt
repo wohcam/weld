@@ -6,7 +6,7 @@ set_property(SOURCE zstd_decoder_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS _C
 set_property(SOURCE exe_apply_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS ZSTD_STATIC_LINKING_ONLY)
 set_property(SOURCE file_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS _CRT_SECURE_NO_WARNINGS)
 target_include_directories(weld_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(weld_unit_tests PRIVATE weld::weld zstd::libzstd GTest::gmock GTest::gtest_main)
+target_link_libraries(weld_unit_tests PRIVATE weld::weld lz4::lz4 zstd::libzstd GTest::gmock GTest::gtest_main)
 target_compile_definitions(weld_unit_tests PRIVATE WELD_TEST_VERSION="${PROJECT_VERSION}"
 	WELD_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data" WELD_TEST_EXE_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
 set_target_properties(weld_unit_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)

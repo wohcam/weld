@@ -68,9 +68,19 @@ inline constexpr std::uint64_t kTableUnitBytes = 8;
 // The finder reads old through a window of this size when old is not in memory.
 inline constexpr std::uint64_t kFinderWindow = std::uint64_t{1} << 20;
 
-// How a frame of the patch holds its content: as it is, or as a zstd frame in the magicless format.
-enum class Codec : std::uint8_t { kRaw = 0, kZstd = 1 };
-inline constexpr std::uint64_t kCodecs = 2;
+// A frame's codec on the wire is its value: zstd frames are in the magicless format, LZMA2 streams are raw, and LZ4
+// frames are standard ones of 64 KiB blocks.
+static_assert(static_cast<int>(Codec::kRaw) == 0 && static_cast<int>(Codec::kZstd) == 1 &&
+	      static_cast<int>(Codec::kLzma2) == 2 && static_cast<int>(Codec::kLz4) == 3);
+inline constexpr std::uint64_t kCodecs = 4;
+
+// flags bits 2 to 4: the patch has frames of zstd, LZMA2 and LZ4, so the applier holds a decoder of each.
+constexpr std::uint64_t codec_flag(Codec codec) noexcept
+{
+	return codec == Codec::kRaw ? 0 : std::uint64_t{2} << static_cast<unsigned>(codec);
+}
+inline constexpr std::uint64_t kCodecFlags = codec_flag(Codec::kZstd) | codec_flag(Codec::kLzma2) |
+					     codec_flag(Codec::kLz4);
 
 // A frame as the patch states it: its codec and its size in the patch.
 struct Frame {

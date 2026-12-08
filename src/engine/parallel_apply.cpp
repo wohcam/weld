@@ -1,5 +1,3 @@
-#include <zstd.h>
-
 #include "core/error.hpp"
 #include "core/hash.hpp"
 #include "core/memory.hpp"
@@ -9,8 +7,8 @@
 #include "engine/memory_io.hpp"
 #include "exe/exe_image.hpp"
 #include "exe/exe_predict.hpp"
+#include "format/codecs.hpp"
 #include "format/format.hpp"
-#include "format/zstd_decoder.hpp"
 
 #include <weld/error.hpp>
 #include <weld/io.hpp>
@@ -69,7 +67,7 @@ Error invalid(std::uint64_t offset, const char *what) noexcept
 }
 
 // What the applier knows from the header and the index before it starts: where every frame is in the patch, where
-// the content of each zstd frame goes, and where each chunk's sections are in its group's streams. Frame f is section
+// the content of each compressed frame goes, and where each chunk's sections are in its group's streams. Frame f is section
 // f % kSections of group f / kSections.
 struct Plan {
 	Header header;
@@ -129,17 +127,23 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 	plan.content_size.resize(frames);
 	plan.chunk_at.resize(count);
 	plan.chunk_group.resize(count);
-	std::uint64_t zstd_frames = 0;
+	std::uint64_t coded_frames = 0;
+	// Every compressed frame's decoder can be live at once.
+	std::uint64_t decoders = 0;
+	if (header->executable_aware() && header->exe.map_frame.codec != Codec::kRaw) {
+		decoders = decoder_memory(header->exe.map_frame.codec, header->window_log);
+	}
 	for (std::size_t f = 0; f < frames; ++f) {
 		plan.frame_at[f] = static_cast<std::size_t>(at);
 		if (!skip(plan.frame(f).size)) {
 			return std::nullopt;
 		}
 		plan.content_size[f] = sections[f / kSections][f % kSections];
-		if (plan.frame(f).codec == Codec::kZstd) {
+		if (plan.frame(f).codec != Codec::kRaw) {
 			plan.content_at[f] = plan.content_total;
 			plan.content_total = add(plan.content_total, plan.content_size[f]);
-			++zstd_frames;
+			++coded_frames;
+			decoders = add(decoders, decoder_memory(plan.frame(f).codec, header->window_log));
 		}
 	}
 	if (at != patch.size()) {
@@ -156,8 +160,7 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 			}
 		}
 	}
-	std::uint64_t memory = plan.content_total;
-	memory = add(memory, times(zstd_frames, zstd_stream_size(std::size_t{1} << header->window_log)));
+	std::uint64_t memory = add(plan.content_total, decoders);
 	memory = add(memory, times(add(leaves_of(header->old_size), leaves_of(header->new_size)), sizeof(Hash)));
 	memory = add(memory, times(count, add(kEntryBytes, kChunkStateBytes)));
 	if (header->executable_aware()) {
@@ -169,7 +172,7 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 	}
 	const std::uint64_t old_tasks = (leaves_of(header->old_size) + kOldLeavesPerTask - 1) / kOldLeavesPerTask;
 	plan.workers = static_cast<unsigned>(
-		std::min<std::uint64_t>(threads, add(add(zstd_frames, count), options.verify_old ? old_tasks : 0)));
+		std::min<std::uint64_t>(threads, add(add(coded_frames, count), options.verify_old ? old_tasks : 0)));
 	memory = add(memory, times(plan.workers, kThreadAllowance));
 	if (memory > limit) {
 		return std::nullopt;
@@ -206,52 +209,74 @@ private:
 	std::size_t count_ = 0;
 };
 
-// A zstd frame's checks before it is decompressed: a magicless frame in a window the header allows.
-bool zstd_frame_fits(std::span<const std::byte> frame, std::uint64_t window_log) noexcept
-{
-	ZSTD_frameHeader header{};
-	return ZSTD_getFrameHeader_advanced(&header, frame.data(), frame.size(), ZSTD_f_zstd1_magicless) == 0 &&
-	       header.frameType == ZSTD_frame && header.windowSize <= (std::uint64_t{1} << window_log);
-}
+// Why a frame failed to decode, and where in the frame.
+struct FrameFault {
+	ErrorCode code = ErrorCode::kInvalidPatch;
+	const char *what = "";
+	std::size_t at = 0;
+};
 
-// A magicless zstd stream in workspace for a window of 2^window_log, or none when zstd cannot start one.
-ZSTD_DStream *start_stream(const ZstdDecoder &zstd, std::span<std::byte> workspace, std::uint64_t window_log) noexcept
+// Decodes a compressed frame into out, which it must fill exactly, kSlice bytes at a time. After each slice, it
+// passes the bytes produced so far to progress, which returns false to stop it.
+template<class Progress>
+std::optional<FrameFault> decode_frame_into(Codec codec, std::span<const std::byte> frame, std::span<std::byte> out,
+					    std::uint64_t window_log, const Progress &progress)
 {
-	ZSTD_DStream *stream = zstd.init_static(workspace.data(), workspace.size());
-	if (stream == nullptr ||
-	    ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_windowLogMax, static_cast<int>(window_log))) != 0 ||
-	    ZSTD_isError(zstd.set_parameter(stream, ZSTD_d_format, ZSTD_f_zstd1_magicless)) != 0) {
-		return nullptr;
-	}
-	return stream;
-}
-
-// Decompresses the whole of a zstd frame into out, which it must fill exactly.
-bool decompress_whole(std::span<const std::byte> frame, std::span<std::byte> out, std::uint64_t window_log)
-{
-	const ZstdDecoder &zstd = zstd_decoder();
-	const std::size_t workspace_size = zstd_stream_size(std::size_t{1} << window_log);
+	const std::size_t workspace_size =
+		codec == Codec::kZstd ? static_cast<std::size_t>(decoder_memory(codec, window_log)) : 0;
 	const std::unique_ptr<std::byte[]> workspace = std::make_unique_for_overwrite<std::byte[]>(workspace_size);
-	ZSTD_DStream *stream = start_stream(zstd, {workspace.get(), workspace_size}, window_log);
-	if (stream == nullptr || !zstd_frame_fits(frame, window_log)) {
-		return false;
+	FrameDecoder decoder(window_log, {workspace.get(), workspace_size});
+	switch (decoder.start(codec, frame.first(std::min(frame.size(), FrameDecoder::kStartBytes)))) {
+	case FrameStart::kReady:
+		break;
+	case FrameStart::kOutOfMemory:
+		return FrameFault{.code = ErrorCode::kOutOfMemory, .what = "a decoder could not start", .at = 0};
+	case FrameStart::kBadStart:
+		return FrameFault{.code = ErrorCode::kInvalidPatch,
+				  .what = "a frame does not start as its codec's frames do in the stated window",
+				  .at = 0};
 	}
-	ZSTD_inBuffer in{frame.data(), frame.size(), 0};
-	ZSTD_outBuffer whole{out.data(), out.size(), 0};
-	std::size_t result = zstd.decompress(stream, &whole, &in);
-	if (ZSTD_isError(result) != 0 || whole.pos != out.size()) {
-		return false;
-	}
+	std::size_t taken = 0;
+	std::size_t produced = 0;
+	StepStatus status = StepStatus::kMore;
 	std::byte extra{};
-	ZSTD_outBuffer more{&extra, 1, 0};
-	while (result != 0) {
-		const std::size_t before = in.pos;
-		result = zstd.decompress(stream, &more, &in);
-		if (ZSTD_isError(result) != 0 || more.pos != 0 || (result != 0 && in.pos == before)) {
-			return false;
+	while (status != StepStatus::kEnded) {
+		const bool full = produced == out.size();
+		const DecodeStep step = decoder.decode(
+			frame.subspan(taken),
+			full ? std::span(&extra, 1) : out.subspan(produced, std::min(kSlice, out.size() - produced)));
+		taken += step.taken;
+		const char *what = nullptr;
+		if (step.status == StepStatus::kOutOfMemory) {
+			return FrameFault{.code = ErrorCode::kOutOfMemory, .what = "out of memory", .at = taken};
 		}
+		if (step.status == StepStatus::kCorrupt) {
+			what = "a compressed frame is corrupt";
+		} else if (full && step.given != 0) {
+			what = "a frame holds more than its chunks";
+		} else if (step.status == StepStatus::kMore && step.given == 0 && step.taken == 0) {
+			what = full ? "a compressed frame is cut short" : "a frame ends early";
+		}
+		if (what != nullptr) {
+			return FrameFault{.code = ErrorCode::kInvalidPatch, .what = what, .at = taken};
+		}
+		if (!full) {
+			produced += step.given;
+			if (!progress(produced)) {
+				return std::nullopt;
+			}
+		}
+		status = step.status;
 	}
-	return in.pos == in.size;
+	if (produced != out.size()) {
+		return FrameFault{.code = ErrorCode::kInvalidPatch, .what = "a frame ends early", .at = taken};
+	}
+	if (taken != frame.size()) {
+		return FrameFault{.code = ErrorCode::kInvalidPatch,
+				  .what = "a frame ends before its stated size",
+				  .at = taken};
+	}
+	return std::nullopt;
 }
 
 class Applier {
@@ -273,8 +298,8 @@ public:
 		}
 		const std::size_t frames = plan_.frame_at.size();
 		for (std::size_t f = 0; f < frames; ++f) {
-			if (plan_.frame(f).codec == Codec::kZstd) {
-				zstd_frames_.push_back(f);
+			if (plan_.frame(f).codec != Codec::kRaw) {
+				coded_frames_.push_back(f);
 			}
 		}
 		content_ = std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(plan_.content_total));
@@ -285,7 +310,7 @@ public:
 		if (header_.executable_aware()) {
 			// The frames do not depend on old as the map predicts it, so they decode on threads of their own
 			// meanwhile.
-			while (threaded_ < zstd_frames_.size() && start_decoder(zstd_frames_[threaded_])) {
+			while (threaded_ < coded_frames_.size() && start_decoder(coded_frames_[threaded_])) {
 				++threaded_;
 			}
 			overlay.emplace(static_cast<std::size_t>(header_.exe.overlay_fields));
@@ -307,7 +332,7 @@ private:
 	std::expected<void, Error> rebuild(Workers &workers)
 	{
 		const std::size_t chunks = plan_.chunks.size();
-		const std::span<const std::size_t> pooled = std::span(zstd_frames_).subspan(threaded_);
+		const std::span<const std::size_t> pooled = std::span(coded_frames_).subspan(threaded_);
 		chunk_errors_.resize(chunks);
 		new_leaves_.resize(static_cast<std::size_t>(leaves_of(header_.new_size)));
 		new_leaf_done_.resize(new_leaves_.size());
@@ -424,59 +449,23 @@ private:
 			std::span(content_.get(), static_cast<std::size_t>(plan_.content_total))
 				.subspan(static_cast<std::size_t>(plan_.content_at[f]),
 					 static_cast<std::size_t>(plan_.content_size[f]));
-		if (!zstd_frame_fits(frame, header_.window_log)) {
-			fail_frame(f, invalid(plan_.frame_at[f],
-					      "a frame is not a zstd frame that fits the stated window"));
-			return;
-		}
-		const ZstdDecoder &zstd = zstd_decoder();
-		const std::size_t workspace_size = zstd_stream_size(std::size_t{1} << header_.window_log);
-		const std::unique_ptr<std::byte[]> workspace =
-			std::make_unique_for_overwrite<std::byte[]>(workspace_size);
-		ZSTD_DStream *stream = start_stream(zstd, {workspace.get(), workspace_size}, header_.window_log);
-		if (stream == nullptr) {
-			fail_frame(f, make_error(ErrorCode::kOutOfMemory, plan_.frame_at[f], "zstd could not start"));
-			return;
-		}
-		ZSTD_inBuffer in{frame.data(), frame.size(), 0};
-		std::size_t produced = 0;
-		std::size_t result = 1;
-		while (produced < content.size()) {
-			if (options_.stop.stop_requested()) {
-				cancelled_.store(true, std::memory_order_relaxed);
-				failed_.store(true, std::memory_order_relaxed);
-			}
-			if (failed_.load(std::memory_order_relaxed)) {
-				abandon(f);
-				return;
-			}
-			ZSTD_outBuffer out{content.data() + produced, std::min(kSlice, content.size() - produced), 0};
-			result = zstd.decompress(stream, &out, &in);
-			if (ZSTD_isError(result) != 0) {
-				fail_frame(f, invalid(plan_.frame_at[f] + in.pos, "a compressed frame is corrupt"));
-				return;
-			}
-			produced += out.pos;
-			publish(f, produced);
-			if (produced < content.size() && (result == 0 || (out.pos == 0 && in.pos == in.size))) {
-				fail_frame(f, invalid(plan_.frame_at[f] + in.pos, "a frame ends early"));
-				return;
-			}
-		}
-		std::byte extra{};
-		while (result != 0) {
-			ZSTD_outBuffer out{&extra, 1, 0};
-			const std::size_t before = in.pos;
-			result = zstd.decompress(stream, &out, &in);
-			if (ZSTD_isError(result) != 0 || out.pos != 0 || (result != 0 && in.pos == before)) {
-				fail_frame(f, invalid(plan_.frame_at[f] + in.pos,
-						      out.pos != 0 ? "a frame holds more than its chunks"
-								   : "a compressed frame is corrupt or cut short"));
-				return;
-			}
-		}
-		if (in.pos != in.size) {
-			fail_frame(f, invalid(plan_.frame_at[f] + in.pos, "a frame ends before its stated size"));
+		bool stopped = false;
+		const std::optional<FrameFault> fault = decode_frame_into(
+			plan_.frame(f).codec, frame, content, header_.window_log, [&](std::size_t produced) {
+				if (options_.stop.stop_requested()) {
+					cancelled_.store(true, std::memory_order_relaxed);
+					failed_.store(true, std::memory_order_relaxed);
+				}
+				stopped = failed_.load(std::memory_order_relaxed);
+				if (!stopped) {
+					publish(f, produced);
+				}
+				return !stopped;
+			});
+		if (fault) {
+			fail_frame(f, make_error(fault->code, plan_.frame_at[f] + fault->at, fault->what));
+		} else if (stopped) {
+			abandon(f);
 		}
 	}
 
@@ -661,10 +650,15 @@ private:
 			patch_.subspan(plan_.map_at, static_cast<std::size_t>(exe.map_frame.size));
 		std::vector<std::byte> decoded;
 		std::span<const std::byte> map_bytes = frame;
-		if (exe.map_frame.codec == Codec::kZstd) {
+		if (exe.map_frame.codec != Codec::kRaw) {
 			decoded.resize(static_cast<std::size_t>(exe.map_size));
-			if (!decompress_whole(frame, decoded, header_.window_log)) {
-				return failed(ErrorCode::kInvalidPatch, "the map's frame does not hold the map");
+			const std::optional<FrameFault> fault =
+				decode_frame_into(exe.map_frame.codec, frame, decoded, header_.window_log,
+						  [](std::size_t /*produced*/) { return true; });
+			if (fault) {
+				return failed(fault->code, fault->code == ErrorCode::kOutOfMemory
+								   ? fault->what
+								   : "the map's frame does not hold the map");
 			}
 			map_bytes = decoded;
 		} else if (frame.size() != exe.map_size) {
@@ -742,8 +736,8 @@ private:
 	std::optional<Error> old_error_;
 	std::atomic<bool> failed_{false};
 	std::atomic<bool> cancelled_{false};
-	std::vector<std::size_t> zstd_frames_;
-	// How many of zstd_frames_, from the first, decode on threads of their own. They join before the members they
+	std::vector<std::size_t> coded_frames_;
+	// How many of coded_frames_, from the first, decode on threads of their own. They join before the members they
 	// use go.
 	std::size_t threaded_ = 0;
 	std::vector<std::jthread> decoders_;

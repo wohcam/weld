@@ -1,6 +1,7 @@
 #include <weld/file.hpp>
 #include <weld/weld.hpp>
 
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -8,11 +9,13 @@
 #include <exception>
 #include <expected>
 #include <format>
+#include <optional>
 #include <print>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -27,8 +30,9 @@ constexpr std::string_view kHelp = R"(Usage:
 
 Options:
   --force           replace an existing output file
-  --level N         zstd level for diff, 1 to 22 (default 19)
-  --window-log N    zstd window log for diff, 10 to 31 (default 23)
+  --codec NAME      how diff compresses: zstd, lzma2, lz4 or raw (default zstd)
+  --level N         compression level for diff, 1 to 22 (default 19)
+  --window-log N    window or dictionary log for diff, 10 to 31 (default 23)
   --threads N       threads for diff and apply, 0 for every core (default 0)
   --memory MIB      memory budget or limit in MiB, 0 for default (default 0)
   --no-exe          diff codes executables the general way only
@@ -126,6 +130,23 @@ int run(std::span<char *> argv)
 			if (i + 1 == argv.size() || !parse_int(argv[i + 1], *value)) {
 				return usage(std::format("{} needs a number", argument));
 			}
+			++i;
+		} else if (argument == "--codec") {
+			constexpr std::array<std::pair<std::string_view, weld::Codec>, 4> kCodecs{
+				{{"zstd", weld::Codec::kZstd},
+				 {"lzma2", weld::Codec::kLzma2},
+				 {"lz4", weld::Codec::kLz4},
+				 {"raw", weld::Codec::kRaw}}};
+			std::optional<weld::Codec> codec;
+			for (const auto &[name, value] : kCodecs) {
+				if (i + 1 < argv.size() && name == argv[i + 1]) {
+					codec = value;
+				}
+			}
+			if (!codec) {
+				return usage("--codec needs zstd, lzma2, lz4 or raw");
+			}
+			arguments.diff.codec = *codec;
 			++i;
 		} else if (argument == "--memory") {
 			int mib = 0;

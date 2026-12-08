@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -117,10 +118,16 @@ using weld_test::Bytes;
 // would bypass operator new, so none is; they are the same sizes.
 TEST(ApplyMemory, AllocationsStayWithinTheHeader)
 {
-	for (const std::size_t size : {0U, 1U, 5000U, 300'000U, 3'000'000U}) {
+	for (const auto &[size, codec] :
+	     {std::pair{0U, weld::Codec::kZstd}, std::pair{1U, weld::Codec::kZstd},
+	      std::pair{5000U, weld::Codec::kZstd}, std::pair{300'000U, weld::Codec::kZstd},
+	      std::pair{3'000'000U, weld::Codec::kZstd}, std::pair{300'000U, weld::Codec::kLzma2},
+	      std::pair{3'000'000U, weld::Codec::kLzma2}, std::pair{300'000U, weld::Codec::kLz4},
+	      std::pair{3'000'000U, weld::Codec::kLz4}}) {
+		SCOPED_TRACE(static_cast<int>(codec));
 		const Bytes old_data = weld_test::random_bytes(size, static_cast<std::uint32_t>(size), 32);
 		const Bytes new_data = weld_test::mutate(old_data, 7, 10);
-		const auto patch = weld::diff(old_data, new_data, {.level = 3});
+		const auto patch = weld::diff(old_data, new_data, {.level = 3, .codec = codec});
 		ASSERT_TRUE(patch.has_value());
 		const auto info = weld::inspect(*patch);
 		ASSERT_TRUE(info.has_value());
@@ -171,11 +178,14 @@ TEST(ApplyMemory, ExecutableAwareAllocationsStayWithinTheHeader)
 							   weld_test::kEveryThreading.end());
 	threadings.push_back({.decompress = true, .write_from = 0, .finder = 8});
 	for (const std::size_t zeros : {std::size_t{0}, std::size_t{2} << 20}) {
-		for (const char *seed : {"pe/tables", "elf/pie", "elf/exec", "elf/nobits"}) {
+		for (const auto &[seed, codec] :
+		     {std::pair{"pe/tables", weld::Codec::kZstd}, std::pair{"elf/pie", weld::Codec::kLzma2},
+		      std::pair{"elf/exec", weld::Codec::kLz4}, std::pair{"elf/nobits", weld::Codec::kZstd}}) {
 			Bytes old_data = read_seed(seed);
 			old_data.resize(old_data.size() + zeros);
 			const Bytes new_data = weld_test::mutate(old_data, 3, 4);
-			const auto patch = weld::detail::diff_executable(old_data, new_data, map, {.level = 3});
+			const auto patch =
+				weld::detail::diff_executable(old_data, new_data, map, {.level = 3, .codec = codec});
 			ASSERT_TRUE(patch.has_value()) << seed;
 			const auto info = weld::inspect(*patch);
 			ASSERT_TRUE(info.has_value() && info->executable_aware) << seed;

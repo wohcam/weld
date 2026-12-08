@@ -79,6 +79,9 @@
 - On Linux the `weld` tool links libstdc++ and libgcc statically, which halves its start.
 - The old and new files' hashes are BLAKE3 hashes built as a tree over 1 MiB leaves, so that diff
   works them out on all its threads. A patch under 4 KiB states the first 16 of their 32 bytes.
+- `DiffOptions::codec` and `weld diff --codec` compress a patch's frames with zstd, LZMA2 or LZ4,
+  or store them as they are. The header's flags state the codecs its frames use, so the memory
+  figure counts only their decoders.
 - `diff` compresses in zstd jobs of 512 KiB, or a quarter of the window when that is larger, on up
   to eight workers, so compression no longer runs on one core for bodies under 4 MiB.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with

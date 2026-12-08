@@ -3,7 +3,7 @@
 #include "core/error.hpp"
 #include "core/types.hpp"
 #include "core/varint.hpp"
-#include "format/zstd_decoder.hpp"
+#include "format/codecs.hpp"
 
 #include <weld/error.hpp>
 #include <weld/patch.hpp>
@@ -41,8 +41,9 @@ void put_frame(std::vector<std::byte> &out, const Frame &frame)
 	put_uleb(out, frame.size);
 }
 
-// Reads a frame's codec and size. A codec the reader does not know makes the patch unsupported.
-std::expected<Frame, Error> get_frame(PatchInput &input) noexcept
+// Reads a frame's codec and size. A codec the reader does not know makes the patch unsupported, and one the flags
+// do not state makes it invalid.
+std::expected<Frame, Error> get_frame(PatchInput &input, std::uint64_t flags) noexcept
 {
 	const auto next = [&] {
 		return input.next();
@@ -54,14 +55,20 @@ std::expected<Frame, Error> get_frame(PatchInput &input) noexcept
 	if (*codec >= kCodecs) {
 		return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(), "unknown codec"));
 	}
+	const auto known = static_cast<Codec>(*codec);
+	if ((flags & codec_flag(known)) != codec_flag(known)) {
+		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+						  "a frame's codec is not one the header states"));
+	}
 	const std::optional<std::uint64_t> size = get_uleb(next);
 	if (!size) {
 		return std::unexpected(input_error(input, "a frame's size is malformed"));
 	}
-	if (*size == 0 && *codec != static_cast<std::uint64_t>(Codec::kRaw)) {
-		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(), "a zstd frame is empty"));
+	if (*size == 0 && known != Codec::kRaw) {
+		return std::unexpected(
+			make_error(ErrorCode::kInvalidPatch, input.offset(), "a compressed frame is empty"));
 	}
-	return Frame{.codec = static_cast<Codec>(*codec), .size = *size};
+	return Frame{.codec = known, .size = *size};
 }
 
 } // namespace
@@ -204,7 +211,7 @@ std::expected<std::size_t, Error> decode_index(PatchInput &input, const Header &
 		group.chunks = *count;
 		held += *count;
 		for (Frame &frame : group.frames) {
-			std::expected<Frame, Error> read = get_frame(input);
+			std::expected<Frame, Error> read = get_frame(input, header.flags);
 			if (!read) {
 				return std::unexpected(std::move(read.error()));
 			}
@@ -309,7 +316,7 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 	if (!field(header.flags)) {
 		return std::unexpected(input_error(input, "the patch header has a bad flags field"));
 	}
-	if ((header.flags & ~(kExecutableAware | kCompactHashes)) != 0) {
+	if ((header.flags & ~(kExecutableAware | kCompactHashes | kCodecFlags)) != 0) {
 		return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(), "unknown patch flags"));
 	}
 	if (!field(header.old_size) || !field(header.new_size) || !hash(header.old_hash) || !hash(header.new_hash) ||
@@ -340,7 +347,7 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 	    !field(exe.table_entries)) {
 		return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
 	}
-	std::expected<Frame, Error> map_frame = get_frame(input);
+	std::expected<Frame, Error> map_frame = get_frame(input, header.flags);
 	if (!map_frame) {
 		return std::unexpected(std::move(map_frame.error()));
 	}
@@ -365,7 +372,12 @@ std::uint64_t memory_needed(const Header &header) noexcept
 {
 	constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
 	const std::uint64_t jobs = (header.control_size / kMinControlEntry) + 1;
-	std::uint64_t total = zstd_stream_size(std::size_t{1} << header.window_log);
+	std::uint64_t total = 0;
+	for (const Codec codec : {Codec::kZstd, Codec::kLzma2, Codec::kLz4}) {
+		if ((header.flags & codec_flag(codec)) != 0) {
+			total = saturating_add(total, decoder_memory(codec, header.window_log));
+		}
+	}
 	total = saturating_add(total, header.group_size);
 	total = saturating_add(total, header.chunk_size);
 	total = saturating_add(total, jobs > kMax / kJobBytes ? kMax : jobs * kJobBytes);

@@ -17,6 +17,7 @@ add_library(weld STATIC
 	core/varint.cpp
 	core/version.cpp
 	$<IF:$<PLATFORM_ID:Windows>,core/file_win.cpp,core/file_posix.cpp>
+	format/codecs.cpp
 	format/encoder.cpp
 	format/format.cpp
 	format/zstd_decoder.cpp
@@ -67,7 +68,7 @@ target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/inc
 	"${PROJECT_SOURCE_DIR}/include/weld/version.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/weld.hpp")
 target_compile_features(weld PUBLIC cxx_std_23 PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,cxx_std_23,cxx_std_26>)
-target_compile_definitions(weld PRIVATE WELD_VERSION="${PROJECT_VERSION}" ZSTD_STATIC_LINKING_ONLY)
+target_compile_definitions(weld PRIVATE WELD_VERSION="${PROJECT_VERSION}" LZ4F_STATIC_LINKING_ONLY ZSTD_STATIC_LINKING_ONLY)
 if(WIN32)
 	target_compile_definitions(weld PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()

@@ -1,3 +1,5 @@
+#include <lz4frame.h>
+
 #include "format/encoder.hpp"
 #include "format/format.hpp"
 #include "core/hash.hpp"
@@ -184,7 +186,7 @@ TEST(ApplyErrors, InvalidPatch)
 
 	const Bytes unrelated = random_bytes(5000, 2, 4);
 	const Bytes literal_patch = *weld::diff(pair.old_data, unrelated);
-	ASSERT_EQ(index_of(literal_patch).groups[0].frames[weld::detail::kLiterals].codec, weld::detail::Codec::kZstd);
+	ASSERT_EQ(index_of(literal_patch).groups[0].frames[weld::detail::kLiterals].codec, weld::Codec::kZstd);
 	header = header_of(literal_patch);
 	header.window_log = weld::detail::kMinWindowLog;
 	EXPECT_EQ(apply_error(pair.old_data, with_header(literal_patch, header)), ErrorCode::kInvalidPatch);
@@ -198,12 +200,162 @@ TEST(ApplyErrors, Unsupported)
 	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kUnsupported);
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
 	header = header_of(pair.patch);
-	header.flags = 4;
+	header.flags |= std::uint64_t{1} << 5;
 	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kUnsupported);
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
 	Index index = index_of(pair.patch);
-	index.groups[0].frames[0].codec = static_cast<weld::detail::Codec>(weld::detail::kCodecs);
+	index.groups[0].frames[0].codec = static_cast<weld::Codec>(weld::detail::kCodecs);
 	EXPECT_EQ(apply_error(pair.old_data, with_index(pair.patch, index)), ErrorCode::kUnsupported);
+}
+
+constexpr std::array kCodecs{weld::Codec::kRaw, weld::Codec::kZstd, weld::Codec::kLzma2, weld::Codec::kLz4};
+
+// A patch of several groups of chunks in the codec, with new text that every codec shrinks and a stretch of noise
+// that none does.
+Pair codec_pair(weld::Codec codec, std::uint32_t seed, std::size_t noise_size = 3000,
+		std::uint64_t group_content = 6000)
+{
+	Pair pair{random_bytes(40'000, seed, 64), {}, {}};
+	pair.new_data = weld_test::mutate(pair.old_data, seed + 1, 8);
+	const Bytes line = random_bytes(400, seed + 2, 8);
+	Bytes text;
+	for (int i = 0; i < 10; ++i) {
+		text.insert(text.end(), line.begin(), line.end());
+	}
+	const Bytes noise = random_bytes(noise_size, seed + 3);
+	pair.new_data.insert(pair.new_data.begin() + 30'000, text.begin(), text.end());
+	pair.new_data.insert(pair.new_data.begin() + 1000, noise.begin(), noise.end());
+	pair.patch = *weld::detail::diff(
+		pair.old_data, pair.new_data, {.level = 3, .codec = codec},
+		{.chunk_size = 8192, .check_buffers = std::nullopt, .group_content = group_content});
+	return pair;
+}
+
+// Where frame f, counted from the first, starts in a patch that is not executable-aware.
+std::size_t frame_at(const Bytes &patch, std::size_t f)
+{
+	const Index index = index_of(patch);
+	std::size_t at = index.end;
+	for (std::size_t i = 0; i < f; ++i) {
+		at += static_cast<std::size_t>(
+			index.groups[i / weld::detail::kSections].frames[i % weld::detail::kSections].size);
+	}
+	return at;
+}
+
+// The patch with frame f replaced by a frame of the codec, which the header then states.
+Bytes with_frame(const Bytes &patch, std::size_t f, weld::Codec codec, const Bytes &frame)
+{
+	Index index = index_of(patch);
+	const std::size_t at = frame_at(patch, f);
+	weld::detail::Frame &target = index.groups[f / weld::detail::kSections].frames[f % weld::detail::kSections];
+	const auto size = static_cast<std::size_t>(target.size);
+	target = {.codec = codec, .size = frame.size()};
+	weld::detail::Header header = header_of(patch);
+	header.flags |= weld::detail::codec_flag(codec);
+	Bytes result = weld::detail::encode_header(header);
+	weld::detail::encode_index(index.groups, index.chunks, header.chunk_hashes(), result);
+	result.insert(result.end(), patch.begin() + static_cast<std::ptrdiff_t>(index.end),
+		      patch.begin() + static_cast<std::ptrdiff_t>(at));
+	result.insert(result.end(), frame.begin(), frame.end());
+	result.insert(result.end(), patch.begin() + static_cast<std::ptrdiff_t>(at + size), patch.end());
+	return result;
+}
+
+TEST(ApplyCodecs, RoundTrips)
+{
+	for (const weld::Codec codec : kCodecs) {
+		SCOPED_TRACE(static_cast<int>(codec));
+		for (const std::uint32_t seed : {1U, 7U}) {
+			const Pair pair = codec_pair(codec, seed);
+			const Index index = index_of(pair.patch);
+			ASSERT_GT(index.groups.size(), 1U);
+			bool coded = false;
+			bool stored = false;
+			for (const weld::detail::GroupEntry &group : index.groups) {
+				for (const weld::detail::Frame &frame : group.frames) {
+					EXPECT_TRUE(frame.codec == weld::Codec::kRaw || frame.codec == codec);
+					coded = coded || (frame.codec == codec && codec != weld::Codec::kRaw);
+					stored = stored || (frame.codec == weld::Codec::kRaw && frame.size > 1000);
+				}
+			}
+			EXPECT_EQ(coded, codec != weld::Codec::kRaw);
+			EXPECT_TRUE(stored);
+			EXPECT_EQ(header_of(pair.patch).flags & weld::detail::kCodecFlags,
+				  weld::detail::codec_flag(codec));
+			const auto applied = weld::apply(pair.old_data, pair.patch);
+			ASSERT_TRUE(applied.has_value()) << applied.error().detail;
+			EXPECT_EQ(*applied, pair.new_data);
+			EXPECT_EQ(apply_error(pair.old_data, pair.patch), std::nullopt);
+			EXPECT_EQ(apply_error(pair.old_data, pair.patch, {.threads = 1}), std::nullopt);
+		}
+	}
+}
+
+TEST(ApplyCodecs, FlagsStateTheCodecs)
+{
+	for (const weld::Codec codec : {weld::Codec::kZstd, weld::Codec::kLzma2, weld::Codec::kLz4}) {
+		SCOPED_TRACE(static_cast<int>(codec));
+		const Pair pair = codec_pair(codec, 3);
+		weld::detail::Header header = header_of(pair.patch);
+		header.flags &= ~weld::detail::codec_flag(codec);
+		EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kInvalidPatch);
+		// A decoder for a codec that no frame uses costs memory but changes nothing else.
+		header = header_of(pair.patch);
+		header.flags |= weld::detail::kCodecFlags;
+		const Bytes every_decoder = with_header(pair.patch, header);
+		EXPECT_EQ(apply_error(pair.old_data, every_decoder), std::nullopt);
+		EXPECT_GT(weld::inspect(every_decoder)->memory, weld::inspect(pair.patch)->memory);
+	}
+}
+
+TEST(ApplyCodecs, DamagedFramesFail)
+{
+	for (const weld::Codec codec : {weld::Codec::kZstd, weld::Codec::kLzma2, weld::Codec::kLz4}) {
+		SCOPED_TRACE(static_cast<int>(codec));
+		const Pair pair = codec_pair(codec, 4);
+		const std::size_t frames = index_of(pair.patch).end;
+		const std::size_t step = std::max<std::size_t>(1, (pair.patch.size() - frames) / 150);
+		for (std::size_t at = frames; at < pair.patch.size(); at += step) {
+			for (const std::byte flip : {std::byte{0x01}, std::byte{0x80}}) {
+				Bytes damaged = pair.patch;
+				damaged[at] ^= flip;
+				EXPECT_THAT(apply_error(pair.old_data, damaged, {.threads = 2}),
+					    testing::AnyOf(std::optional<ErrorCode>(),
+							   testing::Optional(ErrorCode::kInvalidPatch),
+							   testing::Optional(ErrorCode::kNewMismatch)))
+					<< at;
+			}
+			EXPECT_EQ(apply_error(pair.old_data,
+					      Bytes(pair.patch.begin(),
+						    pair.patch.begin() + static_cast<std::ptrdiff_t>(at)),
+					      {.threads = 2}),
+				  ErrorCode::kInvalidPatch)
+				<< at;
+		}
+	}
+}
+
+// The applier takes standard LZ4 frames, but only of 64 KiB blocks, which bound what its decoder holds. The frame
+// holds more than 64 KiB, so that LZ4 keeps the larger block size asked for.
+TEST(ApplyCodecs, Lz4FramesOf64KiBBlocks)
+{
+	const Pair pair = codec_pair(weld::Codec::kRaw, 5, 100'000, weld::detail::kGroupContent);
+	const std::size_t f = weld::detail::kLiterals;
+	const std::size_t at = frame_at(pair.patch, f);
+	const std::span<const std::byte> content(
+		pair.patch.data() + at, static_cast<std::size_t>(index_of(pair.patch).groups[0].frames[f].size));
+	for (const LZ4F_blockSizeID_t block : {LZ4F_max64KB, LZ4F_max256KB}) {
+		LZ4F_preferences_t preferences{};
+		preferences.frameInfo.blockSizeID = block;
+		preferences.frameInfo.contentChecksumFlag = LZ4F_contentChecksumEnabled;
+		Bytes frame(LZ4F_compressFrameBound(content.size(), &preferences));
+		frame.resize(
+			LZ4F_compressFrame(frame.data(), frame.size(), content.data(), content.size(), &preferences));
+		const Bytes patch = with_frame(pair.patch, f, weld::Codec::kLz4, frame);
+		EXPECT_EQ(apply_error(pair.old_data, patch),
+			  block == LZ4F_max64KB ? std::nullopt : std::optional(ErrorCode::kInvalidPatch));
+	}
 }
 
 // A patch of a few small chunks, in groups of about group_content bytes of sections.
@@ -287,7 +439,7 @@ TEST(ApplyErrors, IndexAndFrames)
 			}
 		}
 		// An empty zstd frame, a size that overflows 64 bits, and one in more bytes than it needs.
-		const auto with_first_size = [&](const Bytes &size, weld::detail::Codec codec) {
+		const auto with_first_size = [&](const Bytes &size, weld::Codec codec) {
 			Bytes out;
 			weld::detail::put_uleb(out, index.groups.size());
 			for (std::size_t g = 0; g < index.groups.size(); ++g) {
@@ -313,8 +465,8 @@ TEST(ApplyErrors, IndexAndFrames)
 			EXPECT_TRUE(header_of(pair.patch).chunk_hashes());
 			return with_index_bytes(pair.patch, out);
 		};
-		const weld::detail::Codec codec = index.groups[0].frames[0].codec;
-		EXPECT_EQ(apply_error(pair.old_data, with_first_size(Bytes{std::byte{0}}, weld::detail::Codec::kZstd)),
+		const weld::Codec codec = index.groups[0].frames[0].codec;
+		EXPECT_EQ(apply_error(pair.old_data, with_first_size(Bytes{std::byte{0}}, weld::Codec::kZstd)),
 			  ErrorCode::kInvalidPatch);
 		Bytes overflow(9, std::byte{0xFF});
 		overflow.push_back(std::byte{0x02});
@@ -374,6 +526,7 @@ TEST(ApplyErrors, Limits)
 
 	weld::detail::Header large_window = header_of(pair.patch);
 	large_window.window_log = 26;
+	large_window.flags |= weld::detail::codec_flag(weld::Codec::kZstd);
 	const Bytes over_64m = with_header(pair.patch, large_window);
 	EXPECT_GT(weld::inspect(over_64m)->memory, std::uint64_t{64} << 20);
 	EXPECT_EQ(apply_error(pair.old_data, over_64m, {.memory_limit = std::uint64_t{64} << 20}), ErrorCode::kLimits);
@@ -828,7 +981,7 @@ TEST(ApplyHardening, OffsetsAboveFourGiB)
 	const weld::detail::Sections sizes{control.size(), runs.size(), others.size(), literal.size()};
 	weld::detail::GroupEntry group{.chunks = 1, .frames = {}};
 	for (std::size_t s = 0; s < weld::detail::kSections; ++s) {
-		group.frames[s] = {.codec = weld::detail::Codec::kRaw, .size = sizes[s]};
+		group.frames[s] = {.codec = weld::Codec::kRaw, .size = sizes[s]};
 	}
 	const std::array<weld::detail::ChunkEntry, 1> chunks{{{.sizes = sizes, .hash = {}}}};
 	weld::detail::encode_index(std::span(&group, 1), chunks, false, patch);
