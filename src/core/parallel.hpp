@@ -265,8 +265,9 @@ private:
 };
 
 // A fixed group of threads that run each step together and can meet at barriers inside it. Steps of a few
-// microseconds are common, so the members spin for a while before they sleep, unless there are more members than
-// hardware threads, when a spinning member would keep the one it waits for from running. Steps must not throw.
+// microseconds are common, so the members spin for a while before they sleep: longer while the team leaves hardware
+// threads free, and not at all when there are more members than hardware threads, when a spinning member would keep
+// the one it waits for from running. Steps must not throw.
 class Team {
 public:
 	unsigned size() const noexcept { return size_; }
@@ -333,7 +334,17 @@ private:
 		Team &team;
 	};
 
-	explicit Team(unsigned size) noexcept : size_(size), spins_(size <= hardware_threads() ? kSpins : 0) {}
+	explicit Team(unsigned size) noexcept : size_(size), spins_(spins(size)) {}
+
+	static int spins(unsigned size) noexcept
+	{
+		constexpr int kFreeSpins = 1 << 14;
+		const unsigned hardware = hardware_threads();
+		if (size < hardware) {
+			return kFreeSpins;
+		}
+		return size == hardware ? kSpins : 0;
+	}
 
 	void serve(unsigned member) noexcept
 	{
