@@ -29,7 +29,7 @@ Options:
   --force           replace an existing output file
   --level N         zstd level for diff, 1 to 22 (default 19)
   --window-log N    zstd window log for diff, 10 to 31 (default 23)
-  --threads N       threads for diff, 0 for every core (default 0)
+  --threads N       threads for diff and apply, 0 for every core (default 0)
   --memory MIB      memory budget or limit in MiB, 0 for default (default 0)
   --no-exe          diff codes executables the general way only
   --no-map-old      apply reads old without a memory mapping (Linux only)
@@ -157,6 +157,7 @@ int run(std::span<char *> argv)
 	if (arguments.command == "info") {
 		return info(arguments.paths[0]);
 	}
+	arguments.apply.threads = arguments.diff.threads;
 	const std::expected<void, weld::Error> result =
 		arguments.command == "diff" ? weld::diff_file(arguments.paths[0], arguments.paths[1],
 							      arguments.paths[2], arguments.diff, arguments.file)

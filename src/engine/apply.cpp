@@ -9,6 +9,7 @@
 #include "core/parallel.hpp"
 #include "core/types.hpp"
 #include "core/varint.hpp"
+#include "engine/chunk_reader.hpp"
 #include "engine/memory_io.hpp"
 #include "exe/exe_image.hpp"
 #include "exe/exe_predict.hpp"
@@ -865,178 +866,6 @@ private:
 // With a writer thread, the output buffer is split into this many slots that the decoder fills in turn while the
 // thread writes the others.
 constexpr std::size_t kWriteSlots = 4;
-
-struct Entry {
-	std::uint64_t old_pos = 0;
-	std::uint64_t copy = 0;
-	std::uint64_t literal = 0;
-};
-
-// Reads one canonical LEB128 value from [p, end), matching get_uleb() with a fast single-byte path.
-bool read_uleb(const std::byte *&p, const std::byte *end, std::uint64_t &out) noexcept
-{
-	if (p == end) {
-		return false;
-	}
-	const auto first = static_cast<std::uint64_t>(*p++);
-	if (first < 0x80U) [[likely]] {
-		out = first;
-		return true;
-	}
-	std::uint64_t value = first & 0x7FU;
-	for (unsigned shift = 7; shift < 64; shift += 7) {
-		if (p == end) {
-			return false;
-		}
-		const auto bits = static_cast<std::uint64_t>(*p++);
-		if (shift == 63 && bits > 1) {
-			return false;
-		}
-		value |= (bits & 0x7FU) << shift;
-		if (bits < 0x80U) {
-			if (bits == 0) {
-				return false;
-			}
-			out = value;
-			return true;
-		}
-	}
-	return false;
-}
-
-// Steps through a chunk's control entries, checking each against the old file and the chunk.
-class Control {
-public:
-	Control(std::span<const std::byte> bytes, std::uint64_t old_pos, std::uint64_t old_size,
-		std::uint64_t chunk_size) noexcept
-		: at_(bytes.data()),
-		  end_(bytes.data() + bytes.size()),
-		  old_pos_(old_pos),
-		  old_size_(old_size),
-		  room_(chunk_size)
-	{
-	}
-
-	bool at_end() const noexcept { return at_ == end_; }
-
-	std::optional<Entry> next() noexcept
-	{
-		std::uint64_t delta = 0;
-		std::uint64_t copy = 0;
-		std::uint64_t literal = 0;
-		if (!read_uleb(at_, end_, delta) || !read_uleb(at_, end_, copy) || !read_uleb(at_, end_, literal) ||
-		    (copy == 0 && literal == 0) || copy > room_ || literal > room_ - copy) {
-			return std::nullopt;
-		}
-		const std::int64_t move = unzigzag(delta);
-		const std::uint64_t distance = move < 0 ? 0 - static_cast<std::uint64_t>(move)
-							: static_cast<std::uint64_t>(move);
-		if (move < 0 ? distance > old_pos_ : distance > old_size_ - old_pos_) {
-			return std::nullopt;
-		}
-		const std::uint64_t start = move < 0 ? old_pos_ - distance : old_pos_ + distance;
-		if (copy > old_size_ - start) {
-			return std::nullopt;
-		}
-		old_pos_ = start + copy;
-		room_ -= copy + literal;
-		return Entry{start, copy, literal};
-	}
-
-	std::uint64_t room() const noexcept { return room_; }
-
-private:
-	const std::byte *at_;
-	const std::byte *end_;
-	std::uint64_t old_pos_;
-	std::uint64_t old_size_;
-	std::uint64_t room_;
-};
-
-// Steps through a chunk's (zero run, other run) length pairs.
-class Runs {
-public:
-	explicit Runs(std::span<const std::byte> bytes) noexcept : bytes_(bytes) {}
-
-	// Checks that the pairs cover exactly copied bytes, others of them other bytes, and use up every byte.
-	bool check(std::uint64_t copied, std::uint64_t others) noexcept
-	{
-		const std::byte *p = bytes_.data();
-		const std::byte *const end = p + bytes_.size();
-		std::uint64_t covered = 0;
-		std::uint64_t other = 0;
-		while (p < end) {
-			std::uint64_t z = 0;
-			std::uint64_t o = 0;
-			if (!read_uleb(p, end, z) || !read_uleb(p, end, o) || (z == 0 && o == 0) ||
-			    z > copied - covered || o > copied - covered - z) {
-				return false;
-			}
-			covered += z + o;
-			other += o;
-		}
-		at_ = 0;
-		zeros_ = 0;
-		others_ = 0;
-		return covered == copied && other == others;
-	}
-
-	// Adds the next differences to target. Only after check() succeeded, which also validated every run.
-	void apply(std::span<std::byte> target, std::span<const std::byte> others, std::size_t &other_at) noexcept
-	{
-		auto *out = reinterpret_cast<std::uint8_t *>(target.data());
-		const auto *add = reinterpret_cast<const std::uint8_t *>(others.data()) + other_at;
-		const std::byte *const bytes = bytes_.data();
-		std::size_t at = at_;
-		std::uint64_t zeros = zeros_;
-		std::uint64_t rem = others_;
-		const std::size_t size = target.size();
-		const auto take_fast = [&]() noexcept -> std::uint64_t {
-			auto value = static_cast<std::uint64_t>(bytes[at++]);
-			if (value < 0x80U) [[likely]] {
-				return value;
-			}
-			value &= 0x7FU;
-			for (unsigned shift = 7;; shift += 7) {
-				const auto bits = static_cast<std::uint64_t>(bytes[at++]);
-				value |= (bits & 0x7FU) << shift;
-				if (bits < 0x80U) {
-					return value;
-				}
-			}
-		};
-		for (std::size_t i = 0; i < size;) {
-			if (zeros == 0 && rem == 0) {
-				zeros = take_fast();
-				rem = take_fast();
-			}
-			const std::size_t room = size - i;
-			if (zeros > 0) {
-				const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(zeros, room));
-				zeros -= count;
-				i += count;
-				continue;
-			}
-			const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(rem, room));
-			for (std::size_t k = 0; k < count; ++k) {
-				out[i + k] = static_cast<std::uint8_t>(out[i + k] + add[k]);
-			}
-			add += count;
-			rem -= count;
-			i += count;
-		}
-		at_ = at;
-		zeros_ = zeros;
-		others_ = rem;
-		other_at = static_cast<std::size_t>(add - reinterpret_cast<const std::uint8_t *>(others.data()));
-	}
-
-private:
-	std::span<const std::byte> bytes_;
-	std::size_t at_ = 0;
-	std::uint64_t zeros_ = 0;
-	std::uint64_t others_ = 0;
-};
 
 // A copy of the chunk being decoded, and where its old bytes sit in the source buffer once gather() read them.
 struct Job {
@@ -2286,9 +2115,9 @@ std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer o
 	return run_apply(old_file, nullptr, nullptr, patch, out, options, {}, {});
 }
 
-ApplyThreads apply_threads(std::uint64_t patch_size) noexcept
+ApplyThreads apply_threads(std::uint64_t patch_size, unsigned limit) noexcept
 {
-	const unsigned hardware = hardware_threads();
+	const unsigned hardware = std::min(hardware_threads(), std::max(1U, limit));
 	ApplyThreads threads{.decompress = patch_size >= kPipelinedPatch && hardware > 1,
 			     .finder = std::min(hardware, kFinderThreads)};
 	if (hardware > (threads.decompress ? 2U : 1U)) {
@@ -2328,7 +2157,33 @@ std::expected<PatchInfo, Error> inspect(std::span<const std::byte> patch) noexce
 std::expected<std::vector<std::byte>, Error>
 apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, const ApplyOptions &options) noexcept
 {
+	if (options.threads < 0) {
+		return std::unexpected(
+			detail::make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
+	}
 	std::vector<std::byte> result;
+	const unsigned threads = detail::thread_count(options.threads);
+	// The new file is made whole up front, so it is held to the memory apply may use.
+	const detail::OutputTarget target{
+		.context = &result,
+		.make = [](void *context, std::uint64_t size) noexcept -> std::expected<std::span<std::byte>, Error> {
+			auto &bytes = *static_cast<std::vector<std::byte> *>(context);
+			try {
+				bytes.resize(static_cast<std::size_t>(size));
+			} catch (const std::exception &) {
+				return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+			}
+			return std::span(bytes);
+		}};
+	std::expected<bool, Error> parallel = detail::apply_parallel(
+		old_data, nullptr, patch, target, options, threads,
+		options.memory_limit != 0 ? options.memory_limit : detail::default_apply_memory_limit());
+	if (!parallel) {
+		return std::unexpected(std::move(parallel.error()));
+	}
+	if (*parallel) {
+		return result;
+	}
 	// Grown as it is written, the result would be copied about twice over. The reservation stops at the size of the
 	// inputs, which the caller holds already, whatever size a patch states.
 	if (const std::expected<PatchInfo, Error> info = inspect(patch); info) {
@@ -2350,9 +2205,9 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 		}
 	};
 	detail::SpanSource source{patch};
-	std::expected<void, Error> applied = detail::apply_in_memory(old_data, detail::patch_reader(source),
-								     detail::writer(sink), options,
-								     detail::apply_threads(patch.size()));
+	std::expected<void, Error> applied = detail::apply_in_memory(
+		old_data, detail::patch_reader(source), detail::writer(sink), options,
+		threads > 1 ? detail::apply_threads(patch.size(), threads) : detail::ApplyThreads{});
 	if (!applied) {
 		if (out_of_memory) {
 			return std::unexpected(

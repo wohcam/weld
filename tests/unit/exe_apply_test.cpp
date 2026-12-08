@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -219,6 +220,32 @@ apply_everywhere(const Bytes &old_data, const Bytes &patch, const Bytes &new_dat
 							    path == 2 ? run_read : nullptr, sizes);
 				check(result, output);
 			}
+		}
+	}
+	// Side by side, in memory and under a read guard, where the patch has chunks enough.
+	for (const weld::detail::ReadGuard guard : {weld::detail::ReadGuard{nullptr}, &run_read}) {
+		for (const unsigned threads : {2U, 5U}) {
+			Bytes output;
+			const weld::detail::OutputTarget target{
+				.context = &output,
+				.make = [](void *context, std::uint64_t size) noexcept
+					-> std::expected<std::span<std::byte>, weld::Error> {
+					auto &bytes = *static_cast<Bytes *>(context);
+					try {
+						bytes.resize(static_cast<std::size_t>(size));
+					} catch (const std::exception &) {
+						return std::unexpected(weld::Error{.code = ErrorCode::kOutOfMemory,
+										   .offset = 0,
+										   .detail = {}});
+					}
+					return std::span(bytes);
+				}};
+			const auto applied =
+				weld::detail::apply_parallel(old_data, guard, patch, target, options, threads);
+			if (applied && !*applied) {
+				continue;
+			}
+			check(applied ? std::expected<void, weld::Error>{} : std::unexpected(applied.error()), output);
 		}
 	}
 	return first;

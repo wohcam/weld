@@ -42,7 +42,7 @@ extern "C" void *__real_mmap(void *address, std::size_t length, int protection, 
 // Fails the close of a file open for writing, as a network file system does with a deferred write error.
 extern "C" int __wrap_close(int handle)
 {
-	if (fail_close && (fcntl(handle, F_GETFL) & O_ACCMODE) == O_WRONLY) {
+	if (fail_close && (fcntl(handle, F_GETFL) & O_ACCMODE) != O_RDONLY) {
 		__real_close(handle);
 		errno = EIO;
 		return -1;

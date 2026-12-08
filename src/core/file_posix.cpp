@@ -363,13 +363,15 @@ OutputFile::OutputFile(OutputFile &&other) noexcept
 	  destination_(std::move(other.destination_)),
 	  overwrite_(other.overwrite_),
 	  flush_(other.flush_),
-	  error_(other.error_)
+	  error_(other.error_),
+	  mapped_(std::exchange(other.mapped_, {}))
 {
 	other.temporary_.clear();
 }
 
 OutputFile::~OutputFile()
 {
+	unmap();
 	if (handle_ != kInvalid) {
 		close(native(handle_));
 	}
@@ -391,7 +393,7 @@ std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path 
 		for (int attempt = 0; attempt < 100; ++attempt) {
 			std::filesystem::path temporary =
 				destination.parent_path() / (stem + "-" + std::to_string(attempt) + ".tmp");
-			const int file = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+			const int file = ::open(temporary.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
 			if (file >= 0) {
 				return OutputFile(file, std::move(temporary), destination, overwrite, flush);
 			}
@@ -420,6 +422,42 @@ bool OutputFile::write(std::span<const std::byte> data) noexcept
 		data = data.subspan(static_cast<std::size_t>(written));
 	}
 	return true;
+}
+
+// The blocks are allocated first, so a full disk fails here rather than as a fault on a write through the mapping.
+std::expected<std::span<std::byte>, Error> OutputFile::map(std::uint64_t size) noexcept
+{
+#ifdef __linux__
+	int result = posix_fallocate(native(handle_), 0, static_cast<off_t>(size));
+	if (result == EOPNOTSUPP || result == EINVAL) {
+		result = ftruncate(native(handle_), static_cast<off_t>(size)) == 0 ? 0 : errno;
+	}
+#else
+	const int result = ftruncate(native(handle_), static_cast<off_t>(size)) == 0 ? 0 : errno;
+#endif
+	if (result != 0) {
+		error_ = std::error_code(result, std::generic_category());
+		return std::unexpected(error());
+	}
+	void *view =
+		mmap(nullptr, static_cast<std::size_t>(size), PROT_READ | PROT_WRITE, MAP_SHARED, native(handle_), 0);
+	if (view == MAP_FAILED) {
+		error_ = last_error();
+		return std::unexpected(error());
+	}
+	mapped_ = {static_cast<std::byte *>(view), static_cast<std::size_t>(size)};
+	return mapped_;
+}
+
+void OutputFile::unmap() noexcept
+{
+	if (mapped_.data() != nullptr) {
+		if (flush_) {
+			msync(mapped_.data(), mapped_.size(), MS_SYNC);
+		}
+		munmap(mapped_.data(), mapped_.size());
+		mapped_ = {};
+	}
 }
 
 std::expected<void, Error> OutputFile::commit() noexcept

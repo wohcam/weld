@@ -53,6 +53,10 @@ WELD_EXPORT struct ApplyOptions {
 	// Heap bytes apply may allocate, or 0 for a safe share of physical memory.
 	std::uint64_t memory_limit = 0;
 	bool verify_old = true;
+	// Threads apply may run, the calling one among them, or 0 for every core. With more than one, apply on spans and
+	// apply_file rebuild the chunks of a patch that has several side by side, as memory_limit allows; the new file is
+	// the same either way.
+	int threads = 0;
 	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};
 };

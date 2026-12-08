@@ -29,7 +29,8 @@ add_library(weld STATIC
 	exe/x86_decode.cpp
 	engine/apply.cpp
 	engine/diff.cpp
-	engine/file.cpp)
+	engine/file.cpp
+	engine/parallel_apply.cpp)
 add_library(weld::weld ALIAS weld)
 target_include_directories(weld PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")

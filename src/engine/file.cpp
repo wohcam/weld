@@ -1,5 +1,7 @@
 #include "core/error.hpp"
 #include "core/file_system.hpp"
+#include "core/parallel.hpp"
+#include "core/types.hpp"
 #include "engine/memory_io.hpp"
 
 #include <weld/error.hpp>
@@ -10,12 +12,14 @@
 #if !WELD_IMPORT_STD
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <filesystem>
 #include <optional>
 #include <span>
 #include <system_error>
 #include <utility>
+#include <vector>
 #endif
 
 namespace weld::detail {
@@ -114,6 +118,70 @@ bool worth_mapping([[maybe_unused]] InputFile &patch) noexcept
 }
 #endif
 
+#if defined(__linux__) || defined(_WIN32)
+// Rebuilds the chunks side by side from the whole patch in memory, old mapped and the output mapped, when the patch
+// suits that. Returns false, having written nothing, when it does not. The mappings are gone when this returns.
+std::expected<bool, Error> apply_side_by_side(InputFile &old_input, InputFile &patch_input, OutputFile &output,
+					      const ApplyOptions &options, const FileOptions &file_options) noexcept
+{
+	const unsigned threads = thread_count(options.threads);
+	if (threads < 2 || !file_options.map_old || patch_input.size() == 0) {
+		return false;
+	}
+	PatchFile header_source{&patch_input};
+	const std::expected<PatchInfo, Error> info = inspect(patch_reader(header_source));
+	if (!info || info->chunks < 2) {
+		return false;
+	}
+	// The patch is read whole rather than mapped: a mapping would fault, unguarded, were the file cut short.
+	std::vector<std::byte> patch;
+	try {
+		patch.resize(static_cast<std::size_t>(patch_input.size()));
+	} catch (const std::exception &) {
+		return false;
+	}
+	if (!patch_input.read(0, patch)) {
+		return std::unexpected(patch_input.error());
+	}
+	std::optional<MappedFile> mapped;
+	ReadGuard guard = nullptr;
+	if (old_input.size() != 0) {
+		if (!install_read_guard()) {
+			return false;
+		}
+		std::expected<MappedFile, Error> old_map = MappedFile::open(old_input);
+		if (!old_map) {
+			return false;
+		}
+		mapped.emplace(std::move(*old_map));
+		guard = guard_mapped_read;
+	}
+	struct Output {
+		OutputFile *file = nullptr;
+		bool failed = false;
+	} out{&output};
+	const OutputTarget target{
+		.context = &out,
+		.make = [](void *context, std::uint64_t size) noexcept -> std::expected<std::span<std::byte>, Error> {
+			auto *o = static_cast<Output *>(context);
+			std::expected<std::span<std::byte>, Error> room = o->file->map(size);
+			o->failed = !room;
+			return room;
+		}};
+	std::expected<bool, Error> applied = apply_parallel(mapped ? mapped->bytes() : std::span<const std::byte>{},
+							    guard, patch, target, options, threads);
+	output.unmap();
+	// With the patch in memory, any other failed read is of the mapped old file, which shrank under the mapping.
+	if (!applied && applied.error().code == ErrorCode::kIo && !out.failed) {
+		old_input.fail(std::make_error_code(std::errc::io_error));
+		Error error = old_input.error();
+		error.offset = applied.error().offset;
+		return std::unexpected(std::move(error));
+	}
+	return applied;
+}
+#endif
+
 // Applies through the reader, or with old mapped into memory where that is asked for and supported. Any mapping is
 // gone when this returns, so before the output is renamed.
 std::expected<void, Error> apply_files([[maybe_unused]] InputFile &old_input, OldFile &old_source,
@@ -181,12 +249,28 @@ std::expected<void, Error> apply_file(const std::filesystem::path &old_file, con
 	if (!output) {
 		return std::unexpected(std::move(output.error()));
 	}
+	if (options.threads < 0) {
+		return std::unexpected(
+			detail::make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
+	}
+#if defined(__linux__) || defined(_WIN32)
+	std::expected<bool, Error> parallel =
+		detail::apply_side_by_side(*old_input, *patch_input, *output, options, file_options);
+	if (!parallel) {
+		return std::unexpected(std::move(parallel.error()));
+	}
+	if (*parallel) {
+		return output->commit();
+	}
+#endif
+	const unsigned threads = detail::thread_count(options.threads);
 	detail::OldFile old_source{&*old_input};
 	detail::PatchFile patch_source{&*patch_input};
 	detail::NewFile sink{&*output};
-	std::expected<void, Error> applied = detail::apply_files(*old_input, old_source, patch_source, sink,
-								 detail::apply_threads(patch_input->size()), options,
-								 file_options);
+	std::expected<void, Error> applied = detail::apply_files(
+		*old_input, old_source, patch_source, sink,
+		threads > 1 ? detail::apply_threads(patch_input->size(), threads) : detail::ApplyThreads{}, options,
+		file_options);
 	if (!applied) {
 		return std::unexpected(detail::explain(std::move(applied.error()), old_source, patch_source, sink));
 	}

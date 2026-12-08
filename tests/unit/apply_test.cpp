@@ -328,6 +328,35 @@ TEST(ApplyErrors, IndexAndFrames)
 	}
 }
 
+TEST(ApplyErrors, NegativeThreads)
+{
+	const Pair pair = make_pair(3000, 31);
+	EXPECT_EQ(weld::apply(pair.old_data, pair.patch, {.threads = -1}).error().code, ErrorCode::kInvalidArgument);
+}
+
+// Side by side, a patch of several chunks takes the same result and the same errors for any thread count, and
+// falls back to reading the patch front to back where its own buffers would pass the memory limit.
+TEST(ApplySideBySide, AnyThreadsAndLimits)
+{
+	Pair pair{random_bytes(1'500'000, 32, 64), {}, {}};
+	pair.new_data = weld_test::mutate(pair.old_data, 33, 40);
+	pair.patch = small_chunk_patch(pair.old_data, pair.new_data);
+	ASSERT_GT(weld::inspect(pair.patch)->chunks, 10U);
+	for (const int threads : {0, 1, 2, 3, 8, 64}) {
+		const auto applied = weld::apply(pair.old_data, pair.patch, {.threads = threads});
+		ASSERT_TRUE(applied.has_value()) << threads;
+		EXPECT_EQ(*applied, pair.new_data) << threads;
+	}
+	const std::uint64_t memory = weld::inspect(pair.patch)->memory;
+	const auto limited = weld::apply(pair.old_data, pair.patch, {.memory_limit = memory});
+	ASSERT_TRUE(limited.has_value());
+	EXPECT_EQ(*limited, pair.new_data);
+	Bytes changed = pair.old_data;
+	changed[777] ^= std::byte{1};
+	EXPECT_EQ(apply_error(changed, pair.patch), ErrorCode::kOldMismatch);
+	EXPECT_EQ(weld::apply(changed, pair.patch, {.verify_old = false}).error().code, ErrorCode::kNewMismatch);
+}
+
 TEST(ApplyErrors, Limits)
 {
 	const Pair pair = make_pair(3000, 3);
@@ -640,11 +669,11 @@ struct Outcome {
 	Bytes output;
 };
 
-enum class Path : std::uint8_t { kReader, kInMemory, kPipelined, kWriteBehind, kStreamed };
+enum class Path : std::uint8_t { kReader, kInMemory, kPipelined, kWriteBehind, kStreamed, kSideBySide };
 
 // Applies through a reader, with old in memory, through a reader with decompression on a second thread, through a
-// reader and small buffers with the writes on a further thread, and through a reader and small buffers that stream
-// the copies, which must agree.
+// reader and small buffers with the writes on a further thread, through a reader and small buffers that stream the
+// copies, and on spans with chunks rebuilt side by side, which must agree.
 Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 {
 	const std::uint64_t new_size = weld::inspect(patch) ? weld::inspect(patch)->new_size : 0;
@@ -658,7 +687,13 @@ Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 			return true;
 		};
 		const weld::ApplyOptions options{.verify_old = verify_old};
-		if (path == Path::kInMemory) {
+		if (path == Path::kSideBySide) {
+			const auto result = weld::apply(old_data, patch, {.verify_old = verify_old, .threads = 3});
+			outcome.ok = result.has_value();
+			if (result) {
+				outcome.output = *result;
+			}
+		} else if (path == Path::kInMemory) {
 			outcome.ok = weld::detail::apply_in_memory(old_data, weld::detail::patch_reader(source),
 								   weld::detail::writer(write), options,
 								   {.decompress = true, .write_from = 0})
@@ -683,7 +718,8 @@ Outcome try_apply(const Bytes &old_data, const Bytes &patch, bool verify_old)
 		return outcome;
 	};
 	const Outcome read = run(Path::kReader);
-	for (const Path path : {Path::kInMemory, Path::kPipelined, Path::kWriteBehind, Path::kStreamed}) {
+	for (const Path path :
+	     {Path::kInMemory, Path::kPipelined, Path::kWriteBehind, Path::kStreamed, Path::kSideBySide}) {
 		const Outcome other = run(path);
 		EXPECT_EQ(read.ok, other.ok);
 		if (read.ok && other.ok) {

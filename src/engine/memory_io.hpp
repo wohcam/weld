@@ -78,7 +78,7 @@ struct ApplyThreads {
 
 // The threads for a patch of patch_size bytes: none on one hardware thread, where each side would spin while the
 // other cannot run, and no more than there are hardware threads.
-ApplyThreads apply_threads(std::uint64_t patch_size) noexcept;
+ApplyThreads apply_threads(std::uint64_t patch_size, unsigned limit = std::numeric_limits<unsigned>::max()) noexcept;
 
 // The sizes of the applier's buffers. back_window is at most old_window and output.
 struct BufferSizes {
@@ -122,6 +122,22 @@ std::expected<void, Error> apply_buffered(OldReader old_file, PatchReader patch,
 std::expected<void, Error> apply_in_memory(std::span<const std::byte> old_data, PatchReader patch, Writer out,
 					   const ApplyOptions &options, const ApplyThreads &threads,
 					   ReadGuard guard = nullptr, const BufferSizes &sizes = {}) noexcept;
+
+// Where apply_parallel writes the new file: make returns room for its size, or an error, and is called once.
+struct OutputTarget {
+	void *context = nullptr;
+	std::expected<std::span<std::byte>, Error> (*make)(void *context, std::uint64_t size) noexcept = nullptr;
+};
+
+// Applies a patch held whole in memory to old_data in memory, rebuilding the new file's chunks side by side on up to
+// threads threads straight into the room out makes. When old_data is a mapped file, guard runs every read of it.
+// Returns false, having made no room, for a patch of one chunk, one that is not valid as far as its header and index
+// go, one that needs more memory than options allow or a new file larger than max_new: the applier that reads the
+// patch front to back then serves it better, or reports the problem. On error what out holds is to be discarded.
+std::expected<bool, Error> apply_parallel(std::span<const std::byte> old_data, ReadGuard guard,
+					  std::span<const std::byte> patch, OutputTarget out,
+					  const ApplyOptions &options, unsigned threads,
+					  std::uint64_t max_new = std::numeric_limits<std::uint64_t>::max()) noexcept;
 
 // How diff lays out and checks a patch.
 struct DiffLayout {

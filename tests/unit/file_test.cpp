@@ -1,8 +1,8 @@
 #include "core/file_system.hpp"
+#include "engine/memory_io.hpp"
 #include "test_data.hpp"
 
 #ifdef __linux__
-#include "engine/memory_io.hpp"
 #include "exe/exe_image.hpp"
 #include "exe/exe_predict.hpp"
 #include "test_threads.hpp"
@@ -32,6 +32,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -110,6 +111,48 @@ TEST_F(Files, RoundTrip)
 // Linux maps the old file unless asked not to, Windows only for an executable-aware patch, and other systems ignore
 // the option; either way the output is the same, and a changed or truncated old file fails the apply and leaves no
 // output. The unrelated new file makes a patch large enough to decompress on a second thread.
+// A patch of several chunks is rebuilt side by side from files on more than one thread, the same as on one, and a
+// changed old file or a patch cut short leaves no output.
+TEST_F(Files, ChunksSideBySide)
+{
+	const Bytes old_data = weld_test::random_bytes(300'000, 5, 64);
+	const Bytes new_data = weld_test::mutate(old_data, 6, 30);
+	write_file(folder_ / "big.bin", old_data);
+	const auto patch = weld::detail::diff(old_data, new_data, {.level = 3},
+					      {.chunk_size = 32768, .check_buffers = std::nullopt});
+	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+	ASSERT_GT(weld::inspect(*patch)->chunks, 2U);
+	write_file(folder_ / "chunks.weld", *patch);
+	for (const int threads : {1, 2, 0}) {
+		for (const bool flush : {false, true}) {
+			const auto applied = weld::apply_file(folder_ / "big.bin", folder_ / "chunks.weld",
+							      folder_ / "out.bin", {.threads = threads},
+							      {.overwrite = true, .flush = flush});
+			ASSERT_TRUE(applied.has_value()) << applied.error().detail;
+			EXPECT_EQ(read_file(folder_ / "out.bin"), new_data);
+		}
+	}
+	fs::remove(folder_ / "out.bin");
+	EXPECT_EQ(weld::apply_file(folder_ / "big.bin", folder_ / "chunks.weld", folder_ / "out.bin", {.threads = -1})
+			  .error()
+			  .code,
+		  ErrorCode::kInvalidArgument);
+	Bytes changed = old_data;
+	changed[1000] ^= std::byte{1};
+	write_file(folder_ / "big.bin", changed);
+	auto applied =
+		weld::apply_file(folder_ / "big.bin", folder_ / "chunks.weld", folder_ / "out.bin", {.threads = 4});
+	ASSERT_FALSE(applied.has_value());
+	EXPECT_EQ(applied.error().code, ErrorCode::kOldMismatch);
+	write_file(folder_ / "big.bin", old_data);
+	write_file(folder_ / "cut.weld", Bytes(patch->begin(), patch->end() - 1));
+	applied = weld::apply_file(folder_ / "big.bin", folder_ / "cut.weld", folder_ / "out.bin", {.threads = 4});
+	ASSERT_FALSE(applied.has_value());
+	EXPECT_EQ(applied.error().code, ErrorCode::kInvalidPatch);
+	EXPECT_FALSE(fs::exists(folder_ / "out.bin"));
+	EXPECT_EQ(entries(folder_), 5U);
+}
+
 TEST_F(Files, MapOldFile)
 {
 	write_file(folder_ / "unrelated.bin", weld_test::random_bytes(300'000, 3));

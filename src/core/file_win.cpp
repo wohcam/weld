@@ -274,13 +274,15 @@ OutputFile::OutputFile(OutputFile &&other) noexcept
 	  destination_(std::move(other.destination_)),
 	  overwrite_(other.overwrite_),
 	  flush_(other.flush_),
-	  error_(other.error_)
+	  error_(other.error_),
+	  mapped_(std::exchange(other.mapped_, {}))
 {
 	other.temporary_.clear();
 }
 
 OutputFile::~OutputFile()
 {
+	unmap();
 	if (handle_ != kInvalid) {
 		CloseHandle(native(handle_));
 	}
@@ -307,8 +309,8 @@ std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path 
 		for (int attempt = 0; attempt < 100; ++attempt) {
 			std::filesystem::path temporary =
 				destination.parent_path() / (stem + L"-" + std::to_wstring(attempt) + L".tmp");
-			HANDLE file = CreateFileW(long_path(temporary).c_str(), GENERIC_WRITE | DELETE, 0, nullptr,
-						  CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+			HANDLE file = CreateFileW(long_path(temporary).c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+						  0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
 			if (file != INVALID_HANDLE_VALUE) {
 				return OutputFile(reinterpret_cast<std::intptr_t>(file), std::move(temporary),
 						  destination, overwrite, flush);
@@ -336,6 +338,47 @@ bool OutputFile::write(std::span<const std::byte> data) noexcept
 		data = data.subspan(written);
 	}
 	return true;
+}
+
+// Extending the file allocates its clusters, so a full disk fails here rather than on a write through the mapping.
+std::expected<std::span<std::byte>, Error> OutputFile::map(std::uint64_t size) noexcept
+{
+	LARGE_INTEGER end{};
+	end.QuadPart = static_cast<LONGLONG>(size);
+	const LARGE_INTEGER start{};
+	if (SetFilePointerEx(native(handle_), end, nullptr, FILE_BEGIN) == FALSE ||
+	    SetEndOfFile(native(handle_)) == FALSE ||
+	    SetFilePointerEx(native(handle_), start, nullptr, FILE_BEGIN) == FALSE) {
+		error_ = last_error();
+		return std::unexpected(error());
+	}
+	HANDLE mapping = CreateFileMappingW(native(handle_), nullptr, PAGE_READWRITE, static_cast<DWORD>(size >> 32U),
+					    static_cast<DWORD>(size), nullptr);
+	if (mapping == nullptr) {
+		error_ = last_error();
+		return std::unexpected(error());
+	}
+	void *view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, static_cast<SIZE_T>(size));
+	if (view == nullptr) {
+		error_ = last_error();
+	}
+	CloseHandle(mapping);
+	if (view == nullptr) {
+		return std::unexpected(error());
+	}
+	mapped_ = {static_cast<std::byte *>(view), static_cast<std::size_t>(size)};
+	return mapped_;
+}
+
+void OutputFile::unmap() noexcept
+{
+	if (mapped_.data() != nullptr) {
+		if (flush_) {
+			FlushViewOfFile(mapped_.data(), 0);
+		}
+		UnmapViewOfFile(mapped_.data());
+		mapped_ = {};
+	}
 }
 
 std::expected<void, Error> OutputFile::commit() noexcept

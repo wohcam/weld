@@ -86,6 +86,10 @@ public:
 	~OutputFile();
 
 	bool write(std::span<const std::byte> data) noexcept;
+	// Gives the file size bytes, with the room for them on disk, and maps them for writing in place of write().
+	std::expected<std::span<std::byte>, Error> map(std::uint64_t size) noexcept;
+	// Ends the mapping, if there is one, flushing it first when the file is to be flushed. commit() requires it.
+	void unmap() noexcept;
 	std::expected<void, Error> commit() noexcept;
 	// "cannot write <path>: <system message>" after a failed write.
 	Error error() const noexcept;
@@ -100,6 +104,7 @@ private:
 	bool overwrite_;
 	bool flush_;
 	std::error_code error_;
+	std::span<std::byte> mapped_;
 };
 
 Error system_error(std::string_view what, const std::filesystem::path &path, std::error_code error) noexcept;
