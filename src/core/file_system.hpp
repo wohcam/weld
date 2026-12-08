@@ -127,6 +127,10 @@ bool install_read_guard() noexcept;
 bool guard_mapped_read(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept;
 #endif
 
+// Faults bytes in for writing in one call, as writing to each of their pages would. Returns false when the system
+// cannot, for example when bytes do not start on a page.
+bool populate_for_write(std::span<std::byte> bytes) noexcept;
+
 #ifdef __linux__
 // Maps size bytes of zeroed memory on their own, from a 2 MiB boundary and asking for transparent huge pages.
 // Returns nullptr when it cannot, and always under AddressSanitizer; unmap_huge takes the same size back.

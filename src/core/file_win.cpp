@@ -258,6 +258,11 @@ bool guard_mapped_read(std::span<const std::byte> mapped, void (*read)(void *con
 	return read_all;
 }
 
+bool populate_for_write(std::span<std::byte> /*bytes*/) noexcept
+{
+	return false;
+}
+
 OutputFile::OutputFile(std::intptr_t handle, std::filesystem::path temporary, std::filesystem::path destination,
 		       bool overwrite, bool flush) noexcept
 	: handle_(handle),

@@ -1,4 +1,5 @@
 #include "core/error.hpp"
+#include "core/file_system.hpp"
 #include "core/hash.hpp"
 #include "core/memory.hpp"
 #include "core/parallel.hpp"
@@ -39,6 +40,8 @@ namespace {
 // A frame's decoder publishes its progress at least this often, so that the chunks it holds can be rebuilt while it
 // goes on.
 constexpr std::size_t kSlice = std::size_t{1} << 20;
+// touch_output asks for this much of the output at a time, so that it stops soon when asked to.
+constexpr std::size_t kPopulateStep = std::size_t{2} << 20;
 // The pages that touch_output and touch_old fault in, at most as large as the system's.
 constexpr std::size_t kPage = 4096;
 // Leaves of old one task hashes.
@@ -419,10 +422,17 @@ private:
 		return {};
 	}
 
-	// Writes each page of the output with what it holds, until stopped.
+	// Faults the output's pages in for writing, until stopped: in one call per step where the system can, else by
+	// writing each page with what it holds.
 	void touch_output(const std::stop_token &stop) const noexcept
 	{
-		for (std::size_t at = 0; at < out_.size() && !stop.stop_requested(); at += kPage) {
+		std::size_t at = 0;
+		for (; at < out_.size() && !stop.stop_requested(); at += kPopulateStep) {
+			if (!populate_for_write(out_.subspan(at, std::min(kPopulateStep, out_.size() - at)))) {
+				break;
+			}
+		}
+		for (; at < out_.size() && !stop.stop_requested(); at += kPage) {
 			volatile std::byte *page = out_.data() + at;
 			*page = *page;
 		}

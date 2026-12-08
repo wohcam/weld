@@ -347,6 +347,15 @@ void unmap_huge(std::byte *memory, std::size_t size) noexcept
 }
 #endif
 
+bool populate_for_write([[maybe_unused]] std::span<std::byte> bytes) noexcept
+{
+#ifdef MADV_POPULATE_WRITE
+	return madvise(bytes.data(), bytes.size(), MADV_POPULATE_WRITE) == 0;
+#else
+	return false;
+#endif
+}
+
 OutputFile::OutputFile(std::intptr_t handle, std::filesystem::path temporary, std::filesystem::path destination,
 		       bool overwrite, bool flush) noexcept
 	: handle_(handle),
