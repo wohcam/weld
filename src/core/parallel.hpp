@@ -583,6 +583,14 @@ std::size_t parallel_partition(Workers &workers, std::span<T> items, K pivot, co
 	return total_lt;
 }
 
+inline constexpr std::size_t kSortMaxChunks = 64;
+inline constexpr std::size_t kSortRadixBuckets = 256;
+// What sort_through needs of spare beside a copy of items of T to split them by radix: every chunk's count of keys in
+// each range, and room to align the copy and the counts.
+template<class T>
+inline constexpr std::size_t kSortCountBytes =
+	(kSortMaxChunks * kSortRadixBuckets * sizeof(std::size_t)) + alignof(T) + alignof(std::size_t);
+
 // As sort_on, for unsigned keys, through spare when it holds a copy of items, and when there are many, the counts of
 // a split into ranges of keys: every pass then runs on all the workers, where sort_on's first splits run on one or a
 // few, and each range is sorted by radix_sort.
@@ -593,10 +601,8 @@ void sort_through_impl(Workers *workers, std::span<T> items, std::span<std::byte
 	using K = std::remove_cvref_t<std::invoke_result_t<const Key &, const T &>>;
 	constexpr std::size_t kSerial = std::size_t{1} << 15;
 	constexpr std::size_t kMaxParts = 128;
-	constexpr std::size_t kMaxChunks = 64;
-	constexpr std::size_t kRadixBuckets = 256;
 	constexpr std::size_t kOversample = 8;
-	const std::size_t chunks = workers == nullptr ? 1 : std::min<std::size_t>(workers->count(), kMaxChunks);
+	const std::size_t chunks = workers == nullptr ? 1 : std::min<std::size_t>(workers->count(), kSortMaxChunks);
 	const std::size_t buckets = std::min<std::size_t>(kMaxParts, std::size_t{4} * chunks);
 	void *copy_at = spare.data();
 	std::size_t room = spare.size();
@@ -630,9 +636,9 @@ void sort_through_impl(Workers *workers, std::span<T> items, std::span<std::byte
 	if (chunks > 1 && items.size() >= 2 * kSerial) {
 		void *radix_counts_at = static_cast<std::byte *>(copy_at) + items.size_bytes();
 		std::size_t radix_room = room - items.size_bytes();
-		if (std::align(alignof(std::size_t), chunks * kRadixBuckets * sizeof(std::size_t), radix_counts_at,
+		if (std::align(alignof(std::size_t), chunks * kSortRadixBuckets * sizeof(std::size_t), radix_counts_at,
 			       radix_room) != nullptr) {
-			std::array<std::pair<K, K>, kMaxChunks> bounds{};
+			std::array<std::pair<K, K>, kSortMaxChunks> bounds{};
 			workers->run(chunks, [&](std::size_t c) {
 				K lo = std::numeric_limits<K>::max();
 				K hi = 0;
@@ -655,41 +661,42 @@ void sort_through_impl(Workers *workers, std::span<T> items, std::span<std::byte
 			}
 			const int shift = bits > 8 ? bits - 8 : 0;
 			const std::span<std::size_t> counts(static_cast<std::size_t *>(radix_counts_at),
-							    chunks * kRadixBuckets);
+							    chunks * kSortRadixBuckets);
 			std::ranges::uninitialized_fill(counts, std::size_t{0});
 			workers->run(chunks, [&](std::size_t c) {
-				const std::span<std::size_t> row = counts.subspan(c * kRadixBuckets, kRadixBuckets);
+				const std::span<std::size_t> row =
+					counts.subspan(c * kSortRadixBuckets, kSortRadixBuckets);
 				for (const T &x : chunk(c)) {
 					++row[static_cast<std::size_t>(((std::invoke(key, x) - least) >> shift) &
 								       0xFFU)];
 				}
 			});
-			std::array<std::size_t, kRadixBuckets + 1> starts{};
+			std::array<std::size_t, kSortRadixBuckets + 1> starts{};
 			std::size_t total = 0;
 			std::size_t largest = 0;
-			for (std::size_t b = 0; b < kRadixBuckets; ++b) {
+			for (std::size_t b = 0; b < kSortRadixBuckets; ++b) {
 				starts[b] = total;
 				std::size_t bucket_n = 0;
 				for (std::size_t c = 0; c < chunks; ++c) {
-					const std::size_t n = counts[(c * kRadixBuckets) + b];
-					counts[(c * kRadixBuckets) + b] = total;
+					const std::size_t n = counts[(c * kSortRadixBuckets) + b];
+					counts[(c * kSortRadixBuckets) + b] = total;
 					total += n;
 					bucket_n += n;
 				}
 				largest = std::max(largest, bucket_n);
 			}
-			starts[kRadixBuckets] = total;
+			starts[kSortRadixBuckets] = total;
 			if (largest <= std::max<std::size_t>(kSerial, (items.size() / chunks) * 2)) {
 				workers->run(chunks, [&](std::size_t c) {
 					const std::span<std::size_t> row =
-						counts.subspan(c * kRadixBuckets, kRadixBuckets);
+						counts.subspan(c * kSortRadixBuckets, kSortRadixBuckets);
 					for (const T &x : chunk(c)) {
 						const auto b = static_cast<std::size_t>(
 							((std::invoke(key, x) - least) >> shift) & 0xFFU);
 						std::construct_at(copy + row[b]++, x);
 					}
 				});
-				workers->run(kRadixBuckets, [&](std::size_t b) {
+				workers->run(kSortRadixBuckets, [&](std::size_t b) {
 					const std::span<T> part(copy + starts[b], starts[b + 1] - starts[b]);
 					radix_sort_into(part, items.data() + starts[b], key);
 				});

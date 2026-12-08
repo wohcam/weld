@@ -1,3 +1,4 @@
+#include "core/array.hpp"
 #include "core/error.hpp"
 #include "core/file_system.hpp"
 #include "core/hash.hpp"
@@ -26,6 +27,7 @@
 #include <expected>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -90,6 +92,13 @@ struct Plan {
 
 	const Frame &frame(std::size_t f) const noexcept { return groups[f / kSections].frames[f % kSections]; }
 };
+
+// The bytes the finder marks as taken, and room to sort the overlay through once it is done.
+std::uint64_t finder_room(const Header &header) noexcept
+{
+	return std::max(taken_bytes(header.old_size),
+			add(times(header.exe.overlay_fields, sizeof(OverlayField)), kSortCountBytes<OverlayField>));
+}
 
 std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptions &options, unsigned threads,
 			      std::uint64_t max_new)
@@ -174,7 +183,7 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 		memory = add(memory, times(header->exe.map_blocks, kMapBlockBytes));
 		memory = add(memory, times(header->exe.overlay_fields, kOverlayFieldBytes));
 		memory = add(memory, times(header->exe.table_entries, kTableUnitBytes));
-		memory = add(memory, add(taken_bytes(header->old_size), ExeFile::kSmallLoad));
+		memory = add(memory, add(finder_room(*header), ExeFile::kSmallLoad));
 	}
 	const std::uint64_t old_tasks = (leaves_of(header->old_size) + kOldLeavesPerTask - 1) / kOldLeavesPerTask;
 	plan.workers = static_cast<unsigned>(
@@ -756,10 +765,14 @@ private:
 					      ? "the old file is not the kind of executable the patch is for"
 					      : "the old file's tables need more memory than the patch states");
 		}
-		std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(old_.size())));
+		const auto taken_size = static_cast<std::size_t>(taken_bytes(old_.size()));
+		Buffer room;
+		if (!room.allocate(finder_room(header_), BufferSizes{}.map_from, taken_size)) {
+			throw std::bad_alloc();
+		}
 		std::size_t found_count = 0;
-		const bool found =
-			predict(*image, *old_view, map, taken, budget, overlay.room(), found_count, &workers, taken);
+		const bool found = predict(*image, *old_view, map, room.span().first(taken_size), budget,
+					   overlay.room(), found_count, &workers, room.span());
 		if (old_view->failed()) {
 			return failed(ErrorCode::kIo, "reading the old file failed");
 		}
