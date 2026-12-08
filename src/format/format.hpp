@@ -14,6 +14,7 @@ import std;
 #else
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -32,8 +33,15 @@ inline constexpr std::uint64_t kMaxWindowLog = 31;
 inline constexpr std::size_t kPatchBufferSize = std::size_t{64} << 10;
 inline constexpr std::size_t kOldBufferSize = std::size_t{1} << 20;
 inline constexpr std::size_t kOutputBufferSize = std::size_t{1} << 20;
-// New bytes per chunk.
-inline constexpr std::uint64_t kChunkSize = std::uint64_t{8} << 20;
+// weld's differ cuts the new file into chunks of the smallest power of two bytes, from kMinChunk, that makes at most
+// kChunkTarget of them: enough to rebuild side by side, few enough that their index entries cost little.
+inline constexpr std::uint64_t kMinChunk = std::uint64_t{2} << 20;
+inline constexpr std::uint64_t kChunkTarget = 64;
+
+constexpr std::uint64_t chunk_size_for(std::uint64_t new_size) noexcept
+{
+	return std::max(kMinChunk, std::bit_ceil((new_size / kChunkTarget) + (new_size % kChunkTarget != 0 ? 1 : 0)));
+}
 // Covers what the standard library allocates to start the threads that decompress ahead of the copies and write
 // behind them.
 inline constexpr std::size_t kThreadAllowance = std::size_t{4} << 10;

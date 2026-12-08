@@ -60,7 +60,7 @@ struct Pair {
 
 // new is old as kMap predicts it with a few edits, so that the patch's copies read the overlay. Zeros after the
 // seed's own bytes make old larger without adding references.
-Pair make_pair(std::string_view seed, std::uint64_t chunk_size = weld::detail::kChunkSize, std::size_t zeros = 0)
+Pair make_pair(std::string_view seed, std::uint64_t chunk_size = 0, std::size_t zeros = 0)
 {
 	Pair pair{read_seed(seed), {}, {}};
 	pair.old_data.resize(pair.old_data.size() + zeros);
@@ -256,7 +256,7 @@ apply_everywhere(const Bytes &old_data, const Bytes &patch, const Bytes &new_dat
 TEST(ExeApply, RoundTripsThroughEveryPath)
 {
 	for (const std::string_view seed : kSeeds) {
-		for (const std::uint64_t chunk : {weld::detail::kChunkSize, std::uint64_t{512}}) {
+		for (const std::uint64_t chunk : {std::uint64_t{0}, std::uint64_t{512}}) {
 			const Pair pair = make_pair(seed, chunk);
 			const Header header = header_of(pair.patch);
 			EXPECT_TRUE(header.executable_aware()) << seed;
@@ -275,7 +275,7 @@ TEST(ExeApply, TheFinderOnThreadsRebuildsNewOnEveryPath)
 	constexpr std::array<weld::detail::ApplyThreads, 2> kFinderThreads = {
 		{{.finder = 2}, {.decompress = true, .write_from = 0, .finder = 8}}};
 	for (const std::string_view seed : kSeeds) {
-		const Pair pair = make_pair(seed, weld::detail::kChunkSize, std::size_t{2} << 20);
+		const Pair pair = make_pair(seed, 0, std::size_t{2} << 20);
 		EXPECT_EQ(apply_everywhere(pair.old_data, pair.patch, pair.new_data, {}, kFinderThreads), std::nullopt)
 			<< seed;
 	}

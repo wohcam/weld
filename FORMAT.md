@@ -208,7 +208,8 @@ that needs more than `ApplyOptions::memory_limit` (or a safe share of physical m
 
 ## What weld writes
 
-weld's differ cuts the new file into chunks of 8 MiB, puts chunks in a group until its streams
+weld's differ cuts the new file into chunks of the smallest power of two bytes, from 2 MiB, that
+makes at most 64 of them, puts chunks in a group until its streams
 reach 32 MiB, and its runs leave single zero bytes among `others`. It stores a frame's content
 as it is when zstd does not make it smaller, and sets
 flags bit 1 when the patch is under 4096 bytes that way. When old and new are executables of

@@ -33,7 +33,7 @@ struct EncodeOptions {
 	// workers to fit, down to one.
 	std::uint64_t memory_budget = 0;
 	std::uint64_t held = 0;
-	std::uint64_t chunk_size = kChunkSize;
+	std::uint64_t chunk_size = kMinChunk;
 	std::uint64_t group_content = kGroupContent;
 };
 

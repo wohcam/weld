@@ -300,6 +300,7 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the old file is not an executable"));
 	}
 	const unsigned requested_workers = thread_count(options.threads);
+	const std::uint64_t chunk_size = layout.chunk_size != 0 ? layout.chunk_size : chunk_size_for(new_data.size());
 	Workers workers(requested_workers);
 	std::expected<Predicted, Error> predicted = build_predicted(*image, old_data, map, workers);
 	if (!predicted) {
@@ -315,15 +316,14 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	PreparedPatch prepared =
-		prepare_patch(predicted->old_prime_span(), new_data, copies, layout.chunk_size, &workers);
+	PreparedPatch prepared = prepare_patch(predicted->old_prime_span(), new_data, copies, chunk_size, &workers);
 	predicted->release_old_prime();
 	release(copies);
 	PatchHashes hashes;
 	{
 		hashes.old_hash = hash_of(old_data, &workers);
 		hashes.new_hash = hash_of(new_data, &workers);
-		hashes.chunks = hash_chunks(new_data, layout.chunk_size, &workers);
+		hashes.chunks = hash_chunks(new_data, chunk_size, &workers);
 	}
 	const ExeEncoding exe{.group = predicted->group, .map = predicted->map_bytes, .old_hash = hashes.old_hash};
 	std::expected<std::vector<std::byte>, Error> patch = finish_patch(std::move(prepared), old_data.size(),
@@ -333,7 +333,7 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 									   .threads = workers.count(),
 									   .memory_budget = options.memory_budget,
 									   .held = inputs_held,
-									   .chunk_size = layout.chunk_size,
+									   .chunk_size = chunk_size,
 									   .group_content = layout.group_content},
 									  &exe, &workers);
 	if (!patch) {
@@ -364,6 +364,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		return std::unexpected(std::move(valid.error()));
 	}
 	const std::uint64_t inputs_held = old_data.size() + new_data.size();
+	const std::uint64_t chunk_size = layout.chunk_size != 0 ? layout.chunk_size : chunk_size_for(new_data.size());
 	const bool defer_workers = old_data.size() <= kDeferWorkers && new_data.size() <= kDeferWorkers;
 	const unsigned requested_workers = thread_count(options.threads);
 	Workers workers(defer_workers ? 1U : requested_workers);
@@ -385,14 +386,14 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	PreparedPatch c0_prep = prepare_patch(old_data, new_data, copies, layout.chunk_size, &workers);
+	PreparedPatch c0_prep = prepare_patch(old_data, new_data, copies, chunk_size, &workers);
 	const std::uint64_t c0_raw = prepared_size(c0_prep);
 
 	PatchHashes hashes;
 	{
 		hashes.old_hash = hash_of(old_data, &workers);
 		hashes.new_hash = hash_of(new_data, &workers);
-		hashes.chunks = hash_chunks(new_data, layout.chunk_size, &workers);
+		hashes.chunks = hash_chunks(new_data, chunk_size, &workers);
 	}
 
 	const auto compress_c0 = [&](std::uint64_t extra_held) -> std::expected<std::vector<std::byte>, Error> {
@@ -403,7 +404,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 										 .threads = workers.count(),
 										 .memory_budget = options.memory_budget,
 										 .held = inputs_held + extra_held,
-										 .chunk_size = layout.chunk_size,
+										 .chunk_size = chunk_size,
 										 .group_content = layout.group_content},
 										nullptr, &workers);
 		return res;
@@ -466,8 +467,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		}
 		std::vector<Block> map;
 		{
-			map = vote_map(*new_image, new_data, old_refs, entry_copies(copies, layout.chunk_size),
-				       &workers);
+			map = vote_map(*new_image, new_data, old_refs, entry_copies(copies, chunk_size), &workers);
 		}
 		release(copies);
 		if (candidate + 1 == kCandidates) {
@@ -500,7 +500,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			return std::unexpected(cancelled());
 		}
 		PreparedPatch cand_prep =
-			prepare_patch(predicted->old_prime_span(), new_data, copies, layout.chunk_size, &workers);
+			prepare_patch(predicted->old_prime_span(), new_data, copies, chunk_size, &workers);
 		predicted->release_old_prime();
 		if (candidate + 1 == kCandidates) {
 			release(copies);
@@ -550,7 +550,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 				      .threads = workers.count(),
 				      .memory_budget = options.memory_budget,
 				      .held = encode_held,
-				      .chunk_size = layout.chunk_size,
+				      .chunk_size = chunk_size,
 				      .group_content = layout.group_content},
 				     &exe, &workers);
 		if (!patch) {
@@ -573,7 +573,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			const EncodeOptions probe{.level = options.level,
 						  .window_log = options.window_log,
 						  .threads = workers.count(),
-						  .chunk_size = layout.chunk_size,
+						  .chunk_size = chunk_size,
 						  .group_content = layout.group_content};
 			const auto body0 = static_cast<std::size_t>(prepared_size(pending[0].prepared));
 			const auto body1 = static_cast<std::size_t>(prepared_size(pending[1].prepared));
@@ -626,7 +626,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 								   .threads = slot_workers[i],
 								   .memory_budget = 0,
 								   .held = 0,
-								   .chunk_size = layout.chunk_size,
+								   .chunk_size = chunk_size,
 								   .group_content = layout.group_content},
 								  &exe);
 				});
@@ -656,7 +656,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 					      .threads = workers.count(),
 					      .memory_budget = options.memory_budget,
 					      .held = inputs_held + (best ? best->capacity() : 0) + rest_held,
-					      .chunk_size = layout.chunk_size,
+					      .chunk_size = chunk_size,
 					      .group_content = layout.group_content},
 					     &exe, &workers);
 			if (!patch) {

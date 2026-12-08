@@ -135,7 +135,8 @@ std::expected<bool, Error> apply_parallel(std::span<const std::byte> old_data, R
 
 // How diff lays out and checks a patch.
 struct DiffLayout {
-	std::uint64_t chunk_size = kChunkSize;
+	// 0 sizes the chunks for the new file as chunk_size_for() does.
+	std::uint64_t chunk_size = 0;
 	// When set, the check reads old through buffers of these sizes instead of in place.
 	std::optional<BufferSizes> check_buffers;
 	std::uint64_t group_content = kGroupContent;
