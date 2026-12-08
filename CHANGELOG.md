@@ -79,6 +79,14 @@
 - On Linux the `weld` tool links libstdc++ and libgcc statically, which halves its start.
 - The old and new files' hashes are BLAKE3 hashes built as a tree over 1 MiB leaves, so that diff
   works them out on all its threads. A patch under 4 KiB states the first 16 of their 32 bytes.
+- The new file is cut into chunks of 2 MiB, or a 64th of the file when that is more, and the patch
+  indexes them: each chunk's section lengths and, but in a patch under 4 KiB, a 16-byte hash of
+  its bytes. Groups of chunks store each kind of section in a frame of its own, which makes patches
+  about 1% smaller.
+- `ApplyOptions::threads` and `weld apply --threads`: `apply` on spans and `apply_file` rebuild the
+  chunks of a patch of several chunks side by side, from the patch read whole and the old and new
+  files mapped, and check each chunk's hash. `apply` on a stream reads a group's frames, then
+  rebuilds its chunks, as before.
 - `DiffOptions::codec` and `weld diff --codec` compress a patch's frames with zstd, LZMA2 or LZ4,
   or store them as they are. The header's flags state the codecs its frames use, so the memory
   figure counts only their decoders.
