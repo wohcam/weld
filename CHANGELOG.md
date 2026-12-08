@@ -82,6 +82,9 @@
 - `DiffOptions::codec` and `weld diff --codec` compress a patch's frames with zstd, LZMA2 or LZ4,
   or store them as they are. The header's flags state the codecs its frames use, so the memory
   figure counts only their decoders.
+- `weld::verify`, `verify_file` and `weld verify` check a patch without its old file: the header,
+  the index, every frame and each chunk's sections. Given the old file, `verify_file` and
+  `weld verify --old` also rebuild the new file without keeping it.
 - `diff` compresses in zstd jobs of 512 KiB, or a quarter of the window when that is larger, on up
   to eight workers, so compression no longer runs on one core for bodies under 4 MiB.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with

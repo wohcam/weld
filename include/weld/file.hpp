@@ -32,6 +32,12 @@ WELD_EXPORT struct FileOptions {
 // Reads and checks the patch header from a file. Concurrent calls are safe.
 WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> inspect_file(const std::filesystem::path &patch) noexcept;
 
+// verify for a patch file. Given an old file, it also rebuilds the new file as apply does without keeping it, which
+// checks the old file's hash, each chunk's and the new file's. Concurrent calls are safe.
+WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> verify_file(const std::filesystem::path &patch,
+								      const std::filesystem::path &old_file = {},
+								      const ApplyOptions &options = {}) noexcept;
+
 // The output is written under a temporary name in its folder and renamed on success; on failure it is deleted. The
 // output must not be the old file or the patch. Concurrent calls with distinct destination paths are safe;
 // cancellation through options.stop is best-effort and may race normal completion.

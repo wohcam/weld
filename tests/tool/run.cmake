@@ -56,6 +56,18 @@ foreach(line "version           1" "executable-aware  yes" "executable rules  1"
 	endif()
 endforeach()
 
+expect(0 verify "${patch}")
+string(FIND "${out}" "new size          17619" found)
+if(found EQUAL -1)
+	message(FATAL_ERROR "unexpected verify output: ${out}")
+endif()
+expect(0 verify --old "${old}" "${patch}")
+expect(1 verify --old "${new}" "${patch}")
+expect(1 verify "${WORK}/missing.weld")
+expect(2 verify)
+expect(2 verify --old)
+expect(2 verify "${patch}" "${old}")
+
 expect(0 apply "${old}" "${patch}" "${rebuilt}")
 execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${new}" "${rebuilt}" RESULT_VARIABLE different)
 if(different)

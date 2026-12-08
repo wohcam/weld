@@ -153,6 +153,41 @@ TEST_F(Files, ChunksSideBySide)
 	EXPECT_EQ(entries(folder_), 5U);
 }
 
+// verify_file checks the patch alone, or with an old file rebuilds the new one too, and writes nothing.
+TEST_F(Files, Verify)
+{
+	ASSERT_TRUE(weld::diff_file(folder_ / "old.bin", folder_ / "new.bin", folder_ / "p.weld").has_value());
+	const auto alone = weld::verify_file(folder_ / "p.weld");
+	ASSERT_TRUE(alone.has_value()) << alone.error().detail;
+	EXPECT_EQ(alone->new_size, new_data_.size());
+	for (const int threads : {1, 0}) {
+		const auto with_old = weld::verify_file(folder_ / "p.weld", folder_ / "old.bin", {.threads = threads});
+		ASSERT_TRUE(with_old.has_value()) << with_old.error().detail;
+		EXPECT_EQ(with_old->new_size, new_data_.size());
+	}
+	EXPECT_EQ(weld::verify_file(folder_ / "p.weld", folder_ / "new.bin").error().code, ErrorCode::kOldMismatch);
+	EXPECT_EQ(weld::verify_file(folder_ / "p.weld", folder_ / "missing.bin").error().code, ErrorCode::kIo);
+	EXPECT_EQ(weld::verify_file(folder_ / "missing.weld").error().code, ErrorCode::kIo);
+	EXPECT_EQ(weld::verify_file(folder_ / "p.weld", {}, {.threads = -1}).error().code, ErrorCode::kInvalidArgument);
+	// A changed byte among the literals that end a patch of frames stored as they are leaves a patch that is sound
+	// but does not rebuild the new file.
+	Bytes appended = old_data_;
+	const Bytes tail = weld_test::random_bytes(100, 7);
+	appended.insert(appended.end(), tail.begin(), tail.end());
+	const auto stored = weld::diff(old_data_, appended, {.codec = weld::Codec::kRaw});
+	ASSERT_TRUE(stored.has_value());
+	Bytes patch = *stored;
+	patch.back() ^= std::byte{1};
+	write_file(folder_ / "changed.weld", patch);
+	EXPECT_TRUE(weld::verify_file(folder_ / "changed.weld").has_value());
+	EXPECT_EQ(weld::verify_file(folder_ / "changed.weld", folder_ / "old.bin").error().code,
+		  ErrorCode::kNewMismatch);
+	patch.pop_back();
+	write_file(folder_ / "cut.weld", patch);
+	EXPECT_EQ(weld::verify_file(folder_ / "cut.weld").error().code, ErrorCode::kInvalidPatch);
+	EXPECT_EQ(entries(folder_), 5U);
+}
+
 TEST_F(Files, MapOldFile)
 {
 	write_file(folder_ / "unrelated.bin", weld_test::random_bytes(300'000, 3));

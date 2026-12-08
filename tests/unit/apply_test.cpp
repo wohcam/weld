@@ -320,11 +320,14 @@ TEST(ApplyCodecs, DamagedFramesFail)
 			for (const std::byte flip : {std::byte{0x01}, std::byte{0x80}}) {
 				Bytes damaged = pair.patch;
 				damaged[at] ^= flip;
-				EXPECT_THAT(apply_error(pair.old_data, damaged, {.threads = 2}),
-					    testing::AnyOf(std::optional<ErrorCode>(),
-							   testing::Optional(ErrorCode::kInvalidPatch),
-							   testing::Optional(ErrorCode::kNewMismatch)))
+				const std::optional<ErrorCode> error =
+					apply_error(pair.old_data, damaged, {.threads = 2});
+				EXPECT_THAT(error, testing::AnyOf(std::optional<ErrorCode>(),
+								  testing::Optional(ErrorCode::kInvalidPatch),
+								  testing::Optional(ErrorCode::kNewMismatch)))
 					<< at;
+				// What apply finds wrong with the patch itself, verify finds without old.
+				EXPECT_EQ(!weld::verify(damaged).has_value(), error == ErrorCode::kInvalidPatch) << at;
 			}
 			EXPECT_EQ(apply_error(pair.old_data,
 					      Bytes(pair.patch.begin(),
@@ -334,6 +337,53 @@ TEST(ApplyCodecs, DamagedFramesFail)
 				<< at;
 		}
 	}
+}
+
+TEST(Verify, ChecksThePatchWithoutOld)
+{
+	for (const weld::Codec codec : kCodecs) {
+		SCOPED_TRACE(static_cast<int>(codec));
+		const Pair pair = codec_pair(codec, 6);
+		const auto verified = weld::verify(pair.patch);
+		ASSERT_TRUE(verified.has_value()) << verified.error().detail;
+		EXPECT_EQ(verified->new_size, pair.new_data.size());
+		EXPECT_EQ(verified->memory, weld::inspect(pair.patch)->memory);
+		weld::detail::SpanSource source{pair.patch};
+		EXPECT_TRUE(weld::verify(source).has_value());
+		EXPECT_EQ(weld::verify(pair.patch, {.memory_limit = verified->memory - 1}).error().code,
+			  ErrorCode::kLimits);
+		std::stop_source stop;
+		stop.request_stop();
+		EXPECT_EQ(weld::verify(pair.patch, {.stop = stop.get_token()}).error().code, ErrorCode::kCancelled);
+		Bytes trailing = pair.patch;
+		trailing.push_back(std::byte{0});
+		EXPECT_EQ(weld::verify(trailing).error().code, ErrorCode::kInvalidPatch);
+		for (std::size_t cut = 1; cut < pair.patch.size(); cut += 97) {
+			EXPECT_EQ(weld::verify(Bytes(pair.patch.begin(),
+						     pair.patch.begin() + static_cast<std::ptrdiff_t>(cut)))
+					  .error()
+					  .code,
+				  ErrorCode::kInvalidPatch)
+				<< cut;
+		}
+	}
+	// A zero byte more at the end of the first group's control stream, which its last chunk then holds.
+	const Pair pair = codec_pair(weld::Codec::kRaw, 6);
+	Index index = index_of(pair.patch);
+	const std::size_t frames = index.end;
+	const std::size_t control_end = frame_at(pair.patch, 1);
+	index.chunks[index.groups[0].chunks - 1].sizes[weld::detail::kControl] += 1;
+	index.groups[0].frames[weld::detail::kControl].size += 1;
+	weld::detail::Header header = header_of(pair.patch);
+	header.group_size += 1;
+	Bytes longer = weld::detail::encode_header(header);
+	weld::detail::encode_index(index.groups, index.chunks, header.chunk_hashes(), longer);
+	longer.insert(longer.end(), pair.patch.begin() + static_cast<std::ptrdiff_t>(frames),
+		      pair.patch.begin() + static_cast<std::ptrdiff_t>(control_end));
+	longer.push_back(std::byte{0});
+	longer.insert(longer.end(), pair.patch.begin() + static_cast<std::ptrdiff_t>(control_end), pair.patch.end());
+	EXPECT_EQ(weld::verify(longer).error().code, ErrorCode::kInvalidPatch);
+	EXPECT_EQ(apply_error(pair.old_data, longer), ErrorCode::kInvalidPatch);
 }
 
 // The applier takes standard LZ4 frames, but only of 64 KiB blocks, which bound what its decoder holds. The frame

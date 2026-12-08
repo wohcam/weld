@@ -27,6 +27,7 @@ constexpr std::string_view kHelp = R"(Usage:
   weld diff <old> <new> <patch>    write a patch that turns old into new
   weld apply <old> <patch> <new>   rebuild new from old and the patch
   weld info <patch>                show what a patch holds
+  weld verify <patch>              check a patch as far as it can be without old
 
 Options:
   --force           replace an existing output file
@@ -37,6 +38,7 @@ Options:
   --memory MIB      memory budget or limit in MiB, 0 for default (default 0)
   --no-exe          diff codes executables the general way only
   --no-map-old      apply reads old without a memory mapping (Linux only)
+  --old PATH        verify also rebuilds the new file from this old file, keeping nothing
   --version         print the version
   --help            print this help
 )";
@@ -44,6 +46,7 @@ Options:
 struct Arguments {
 	std::string command;
 	std::vector<std::string> paths;
+	std::string old;
 	weld::DiffOptions diff;
 	weld::ApplyOptions apply;
 	weld::FileOptions file;
@@ -77,9 +80,8 @@ std::string hex(std::span<const std::byte> hash)
 	return text;
 }
 
-int info(const std::string &path)
+int info(const std::expected<weld::PatchInfo, weld::Error> &info)
 {
-	const std::expected<weld::PatchInfo, weld::Error> info = weld::inspect_file(path);
 	if (!info) {
 		return failure(info.error());
 	}
@@ -148,6 +150,11 @@ int run(std::span<char *> argv)
 			}
 			arguments.diff.codec = *codec;
 			++i;
+		} else if (argument == "--old") {
+			if (i + 1 == argv.size()) {
+				return usage("--old needs a file name");
+			}
+			arguments.old = argv[++i];
 		} else if (argument == "--memory") {
 			int mib = 0;
 			if (i + 1 == argv.size() || !parse_int(argv[i + 1], mib) || mib < 0) {
@@ -166,8 +173,9 @@ int run(std::span<char *> argv)
 		}
 	}
 
-	const std::size_t needed = arguments.command == "info" ? 1 : 3;
-	if (arguments.command != "diff" && arguments.command != "apply" && arguments.command != "info") {
+	const std::size_t needed = arguments.command == "info" || arguments.command == "verify" ? 1 : 3;
+	if (arguments.command != "diff" && arguments.command != "apply" && arguments.command != "info" &&
+	    arguments.command != "verify") {
 		return usage(arguments.command.empty() ? "no command"
 						       : std::format("unknown command {}", arguments.command));
 	}
@@ -176,9 +184,12 @@ int run(std::span<char *> argv)
 			std::format("{} takes {} file {}", arguments.command, needed, needed == 1 ? "name" : "names"));
 	}
 	if (arguments.command == "info") {
-		return info(arguments.paths[0]);
+		return info(weld::inspect_file(arguments.paths[0]));
 	}
 	arguments.apply.threads = arguments.diff.threads;
+	if (arguments.command == "verify") {
+		return info(weld::verify_file(arguments.paths[0], arguments.old, arguments.apply));
+	}
 	const std::expected<void, weld::Error> result =
 		arguments.command == "diff" ? weld::diff_file(arguments.paths[0], arguments.paths[1],
 							      arguments.paths[2], arguments.diff, arguments.file)

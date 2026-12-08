@@ -559,32 +559,12 @@ private:
 		const std::span<const std::byte> runs_bytes = parts[kRuns];
 		const std::span<const std::byte> others = parts[kOthers];
 		const std::span<const std::byte> literals = parts[kLiterals];
-		const std::uint64_t others_length = others.size();
-		if (control.size() > header_.control_size) {
-			return invalid(offset, "a chunk has more control bytes than the header allows");
-		}
-		Control check(control, 0, header_.old_size, length);
-		std::uint64_t copied = 0;
-		while (!check.at_end()) {
-			const std::optional<Entry> entry = check.next();
-			if (!entry) {
-				return invalid(offset, "a control entry is out of range");
-			}
-			copied += entry->copy;
-		}
-		if (check.room() != 0) {
-			return invalid(offset, "a chunk's control entries do not add up to its size");
-		}
-		if (others_length > copied) {
-			return invalid(offset, "a chunk has more difference bytes than copied bytes");
+		if (const char *wrong = check_sections(control, runs_bytes, others, literals, header_.old_size, length,
+						       header_.control_size);
+		    wrong != nullptr) {
+			return invalid(offset, wrong);
 		}
 		Runs runs(runs_bytes);
-		if (!runs.check(copied, others_length)) {
-			return invalid(offset, "a chunk's zero runs do not match its copies");
-		}
-		if (literals.size() != length - copied) {
-			return invalid(offset, "a chunk's literals do not fill it");
-		}
 		const std::span<std::byte> target = out_.subspan(static_cast<std::size_t>(c * header_.chunk_size),
 								 static_cast<std::size_t>(length));
 		struct Job {

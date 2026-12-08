@@ -188,4 +188,36 @@ private:
 	std::uint64_t others_ = 0;
 };
 
+// What is wrong with a chunk of length bytes, as far as its sections tell without old's bytes, or nullptr.
+inline const char *check_sections(std::span<const std::byte> control, std::span<const std::byte> runs,
+				  std::span<const std::byte> others, std::span<const std::byte> literals,
+				  std::uint64_t old_size, std::uint64_t length, std::uint64_t control_size) noexcept
+{
+	if (control.size() > control_size) {
+		return "a chunk has more control bytes than the header allows";
+	}
+	Control entries(control, 0, old_size, length);
+	std::uint64_t copied = 0;
+	while (!entries.at_end()) {
+		const std::optional<Entry> entry = entries.next();
+		if (!entry) {
+			return "a control entry is out of range";
+		}
+		copied += entry->copy;
+	}
+	if (entries.room() != 0) {
+		return "a chunk's control entries do not add up to its size";
+	}
+	if (others.size() > copied) {
+		return "a chunk has more difference bytes than copied bytes";
+	}
+	if (!Runs(runs).check(copied, others.size())) {
+		return "a chunk's zero runs do not match its copies";
+	}
+	if (literals.size() != length - copied) {
+		return "a chunk's literals do not fill it";
+	}
+	return nullptr;
+}
+
 } // namespace weld::detail

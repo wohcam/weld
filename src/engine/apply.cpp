@@ -1521,6 +1521,87 @@ std::expected<PatchInfo, Error> inspect(PatchReader patch) noexcept
 	return patch_info(*header);
 }
 
+std::expected<PatchInfo, Error> verify(PatchReader patch, const ApplyOptions &options) noexcept
+{
+	std::array<std::byte, kHeaderBufferSize> head{};
+	PatchInput input(patch, head);
+	std::expected<Header, Error> header = decode_header(input);
+	if (!header) {
+		return std::unexpected(std::move(header.error()));
+	}
+	const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit : default_apply_memory_limit();
+	if (memory_needed(*header) > limit) {
+		return std::unexpected(
+			make_error(ErrorCode::kLimits, input.offset(), "the patch needs more memory than allowed"));
+	}
+	const std::uint64_t workspace_size =
+		(header->flags & codec_flag(Codec::kZstd)) != 0 ? decoder_memory(Codec::kZstd, header->window_log) : 0;
+	const std::size_t map_from = BufferSizes{}.map_from;
+	Buffer workspace;
+	Buffer patch_buffer;
+	Buffer group;
+	Array<GroupEntry> groups;
+	Array<ChunkEntry> chunks;
+	if (!workspace.allocate(workspace_size, map_from) || !patch_buffer.allocate(kPatchBufferSize, map_from) ||
+	    !group.allocate(header->group_size, map_from) || !groups.allocate(header->chunk_count(), map_from) ||
+	    !chunks.allocate(header->chunk_count(), map_from)) {
+		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+	}
+	input.rebind(patch_buffer.span());
+	std::expected<std::size_t, Error> group_count = decode_index(input, *header, groups.span(), chunks.span());
+	if (!group_count) {
+		return std::unexpected(std::move(group_count.error()));
+	}
+	FrameDecoder frames(header->window_log, workspace.span());
+	FrameReader body(input, frames);
+	if (header->executable_aware()) {
+		std::array<std::byte, 4096> staging{};
+		std::vector<Block> map;
+		try {
+			map.reserve(static_cast<std::size_t>(header->exe.map_blocks));
+			if (std::expected<void, Error> read = read_map(body, input, *header, staging, map); !read) {
+				return std::unexpected(std::move(read.error()));
+			}
+		} catch (const std::exception &) {
+			return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+		}
+	}
+	std::size_t first = 0;
+	for (const GroupEntry &entry : groups.span().first(*group_count)) {
+		if (options.stop.stop_requested()) {
+			return std::unexpected(make_error(ErrorCode::kCancelled, input.offset(), "cancelled"));
+		}
+		const std::span<const ChunkEntry> members =
+			chunks.span().subspan(first, static_cast<std::size_t>(entry.chunks));
+		const Sections sections = sections_of(members);
+		if (std::expected<void, Error> read = read_group(body, entry, sections, group.span()); !read) {
+			return std::unexpected(std::move(read.error()));
+		}
+		std::array<std::size_t, kSections> at{};
+		for (std::size_t s = 1; s < kSections; ++s) {
+			at[s] = at[s - 1] + static_cast<std::size_t>(sections[s - 1]);
+		}
+		for (const ChunkEntry &chunk : members) {
+			std::array<std::span<const std::byte>, kSections> parts{};
+			for (std::size_t s = 0; s < kSections; ++s) {
+				parts[s] = group.span().subspan(at[s], static_cast<std::size_t>(chunk.sizes[s]));
+				at[s] += parts[s].size();
+			}
+			if (const char *wrong = check_sections(parts[kControl], parts[kRuns], parts[kOthers],
+							       parts[kLiterals], header->old_size,
+							       header->chunk_length(first), header->control_size);
+			    wrong != nullptr) {
+				return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(), wrong));
+			}
+			++first;
+		}
+	}
+	if (std::expected<void, Error> finished = body.finish(); !finished) {
+		return std::unexpected(std::move(finished.error()));
+	}
+	return patch_info(*header);
+}
+
 namespace {
 
 std::expected<void, Error> run_apply(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard,
@@ -1716,6 +1797,12 @@ std::expected<PatchInfo, Error> inspect(std::span<const std::byte> patch) noexce
 {
 	detail::SpanSource source{patch};
 	return detail::inspect(detail::patch_reader(source));
+}
+
+std::expected<PatchInfo, Error> verify(std::span<const std::byte> patch, const ApplyOptions &options) noexcept
+{
+	detail::SpanSource source{patch};
+	return detail::verify(detail::patch_reader(source), options);
 }
 
 std::expected<std::vector<std::byte>, Error>

@@ -88,6 +88,7 @@ WELD_EXPORT struct DiffOptions {
 namespace detail {
 
 [[nodiscard]] std::expected<PatchInfo, Error> inspect(PatchReader patch) noexcept;
+[[nodiscard]] std::expected<PatchInfo, Error> verify(PatchReader patch, const ApplyOptions &options) noexcept;
 [[nodiscard]] std::expected<void, Error> apply(OldReader old_file, PatchReader patch, Writer out,
 					       const ApplyOptions &options) noexcept;
 [[nodiscard]] std::expected<void, Error> diff(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
@@ -105,6 +106,16 @@ WELD_EXPORT template<PatchSource Patch> [[nodiscard]] std::expected<PatchInfo, E
 	return detail::inspect(detail::patch_reader(patch));
 }
 
+// Checks what of the patch does not need the old file: the header, the index, the frames, the map of an
+// executable-aware patch, and each chunk's sections against the chunk and the old size the header states. It reads
+// the patch once, front to back, within options.memory_limit, and returns what inspect does. The new file's bytes
+// and hashes need old: apply checks them. The callable rules follow inspect.
+WELD_EXPORT template<PatchSource Patch>
+[[nodiscard]] std::expected<PatchInfo, Error> verify(Patch &&patch, const ApplyOptions &options = {}) noexcept
+{
+	return detail::verify(detail::patch_reader(patch), options);
+}
+
 // Writes the new file to out in order. On success out received exactly the new size; on error, what it received is
 // to be discarded. The callables are borrowed for the call and invoked on the calling thread, one at a time.
 // Concurrent calls with distinct inputs, outputs and callables are safe; callers must not mutate input buffers
@@ -118,6 +129,9 @@ WELD_EXPORT template<OldSource Old, PatchSource Patch, Sink Out>
 
 WELD_EXPORT [[nodiscard]] std::expected<std::vector<std::byte>, Error>
 apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, const ApplyOptions &options = {}) noexcept;
+
+WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> verify(std::span<const std::byte> patch,
+								 const ApplyOptions &options = {}) noexcept;
 
 // Writes a patch from old_data to new_data to out, after checking that it applies. Concurrent calls with distinct
 // outputs and callables are safe; callers must not mutate input buffers during the call. Cancellation through

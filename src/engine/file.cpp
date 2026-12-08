@@ -241,6 +241,45 @@ std::expected<PatchInfo, Error> inspect_file(const std::filesystem::path &patch)
 	return info;
 }
 
+std::expected<PatchInfo, Error> verify_file(const std::filesystem::path &patch, const std::filesystem::path &old_file,
+					    const ApplyOptions &options) noexcept
+{
+	if (options.threads < 0) {
+		return std::unexpected(
+			detail::make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
+	}
+	std::expected<detail::InputFile, Error> patch_input = detail::InputFile::open(patch);
+	if (!patch_input) {
+		return std::unexpected(std::move(patch_input.error()));
+	}
+	detail::PatchFile source{&*patch_input};
+	if (old_file.empty()) {
+		std::expected<PatchInfo, Error> info = verify(source, options);
+		if (!info && source.failed) {
+			return std::unexpected(patch_input->error());
+		}
+		return info;
+	}
+	std::expected<detail::InputFile, Error> old_input = detail::InputFile::open(old_file);
+	if (!old_input) {
+		return std::unexpected(std::move(old_input.error()));
+	}
+	detail::OldFile old_source{&*old_input};
+	auto discard = [](std::span<const std::byte> /*data*/) noexcept {
+		return true;
+	};
+	const unsigned threads = detail::thread_count(options.threads);
+	std::expected<void, Error> applied = detail::apply_buffered(
+		detail::old_reader(old_source), detail::patch_reader(source), detail::writer(discard), options,
+		threads > 1 ? detail::apply_threads(patch_input->size(), threads) : detail::ApplyThreads{}, {});
+	if (!applied) {
+		const detail::NewFile none{};
+		return std::unexpected(detail::explain(std::move(applied.error()), old_source, source, none));
+	}
+	detail::PatchFile header{&*patch_input};
+	return inspect(header);
+}
+
 std::expected<void, Error> apply_file(const std::filesystem::path &old_file, const std::filesystem::path &patch,
 				      const std::filesystem::path &new_file, const ApplyOptions &options,
 				      const FileOptions &file_options) noexcept
