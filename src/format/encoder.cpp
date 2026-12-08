@@ -626,11 +626,26 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 		}
 	};
 	{
-		if (workers != nullptr && workers->count() > 1 && options.memory_budget == 0) {
-			EncodeOptions shared = options;
-			shared.threads = std::max(1U, workers->count() / static_cast<unsigned>(std::min<std::size_t>(
-										 count, workers->count())));
-			workers->run(count, [&](std::size_t f) { code(f, shared, 0); });
+		if (count > 1 && options.threads > 1 && options.memory_budget == 0) {
+			// A group's frames differ in size by orders of magnitude and zstd runs a frame of under a job on one
+			// thread, so they are coded side by side, each with zstd workers by its share of the content.
+			std::uint64_t total = 0;
+			for (std::size_t f = 0; f < count; ++f) {
+				total += content(f).size();
+			}
+			std::optional<Workers> own;
+			if (workers == nullptr || workers->count() < 2) {
+				own.emplace(static_cast<unsigned>(std::min<std::size_t>(count, options.threads)));
+				workers = &*own;
+			}
+			workers->run(count, [&](std::size_t f) {
+				EncodeOptions share = options;
+				share.threads = static_cast<unsigned>(std::clamp<std::uint64_t>(
+					((std::uint64_t{options.threads} * content(f).size()) + total - 1) /
+						std::max<std::uint64_t>(total, 1),
+					1, options.threads));
+				code(f, share, 0);
+			});
 		} else {
 			for (std::size_t f = 0; f < count; ++f) {
 				code(f, options, options.held + prepared_capacity(prepared));
