@@ -75,7 +75,8 @@ unsigned threads_within(std::uint64_t budget, std::uint64_t held, std::uint64_t 
 }
 
 template<class Index>
-std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Workers &workers, const DiffOptions &options)
+std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Workers &workers, const DiffOptions &options,
+				LiteralPricing pricing)
 {
 	std::vector<Index> sa(packed.old_view.size());
 	{
@@ -112,7 +113,8 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 					    const std::size_t begin = block * kSearchBlock;
 					    const auto part = packed.new_view.subspan(
 						    begin, std::min(kSearchBlock, packed.new_view.size() - begin));
-					    found[block] = match<Index>(packed.old_view, sa, ranges, part, &scratch);
+					    found[block] =
+						    match<Index>(packed.old_view, sa, ranges, part, &scratch, pricing);
 					    for (Copy &copy : found[block]) {
 						    copy.new_pos += begin;
 					    }
@@ -128,7 +130,7 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 
 std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 			      Workers &workers, const DiffOptions &options, unsigned restore_workers,
-			      std::uint64_t base_held)
+			      std::uint64_t base_held, LiteralPricing pricing)
 {
 	std::vector<Copy> blocks;
 	{
@@ -150,8 +152,8 @@ std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<con
 			workers.grow(restore_workers);
 		}
 		copies = std::cmp_less_equal(packed.old_view.size(), std::numeric_limits<std::int32_t>::max())
-				 ? search_copies<std::uint32_t>(packed, held, workers, options)
-				 : search_copies<std::uint64_t>(packed, held, workers, options);
+				 ? search_copies<std::uint32_t>(packed, held, workers, options, pricing)
+				 : search_copies<std::uint64_t>(packed, held, workers, options, pricing);
 	}
 	{
 		return unpack(std::move(copies), packed, blocks, old_data, new_data);
@@ -308,7 +310,7 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 	}
 	const std::uint64_t inputs_held = old_data.size() + new_data.size();
 	std::vector<Copy> copies = find_copies(predicted->old_prime_span(), new_data, workers, options, 1U,
-					       inputs_held + predicted->old_prime_size);
+					       inputs_held + predicted->old_prime_size, LiteralPricing::kPlain);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
@@ -363,8 +365,21 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	const bool defer_workers = old_data.size() <= kDeferWorkers && new_data.size() <= kDeferWorkers;
 	const unsigned requested_workers = thread_count(options.threads);
 	Workers workers(defer_workers ? 1U : requested_workers);
-	std::vector<Copy> copies =
-		find_copies(old_data, new_data, workers, options, defer_workers ? requested_workers : 1U, inputs_held);
+	ExeFile old_exe_file(old_data);
+	TableBudget old_parse_budget;
+	std::expected<Image, ImageError> old_image = std::unexpected(ImageError::kUnknownFormat);
+	std::expected<Image, ImageError> new_image = std::unexpected(ImageError::kUnknownFormat);
+	{
+		old_image = parse_image(old_exe_file, old_parse_budget);
+		new_image = parse_image(new_data);
+	}
+	// Between two executables of one format the literal index costs a large share of the search and saves nothing on
+	// average. The inputs alone decide, so the general patch is the same whether or not executable-aware candidates
+	// follow it.
+	const bool same_format = old_image && new_image && old_image->format == new_image->format;
+	std::vector<Copy> copies = find_copies(old_data, new_data, workers, options,
+					       defer_workers ? requested_workers : 1U, inputs_held,
+					       same_format ? LiteralPricing::kPlain : LiteralPricing::kIndex);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
@@ -412,31 +427,17 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		if (!c0) {
 			return c0;
 		}
-		if (c0->size() * kSkipBelow < new_data.size()) {
+		if (!same_format || c0->size() * kSkipBelow < new_data.size()) {
 			release(copies);
 			return finalize(std::move(*c0));
 		}
 		best = std::move(*c0);
 	}
 
-	ExeFile old_exe_file(old_data);
-	TableBudget old_parse_budget;
-	std::expected<Image, ImageError> old_image = std::unexpected(ImageError::kUnknownFormat);
-	std::expected<Image, ImageError> new_image = std::unexpected(ImageError::kUnknownFormat);
-	{
-		old_image = parse_image(old_exe_file, old_parse_budget);
-		new_image = parse_image(new_data);
-	}
-	if (!old_image || !new_image || old_image->format != new_image->format) {
+	if (!same_format) {
 		release(copies);
-		if (!best) {
-			std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
-			if (!c0) {
-				return c0;
-			}
-			best = std::move(*c0);
-		}
-		return finalize(std::move(*best));
+		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
+		return c0 ? finalize(std::move(*c0)) : c0;
 	}
 
 	if (requested_workers > 1 && old_data.size() >= kFinderBytesPerThread) {
@@ -491,7 +492,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 					       pending_held;
 		copies = find_copies(predicted->old_prime_span(), new_data, workers, options,
 				     defer_workers ? requested_workers : 1U,
-				     inputs_held + predicted->old_prime_size + retained);
+				     inputs_held + predicted->old_prime_size + retained, LiteralPricing::kPlain);
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
@@ -657,6 +658,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			}
 		}
 	}
+	// NOLINTNEXTLINE(bugprone-unchecked-optional-access): the general patch or the first candidate set it.
 	return finalize(std::move(*best));
 }
 
