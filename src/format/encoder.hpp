@@ -4,6 +4,7 @@
 #include <weld/error.hpp>
 #include <weld/patch.hpp>
 
+#include "core/hash.hpp"
 #include "core/types.hpp"
 #include "format/format.hpp"
 
@@ -32,14 +33,29 @@ struct EncodeOptions {
 	std::uint64_t memory_budget = 0;
 	std::uint64_t held = 0;
 	std::uint64_t chunk_size = kChunkSize;
+	std::uint64_t frame_content = kFrameContent;
 };
 
+// The chunks' contents, one after another, before they are compressed.
 struct PreparedPatch {
 	std::vector<std::byte> body;
-	std::uint64_t max_chunk = 0;
+	// Where each chunk's content ends in body.
+	std::vector<std::size_t> chunk_ends;
+	std::uint64_t chunk_size = 0;
 	std::uint64_t max_control = 0;
 	std::uint64_t max_runs = 0;
 };
+
+// The hashes a patch states: of old as it is, of new, and of each chunk of new when there is more than one.
+struct PatchHashes {
+	Hash old_hash{};
+	Hash new_hash{};
+	std::vector<ChunkHash> chunks;
+};
+
+// The hashes of new's chunks of chunk_size bytes, on workers when there are any; none for one chunk or none.
+std::vector<ChunkHash> hash_chunks(std::span<const std::byte> new_data, std::uint64_t chunk_size,
+				   Workers *workers = nullptr);
 
 // New bytes of a copy and the old bytes they are coded against, of the same length.
 struct DifferencePair {
@@ -62,24 +78,27 @@ std::uint64_t zstd_memory(std::size_t body, const EncodeOptions &options, unsign
 // How many zstd workers the encoder runs for a body of this size while it holds held bytes besides zstd's.
 unsigned zstd_workers(std::size_t body, const EncodeOptions &options, std::uint64_t held) noexcept;
 
-// What makes a patch executable-aware: the header's exe group, whose map_size encode sets, the map, which goes in a
-// frame of its own before the chunks' frame, and the hash of old as it is, where the chunks are coded against old as
-// predicted.
+// What makes a patch executable-aware: the header's exe group, whose map fields finish_patch sets, the map, which
+// goes in a frame of its own before the chunks' frames, and the hash of old as it is, where the chunks are coded
+// against old as predicted.
 struct ExeEncoding {
 	ExeGroup group;
 	std::span<const std::byte> map;
 	Hash old_hash{};
 };
 
-// Builds the uncompressed chunk body from the copies the matcher found, without compressing it yet.
+// Builds the chunks' contents from the copies the matcher found, without compressing them yet. Chunks are chunk_size
+// new bytes, or new's size when that is smaller.
 PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers = nullptr);
 
-// Compresses a prepared patch body and any executable map, and writes the final patch bytes.
+// Groups the chunks into frames of about options.frame_content bytes of content, compresses each frame and any
+// executable map, kept as it is where that is no larger, and writes the final patch bytes. With workers, frames are
+// compressed side by side on them.
 std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared, std::uint64_t old_size,
-							  std::uint64_t new_size, const Hash &old_hash,
-							  const Hash &new_hash, const EncodeOptions &options,
-							  const ExeEncoding *exe = nullptr);
+							  std::uint64_t new_size, const PatchHashes &hashes,
+							  const EncodeOptions &options,
+							  const ExeEncoding *exe = nullptr, Workers *workers = nullptr);
 
 // Writes a whole patch from the copies the matcher found. The options must be in range.
 std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> old_data,

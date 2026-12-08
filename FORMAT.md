@@ -8,9 +8,10 @@ To recover a version 0 update, apply it with the build that wrote it and its ori
 With the original old and new files (or the recovered new file), run Weld 1.0's
 `weld diff old.bin new.bin update.weld` to produce a version 1 patch.
 
-A patch turns one file, the *old* file, into another, the *new* file. It is read strictly front
-to back, so it can be applied from a pipe or while it downloads. The old file is read at
-offsets; the new file is written strictly in order.
+A patch turns one file, the *old* file, into another, the *new* file. It can be read strictly
+front to back, so it can be applied from a pipe or while it downloads, with the new file written
+in order; or, where the patch can be read at offsets, its chunks can be rebuilt each on its own
+and in any order. The old file is read at offsets.
 
 ## Conventions
 
@@ -35,24 +36,26 @@ offsets; the new file is written strictly in order.
 ## Layout
 
 ```
-patch  = header body
+patch  = header index map_frame? frame*
 header = magic version flags old_size new_size old_hash new_hash
          window_log chunk_size control_size runs_size exe?
-exe    = exe_rules exe_format map_size map_blocks overlay_fields table_entries
-body   = map_frame? frame
+exe    = exe_rules exe_format map_size map_blocks overlay_fields table_entries map_codec map_frame_size
+index  = frame_count frame_entry{frame_count} chunk_entry{chunk count}
+frame_entry = codec frame_size chunks
+chunk_entry = content_size chunk_hash?
 ```
 
 | Field | Encoding | Meaning |
 |---|---|---|
 | `magic` | 4 bytes | `57 45 4C 44`, `WELD` in ASCII |
 | `version` | uleb | 1 |
-| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `runs_size`. Bit 1 (value 2): the hashes are 16 bytes instead of 32. All other bits are reserved |
+| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `runs_size`. Bit 1 (value 2): the file hashes are 16 bytes instead of 32, and the chunks state no hash. All other bits are reserved |
 | `old_size` | uleb | Size of the old file in bytes |
 | `new_size` | uleb | Size of the new file in bytes |
 | `old_hash` | 32 or 16 bytes | Hash of the old file |
 | `new_hash` | 32 or 16 bytes | Hash of the new file |
-| `window_log` | uleb | 10 to 31; the zstd frame's window size is at most `2^window_log` bytes |
-| `chunk_size` | uleb | No chunk produces more new bytes than this. 0 exactly when `new_size` is 0, and never more than `new_size` |
+| `window_log` | uleb | 10 to 31; every zstd frame's window size is at most `2^window_log` bytes |
+| `chunk_size` | uleb | New bytes of every chunk but the last, which has the rest: from 1 to `chunk_size`. 0 exactly when `new_size` is 0, and never more than `new_size` |
 | `control_size` | uleb | No chunk has more `control` bytes than this |
 | `runs_size` | uleb | No chunk has more `runs` bytes than this |
 | `exe_rules` | uleb | 1: the rules the new file is produced with (appendix "Executable rules 1") |
@@ -61,33 +64,48 @@ body   = map_frame? frame
 | `map_blocks` | uleb | Blocks in `map`; at most `map_size / 2` |
 | `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size / 4` |
 | `table_entries` | uleb | 8-byte units of memory the rules hold for old's headers and tables, counted as the appendix says |
+| `map_codec`, `map_frame_size` | uleb, uleb | The codec and size of `map_frame`, as for a `frame_entry` |
+| `frame_count` | uleb | Frames that hold the chunks: from 1 to the number of chunks, or 0 when there are none |
+| `codec` | uleb | How the frame holds its content: 0, as it is; 1, as one zstd frame |
+| `frame_size` | uleb | Bytes of the frame in the patch; at least 1 for a zstd frame |
+| `chunks` | uleb | Chunks the frame holds, the next ones after those of the frames before it; at least 1. The frames hold every chunk |
+| `content_size` | uleb | Bytes of the chunk in its frame's content |
+| `chunk_hash` | 16 bytes | Present when there is more than one chunk and flags bit 1 is not set: the first 16 bytes of `chunk(le64(i) \|\| bytes of chunk i)`, BLAKE3 with the context string `weld v1 blake3 chunk`, where `i` counts chunks from 0 |
+
+The new file is cut into *chunks*: `ceil(new_size / chunk_size)` of them, none when `new_size` is
+0. The frames follow the index: the map's when the patch is executable-aware, then those that hold
+the chunks, in the order of the index. The patch ends where the last frame ends. A frame's content
+is its chunks' one after another, `content_size` bytes each. Every frame stands alone and every
+chunk too: an applier that can read the patch at offsets finds each frame and each chunk's place in
+its content from the index, and can decode frames and rebuild chunks on their own and in any
+order, while one that reads the patch front to back, from a pipe or as it downloads, takes them in
+order.
 
 An applier reads `magic`, `version` and `flags` first, and `exe_rules` before the rest of `exe`.
-A different `magic` makes the patch invalid; a `version`, `flags` or `exe_rules` value it does not
-know makes it unsupported. Either way it stops there.
+A different `magic` makes the patch invalid; a `version`, `flags`, `exe_rules` or codec value it
+does not know makes it unsupported. Either way it stops there.
 
 `inspect` and `weld info` report the wire version, old and new sizes and hashes as far as the patch
-states them, the computed apply memory bound and whether bit 0 is set. For executable-aware patches they also report `exe_rules`,
-old's format, `map_blocks` and `overlay_fields`. Inspection reads the header. Applying the patch
-validates the body and checks the reconstructed bytes.
+states them, the number of chunks, the computed apply memory bound and whether bit 0 is set. For
+executable-aware patches they also report `exe_rules`, old's format, `map_blocks` and
+`overlay_fields`. Inspection reads the header. Applying the patch validates the index and the
+frames and checks the reconstructed bytes.
 
-The body is a zstd frame ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)), with a frame of
-the map before it when the patch is executable-aware. Each frame header has the content checksum
-flag set and states a window of at most `2^window_log` bytes. Skippable frames are not allowed.
-The patch ends where the last frame ends.
+A frame of codec 0 is its content, `frame_size` bytes. A frame of codec 1 is one zstd frame
+([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)) of exactly `frame_size` bytes, whose header has
+the content checksum flag set and states a window of at most `2^window_log` bytes; its content is
+what it decompresses to. Skippable frames are not allowed.
 
-## Body
+## Frames
 
-`map_frame` decompresses to exactly the map. `frame` decompresses to a sequence of chunks, and
-nothing after the last one. Together the chunks produce exactly `new_size` bytes of the new file,
-in order. When `new_size` is 0 there are no chunks.
+`map_frame` holds exactly the map. Chunk `i` produces `chunk_size` bytes of the new file, or for
+the last chunk the rest; call that its *length*.
 
 ```
 map_frame = map
-frame     = chunk*
 map       = block*
 block     = gap shift_change
-chunk     = new_length control_length runs_length others_length control runs others literals
+chunk     = control_length runs_length others_length control runs others literals
 control   = entry*
 entry     = old_delta copy_length literal_length
 runs      = run*
@@ -96,7 +114,6 @@ run       = zero_count other_count
 
 | Field | Encoding | Meaning |
 |---|---|---|
-| `new_length` | uleb | New bytes this chunk produces: 1 to `chunk_size`, and no more than are still missing from `new_size` |
 | `control_length` | uleb | Bytes of `control`; at most `control_size` |
 | `runs_length` | uleb | Bytes of `runs`; at most `runs_size` |
 | `others_length` | uleb | Bytes of `others` |
@@ -106,7 +123,7 @@ run       = zero_count other_count
 | `zero_count` | uleb | Copied bytes whose difference is 0 |
 | `other_count` | uleb | Copied bytes whose difference is the next byte of `others` |
 | `others` | `others_length` bytes | Differences that are not covered by a `zero_count` |
-| `literals` | bytes | The rest of the chunk: `new_length` minus the sum of all `copy_length` |
+| `literals` | bytes | The rest of the chunk: its length minus the sum of all `copy_length` |
 | `gap` | uleb | Old addresses from the start of the block before (from 0 before the first block) to this block's start |
 | `shift_change` | sleb | This block's shift minus the shift of the block before (minus 0 before the first block) |
 
@@ -118,11 +135,11 @@ The rules for a chunk:
 
 - `control` holds whole entries and nothing else. Every entry has
   `copy_length + literal_length > 0`, and over all entries `copy_length + literal_length` adds up
-  to `new_length`. Call the sum of all `copy_length` the chunk's *copied* bytes.
+  to the chunk's length. Call the sum of all `copy_length` the chunk's *copied* bytes.
 - `runs` holds whole runs and nothing else. Every run has `zero_count + other_count > 0`. Over all
   runs, `zero_count + other_count` adds up to *copied*, and `other_count` adds up to
   `others_length`.
-- `literals` is exactly `new_length` minus *copied* bytes long.
+- `literals` is exactly the chunk's length minus *copied* bytes long.
 
 The runs describe the differences of all of the chunk's copies as one sequence, in order: a run
 gives `zero_count` differences of 0, then `other_count` differences taken from `others`. A run may
@@ -140,9 +157,8 @@ some of its reference fields rewritten. The applier works old' out before the fi
    the rules hold more than `table_entries` units, or if more than `overlay_fields` fields change,
    the applier stops before it writes anything.
 
-An *old position* starts at 0 before the first chunk and carries over from chunk to chunk. Within
-a chunk, cursors start at the first run, the first byte of `others` and the first byte of
-`literals`. For each entry in order:
+Each chunk has an *old position* that starts at 0. Within a chunk, cursors start at the first run,
+the first byte of `others` and the first byte of `literals`. For each entry in order:
 
 1. Add `old_delta` to the old position. The result must be from 0 to `old_size`.
 2. The old position plus `copy_length` must not exceed `old_size`. Write `copy_length` bytes:
@@ -150,53 +166,60 @@ a chunk, cursors start at the first run, the first byte of `others` and the firs
    256). Advance the old position by `copy_length`.
 3. Write the next `literal_length` bytes of `literals`.
 
-After the last chunk the bytes written are the new file: exactly `new_size` of them, and their
-hash must equal `new_hash` in the bytes the patch states.
+The bytes a chunk writes must hash to its `chunk_hash` when there is one. After the last chunk the
+bytes written are the new file: exactly `new_size` of them, and their hash must equal `new_hash`
+in the bytes the patch states.
 
 ## Checks
 
 An applier treats each of these as an error and stops: a field that is not a valid uleb or sleb;
-a header value out of its range; an `old_size` that is not the old file's size; an `old_hash` that
-does not match the old file, when it checks the old file; a frame without a checksum, with a
-larger window, or that zstd rejects; a map that does not hold `map_blocks` blocks in `map_size`
-bytes, with a `gap` of 0 after the first block, or with gaps that add up to 2^64 or more; a map
-frame that holds more or less than `map_size` bytes; an old file that the rules cannot work old'
-out of within the header's counts; a chunk, entry or run that breaks a rule above; decompressed
-content after the last chunk or patch bytes after the last frame; a patch that ends early; and a
-`new_hash` that does not match.
-`old_hash` is the hash of the old file itself, not of old'. It never writes more than `new_size`
-bytes. On any error, what it wrote is to be discarded.
+a header value out of its range; an empty zstd frame; an `old_size` that is not the old file's size; an
+`old_hash` that does not match the old file, when it checks the old file; a zstd frame without a
+checksum, with a larger window, that zstd rejects, or that is not exactly `frame_size` bytes; a
+frame whose content is more or less than the map or the chunks it holds; a chunk whose fields take
+more or less than its `content_size`; a map that does not hold
+`map_blocks` blocks in `map_size` bytes, with a `gap` of 0 after the first block, or with gaps that
+add up to 2^64 or more; an old file that the rules cannot work old' out of within the header's
+counts; a chunk, entry or run that breaks a rule above; a chunk whose bytes do not match its
+`chunk_hash`; patch bytes after the last frame; a patch that ends early; and a `new_hash` that does
+not match. `old_hash` is the hash of the old file itself, not of old'. It never writes more than
+`new_size` bytes. On any error, what it wrote is to be discarded.
 
 ## Memory
 
 An applier can know everything it must hold from the header alone, and refuse a patch before it
 allocates: the zstd decoder for a `2^window_log` window; one chunk's `others` and `literals`, at
 most `chunk_size` bytes; one `control` area of `control_size` bytes and one `runs` area of
-`runs_size` bytes; plus whatever it needs of its own. weld may read a chunk's copies from the old
-file in old order before it writes the chunk, so it also holds the old bytes they cover (at most
-`chunk_size`) and a 1 MiB window it reads old through, and a 36-byte record per possible control
-entry (one per 3 bytes of `control_size`). It adds `ZSTD_estimateDStreamSize(2^window_log)`,
-twice `chunk_size`, `control_size`, `runs_size`, `36 * (control_size / 3 + 1)`, a 64 KiB patch
-buffer, the 1 MiB window, a 1 MiB output buffer and 4 KiB for starting threads: up to 16 that find
-old's reference fields or start those, and end before the first chunk, then those that decompress
-ahead of the copies and write behind them. For an executable-aware patch it adds 16 bytes per map
-block, 16 bytes per overlay field and 8 bytes per unit of `table_entries`; while it works old' out
-it also holds one bit per byte of old and a 1 MiB window it reads old through, in the chunk and
-source buffers it does not use yet, and adds only what does not fit in them: `ceil(old_size / 8)`
-plus 1 MiB, less twice `chunk_size` and less 1 MiB, when that is more than 0. A sum or product
-above 2^64 - 1 counts as 2^64 - 1. It reports the total as the patch's memory need, and refuses a
-patch that needs more than `ApplyOptions::memory_limit` (or a safe share of physical memory when `memory_limit` is 0).
+`runs_size` bytes; the index; plus whatever it needs of its own. weld may read a chunk's copies
+from the old file in old order before it writes the chunk, so it also holds the old bytes they
+cover (at most `chunk_size`) and a 1 MiB window it reads old through, and a 36-byte record per
+possible control entry (one per 3 bytes of `control_size`). It adds
+`ZSTD_estimateDStreamSize(2^window_log)`, twice `chunk_size`, `control_size`, `runs_size`,
+`36 * (control_size / 3 + 1)`, 48 bytes per chunk for the index, a 64 KiB patch buffer, the 1 MiB
+window, a 1 MiB output buffer and 4 KiB for starting threads: up to 16 that find old's reference
+fields or start those, and end before the first chunk, then those that decompress ahead of the
+copies and write behind them. For an executable-aware patch it adds 16 bytes per map block, 16
+bytes per overlay field and 8 bytes per unit of `table_entries`; while it works old' out it also
+holds one bit per byte of old and a 1 MiB window it reads old through, in the chunk and source
+buffers it does not use yet, and adds only what does not fit in them: `ceil(old_size / 8)` plus
+1 MiB, less twice `chunk_size` and less 1 MiB, when that is more than 0. A sum or product above
+2^64 - 1 counts as 2^64 - 1. It reports the total as the patch's memory need, and refuses a patch
+that needs more than `ApplyOptions::memory_limit` (or a safe share of physical memory when
+`memory_limit` is 0).
 
 ## What weld writes
 
-weld's differ cuts the new file into chunks of 8 MiB, and its runs leave single zero bytes among
-`others`. It states 16-byte hashes when the patch is under 4096 bytes that way. When old and new
-are executables of one format and the general patch is at least a thousandth of new, it also
-writes two executable-aware patches and keeps the smallest of the three, the earlier on a tie. Each map comes from votes: in each copy of the patch before it, a reference
-field of old and the bytes at the same place in new name an old and a new target; each old target
-moves to the new target named most often, targets in a row that move alike form a block, and a
-block named fewer than twice is left out. None of this is part of the format: an applier accepts
-any chunk size up to `chunk_size`, any valid runs and any valid map.
+weld's differ cuts the new file into chunks of 8 MiB, puts chunks in a frame until its content
+reaches 32 MiB, and its runs leave single zero bytes among `others`. It stores a frame's content
+as it is when zstd does not make it smaller, and sets
+flags bit 1 when the patch is under 4096 bytes that way. When old and new are executables of
+one format and the general patch is at least a thousandth of new, it also writes two
+executable-aware patches and keeps the smallest of the three, the earlier on a tie. Each map comes
+from votes: in each copy of the patch before it, a reference field of old and the bytes at the
+same place in new name an old and a new target; each old target moves to the new target named most
+often, targets in a row that move alike form a block, and a block named fewer than twice is left
+out. None of this is part of the format: an applier accepts any `chunk_size`, any grouping of the
+chunks into frames, any valid runs and any valid map.
 
 ## Appendix: Executable rules 1
 

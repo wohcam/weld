@@ -5,7 +5,8 @@
 #include <weld/io.hpp>
 #include <weld/patch.hpp>
 
-#include "core/error.hpp"  // IWYU pragma: export
+#include "core/error.hpp" // IWYU pragma: export
+#include "core/hash.hpp"
 #include "core/varint.hpp" // IWYU pragma: export
 
 #if WELD_IMPORT_STD
@@ -44,8 +45,8 @@ inline constexpr std::size_t kHeaderBufferSize = 256;
 
 // flags bit 0: the patch is executable-aware and its header ends with the exe group.
 inline constexpr std::uint64_t kExecutableAware = 1;
-// flags bit 1: the patch states the first kCompactHashSize bytes of each hash, which it does when it is smaller than
-// kCompactPatch bytes that way.
+// flags bit 1: the patch states the first kCompactHashSize bytes of each file's hash and no chunk hashes, which it
+// does when it is smaller than kCompactPatch bytes that way.
 inline constexpr std::uint64_t kCompactHashes = 2;
 inline constexpr std::size_t kCompactHashSize = 16;
 inline constexpr std::uint64_t kCompactPatch = 4096;
@@ -59,6 +60,35 @@ inline constexpr std::uint64_t kTableUnitBytes = 8;
 // The finder reads old through a window of this size when old is not in memory.
 inline constexpr std::uint64_t kFinderWindow = std::uint64_t{1} << 20;
 
+// How a frame of the patch holds its content.
+enum class Codec : std::uint8_t { kRaw = 0, kZstd = 1 };
+inline constexpr std::uint64_t kCodecs = 2;
+
+// A frame as the patch states it: its codec and its size in the patch.
+struct Frame {
+	Codec codec = Codec::kRaw;
+	std::uint64_t size = 0;
+};
+
+// A frame of the index: its codec and size, and how many chunks after those of the frames before it it holds.
+struct FrameEntry {
+	Frame frame;
+	std::uint64_t chunks = 0;
+};
+
+// A chunk of the index: the bytes of its content in its frame, and its hash, stated only when there is more than one
+// chunk.
+struct ChunkEntry {
+	std::uint64_t content = 0;
+	ChunkHash hash{};
+};
+
+// What the applier holds of the index per chunk: there are no more frames than chunks.
+inline constexpr std::uint64_t kEntryBytes = 48;
+static_assert(sizeof(FrameEntry) + sizeof(ChunkEntry) <= kEntryBytes);
+// weld's differ starts a new frame after the chunk that brings a frame's content to this many bytes.
+inline constexpr std::uint64_t kFrameContent = std::uint64_t{32} << 20;
+
 struct ExeGroup {
 	std::uint64_t rules = kExeRules;
 	// The values of ExeFormat.
@@ -67,6 +97,7 @@ struct ExeGroup {
 	std::uint64_t map_blocks = 0;
 	std::uint64_t overlay_fields = 0;
 	std::uint64_t table_entries = 0;
+	Frame map_frame;
 };
 
 struct Header {
@@ -84,6 +115,17 @@ struct Header {
 	ExeGroup exe;
 
 	bool executable_aware() const noexcept { return (flags & kExecutableAware) != 0; }
+	// Whether the index states each chunk's hash.
+	bool chunk_hashes() const noexcept { return (flags & kCompactHashes) == 0 && chunk_count() > 1; }
+	std::uint64_t chunk_count() const noexcept
+	{
+		return chunk_size == 0 ? 0 : (new_size / chunk_size) + (new_size % chunk_size != 0 ? 1 : 0);
+	}
+	// New bytes chunk index produces: chunk_size, or what is left for the last one.
+	std::uint64_t chunk_length(std::uint64_t index) const noexcept
+	{
+		return std::min(chunk_size, new_size - (index * chunk_size));
+	}
 	std::size_t hash_size() const noexcept
 	{
 		return (flags & kCompactHashes) != 0 ? kCompactHashSize : Hash{}.size();
@@ -133,6 +175,13 @@ Error input_error(const PatchInput &input, std::string_view what) noexcept;
 
 std::vector<std::byte> encode_header(const Header &header);
 std::expected<Header, Error> decode_header(PatchInput &input) noexcept;
+// Appends the index to out, with the chunks' hashes when hashes is set.
+void encode_index(std::span<const FrameEntry> frames, std::span<const ChunkEntry> chunks, bool hashes,
+		  std::vector<std::byte> &out);
+// Reads the index into frames and chunks, which hold the header's chunk_count() entries each, and returns how many
+// frames it has.
+std::expected<std::size_t, Error> decode_index(PatchInput &input, const Header &header, std::span<FrameEntry> frames,
+					       std::span<ChunkEntry> chunks) noexcept;
 
 std::uint64_t memory_needed(const Header &header) noexcept;
 // The bytes the applier's finder needs for its taken-bytes bitmap and read window beyond the chunk and source

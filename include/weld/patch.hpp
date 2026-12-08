@@ -35,6 +35,8 @@ WELD_EXPORT struct PatchInfo {
 	Hash new_hash{};
 	// Bytes of each hash the patch states: 32, or 16 for a compact patch.
 	std::uint32_t hash_size = 0;
+	// Chunks the new file is cut into, each of which a patch codes on its own.
+	std::uint64_t chunks = 0;
 	// Heap bytes apply allocates for this patch.
 	std::uint64_t memory = 0;
 	bool executable_aware = false;

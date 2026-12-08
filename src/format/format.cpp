@@ -17,6 +17,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 #endif
 
@@ -26,6 +27,41 @@ namespace {
 std::uint64_t saturating_add(std::uint64_t a, std::uint64_t b) noexcept
 {
 	return a > std::numeric_limits<std::uint64_t>::max() - b ? std::numeric_limits<std::uint64_t>::max() : a + b;
+}
+
+std::uint64_t saturating_times(std::uint64_t count, std::uint64_t size) noexcept
+{
+	return count > std::numeric_limits<std::uint64_t>::max() / size ? std::numeric_limits<std::uint64_t>::max()
+									: count * size;
+}
+
+void put_frame(std::vector<std::byte> &out, const Frame &frame)
+{
+	put_uleb(out, static_cast<std::uint64_t>(frame.codec));
+	put_uleb(out, frame.size);
+}
+
+// Reads a frame's codec and size. A codec the reader does not know makes the patch unsupported.
+std::expected<Frame, Error> get_frame(PatchInput &input) noexcept
+{
+	const auto next = [&] {
+		return input.next();
+	};
+	const std::optional<std::uint64_t> codec = get_uleb(next);
+	if (!codec) {
+		return std::unexpected(input_error(input, "a frame's codec is malformed"));
+	}
+	if (*codec >= kCodecs) {
+		return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(), "unknown codec"));
+	}
+	const std::optional<std::uint64_t> size = get_uleb(next);
+	if (!size) {
+		return std::unexpected(input_error(input, "a frame's size is malformed"));
+	}
+	if (*size == 0 && *codec != static_cast<std::uint64_t>(Codec::kRaw)) {
+		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(), "a zstd frame is empty"));
+	}
+	return Frame{.codec = static_cast<Codec>(*codec), .size = *size};
 }
 
 } // namespace
@@ -114,8 +150,90 @@ std::vector<std::byte> encode_header(const Header &header)
 		      header.exe.overlay_fields, header.exe.table_entries}) {
 			put_uleb(out, value);
 		}
+		put_frame(out, header.exe.map_frame);
 	}
 	return out;
+}
+
+void encode_index(std::span<const FrameEntry> frames, std::span<const ChunkEntry> chunks, bool hashes,
+		  std::vector<std::byte> &out)
+{
+	put_uleb(out, frames.size());
+	for (const FrameEntry &entry : frames) {
+		put_frame(out, entry.frame);
+		put_uleb(out, entry.chunks);
+	}
+	for (const ChunkEntry &entry : chunks) {
+		put_uleb(out, entry.content);
+		if (hashes) {
+			out.insert(out.end(), entry.hash.begin(), entry.hash.end());
+		}
+	}
+}
+
+std::expected<std::size_t, Error> decode_index(PatchInput &input, const Header &header, std::span<FrameEntry> frames,
+					       std::span<ChunkEntry> chunks) noexcept
+{
+	const auto next = [&] {
+		return input.next();
+	};
+	const auto malformed = [&](const char *what) {
+		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(), what));
+	};
+	const std::uint64_t chunk_count = header.chunk_count();
+	const std::optional<std::uint64_t> frame_count = get_uleb(next);
+	if (!frame_count) {
+		return std::unexpected(input_error(input, "the index is malformed"));
+	}
+	if (*frame_count > chunk_count || (*frame_count == 0) != (chunk_count == 0)) {
+		return malformed("the index has a bad number of frames");
+	}
+	std::uint64_t held = 0;
+	for (FrameEntry &entry : frames.first(static_cast<std::size_t>(*frame_count))) {
+		std::expected<Frame, Error> frame = get_frame(input);
+		if (!frame) {
+			return std::unexpected(std::move(frame.error()));
+		}
+		const std::optional<std::uint64_t> count = get_uleb(next);
+		if (!count) {
+			return std::unexpected(input_error(input, "the index is malformed"));
+		}
+		if (*count == 0 || *count > chunk_count - held) {
+			return malformed("a frame holds a bad number of chunks");
+		}
+		entry = {.frame = *frame, .chunks = *count};
+		held += *count;
+	}
+	if (held != chunk_count) {
+		return malformed("the frames do not hold every chunk");
+	}
+	for (ChunkEntry &entry : chunks.first(static_cast<std::size_t>(chunk_count))) {
+		const std::optional<std::uint64_t> content = get_uleb(next);
+		if (!content) {
+			return std::unexpected(input_error(input, "the index is malformed"));
+		}
+		entry.content = *content;
+		if (header.chunk_hashes()) {
+			for (std::byte &byte : entry.hash) {
+				const std::optional<std::byte> read = input.next();
+				if (!read) {
+					return std::unexpected(input_error(input, "the patch ends inside its index"));
+				}
+				byte = *read;
+			}
+		}
+	}
+	std::size_t chunk = 0;
+	for (const FrameEntry &entry : frames.first(static_cast<std::size_t>(*frame_count))) {
+		std::uint64_t content = 0;
+		for (std::uint64_t i = 0; i < entry.chunks; ++i, ++chunk) {
+			content = saturating_add(content, chunks[chunk].content);
+		}
+		if (entry.frame.codec == Codec::kRaw && content != entry.frame.size) {
+			return malformed("a stored frame's size is not that of its chunks");
+		}
+	}
+	return static_cast<std::size_t>(*frame_count);
 }
 
 std::expected<Header, Error> decode_header(PatchInput &input) noexcept
@@ -190,6 +308,11 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 	    !field(exe.table_entries)) {
 		return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
 	}
+	std::expected<Frame, Error> map_frame = get_frame(input);
+	if (!map_frame) {
+		return std::unexpected(std::move(map_frame.error()));
+	}
+	exe.map_frame = *map_frame;
 	if (exe.format != static_cast<std::uint64_t>(ExeFormat::kPe) &&
 	    exe.format != static_cast<std::uint64_t>(ExeFormat::kElf)) {
 		return std::unexpected(
@@ -220,15 +343,13 @@ std::uint64_t memory_needed(const Header &header) noexcept
 	total = saturating_add(total, kOldBufferSize);
 	total = saturating_add(total, kThreadAllowance);
 	total = saturating_add(total, kOutputBufferSize);
+	total = saturating_add(total, saturating_times(header.chunk_count(), kEntryBytes));
 	if (!header.executable_aware()) {
 		return total;
 	}
-	const auto times = [&](std::uint64_t count, std::uint64_t size) {
-		return count > kMax / size ? kMax : count * size;
-	};
-	total = saturating_add(total, times(header.exe.map_blocks, kMapBlockBytes));
-	total = saturating_add(total, times(header.exe.overlay_fields, kOverlayFieldBytes));
-	total = saturating_add(total, times(header.exe.table_entries, kTableUnitBytes));
+	total = saturating_add(total, saturating_times(header.exe.map_blocks, kMapBlockBytes));
+	total = saturating_add(total, saturating_times(header.exe.overlay_fields, kOverlayFieldBytes));
+	total = saturating_add(total, saturating_times(header.exe.table_entries, kTableUnitBytes));
 	return saturating_add(total, finder_extra(header));
 }
 
@@ -249,6 +370,7 @@ PatchInfo patch_info(const Header &header) noexcept
 	info.old_hash = header.old_hash;
 	info.new_hash = header.new_hash;
 	info.hash_size = static_cast<std::uint32_t>(header.hash_size());
+	info.chunks = header.chunk_count();
 	info.memory = memory_needed(header);
 	info.executable_aware = header.executable_aware();
 	if (info.executable_aware) {

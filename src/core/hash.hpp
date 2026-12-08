@@ -22,6 +22,22 @@ inline constexpr std::size_t kLeafSize = std::size_t{1} << 20;
 // The digest of the leaf at index: BLAKE3 keyed for leaves over the index as 8 little-endian bytes and the leaf.
 Hash leaf_digest(std::uint64_t index, std::span<const std::byte> leaf) noexcept;
 
+// A chunk's hash: the first 16 bytes of BLAKE3 keyed for chunks over the chunk's index as 8 little-endian bytes and
+// the bytes it produces.
+using ChunkHash = std::array<std::byte, 16>;
+
+class ChunkHasher {
+public:
+	explicit ChunkHasher(std::uint64_t index = 0) noexcept;
+	void update(std::span<const std::byte> data) noexcept;
+	ChunkHash digest() const noexcept;
+
+private:
+	alignas(64) std::array<std::byte, 1984> state_{};
+};
+
+ChunkHash chunk_hash(std::uint64_t index, std::span<const std::byte> chunk) noexcept;
+
 // Folds the digests of a file's leaves, pushed in order, into the file's hash.
 class HashTree {
 public:

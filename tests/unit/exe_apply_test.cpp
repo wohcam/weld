@@ -118,21 +118,37 @@ Bytes frame_of(const Bytes &content, bool checksum = true, int window_log = 0)
 	return frame;
 }
 
-std::size_t map_frame_size(const Bytes &patch)
+// Where the patch's index ends, which is where its map frame starts.
+std::size_t index_end(const Bytes &patch)
 {
-	const std::size_t at = header_size(patch);
-	return ZSTD_findFrameCompressedSize(patch.data() + at, patch.size() - at);
+	std::array<std::byte, weld::detail::kHeaderBufferSize> buffer{};
+	weld::detail::SpanSource source{patch};
+	weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
+	const Header header = *weld::detail::decode_header(input);
+	std::vector<weld::detail::FrameEntry> frames(static_cast<std::size_t>(header.chunk_count()));
+	std::vector<weld::detail::ChunkEntry> chunks(frames.size());
+	EXPECT_TRUE(weld::detail::decode_index(input, header, frames, chunks).has_value());
+	return static_cast<std::size_t>(input.offset());
 }
 
-// The patch with its map frame replaced by frame, whose first map_size bytes the header then states hold blocks
-// blocks.
+std::size_t map_frame_size(const Bytes &patch)
+{
+	return static_cast<std::size_t>(header_of(patch).exe.map_frame.size);
+}
+
+// The patch with its map frame replaced by frame, a zstd frame whose first map_size bytes the header then states
+// hold blocks blocks.
 Bytes with_map_frame(const Bytes &patch, const Bytes &frame, std::uint64_t map_size, std::uint64_t blocks)
 {
-	const std::size_t chunks = header_size(patch) + map_frame_size(patch);
+	const std::size_t map_at = index_end(patch);
+	const std::size_t chunks = map_at + map_frame_size(patch);
 	Header header = header_of(patch);
 	header.exe.map_size = map_size;
 	header.exe.map_blocks = blocks;
+	header.exe.map_frame = {.codec = weld::detail::Codec::kZstd, .size = frame.size()};
 	Bytes result = weld::detail::encode_header(header);
+	result.insert(result.end(), patch.begin() + static_cast<std::ptrdiff_t>(header_size(patch)),
+		      patch.begin() + static_cast<std::ptrdiff_t>(map_at));
 	result.insert(result.end(), frame.begin(), frame.end());
 	result.insert(result.end(), patch.begin() + static_cast<std::ptrdiff_t>(chunks), patch.end());
 	return result;
@@ -357,18 +373,13 @@ TEST(ExeApply, TheMapHasAFrameOfItsOwn)
 	EXPECT_EQ(result(with_frame(frame_of(map, false))), ErrorCode::kInvalidPatch);
 	EXPECT_EQ(result(with_frame(frame_of(map, true, static_cast<int>(header.window_log) + 1))),
 		  ErrorCode::kInvalidPatch);
-	// The chunks' frame is missing, or the map and the chunks share one frame.
-	const std::size_t chunks = header_size(pair.patch) + map_frame_size(pair.patch);
+	// The chunks' frames are missing, or the map's frame is stated to run into them.
+	const std::size_t chunks = index_end(pair.patch) + map_frame_size(pair.patch);
 	EXPECT_EQ(result(Bytes(pair.patch.begin(), pair.patch.begin() + static_cast<std::ptrdiff_t>(chunks))),
 		  ErrorCode::kInvalidPatch);
-	const std::span<const std::byte> frame = std::span(pair.patch).subspan(chunks);
-	Bytes content(static_cast<std::size_t>(ZSTD_getFrameContentSize(frame.data(), frame.size())));
-	ASSERT_EQ(ZSTD_decompress(content.data(), content.size(), frame.data(), frame.size()), content.size());
-	content.insert(content.begin(), map.begin(), map.end());
-	Bytes shared = weld::detail::encode_header(header);
-	const Bytes one = frame_of(content);
-	shared.insert(shared.end(), one.begin(), one.end());
-	EXPECT_EQ(result(shared), ErrorCode::kInvalidPatch);
+	Header longer_frame = header;
+	++longer_frame.exe.map_frame.size;
+	EXPECT_EQ(result(with_header(pair.patch, longer_frame)), ErrorCode::kInvalidPatch);
 }
 
 // Any well-formed map is a valid map: it only gives the copies another old to read, which the new hash catches.

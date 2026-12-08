@@ -22,9 +22,11 @@ struct Keys {
 	blake3_hasher leaf{};
 	blake3_hasher node{};
 	blake3_hasher root{};
+	blake3_hasher chunk{};
 
 	Keys() noexcept
 	{
+		blake3_hasher_init_derive_key(&chunk, "weld v1 blake3 chunk");
 		blake3_hasher_init_derive_key(&leaf, "weld v1 blake3 leaf");
 		blake3_hasher_init_derive_key(&node, "weld v1 blake3 node");
 		blake3_hasher_init_derive_key(&root, "weld v1 blake3 root");
@@ -81,6 +83,32 @@ Hash leaf_digest(std::uint64_t index, std::span<const std::byte> leaf) noexcept
 	blake3_hasher_update(&hasher, prefix.data(), prefix.size());
 	blake3_hasher_update(&hasher, leaf.data(), leaf.size());
 	return finish(hasher);
+}
+
+ChunkHasher::ChunkHasher(std::uint64_t index) noexcept
+{
+	state(state_) = keys().chunk;
+	const std::array<std::byte, 8> prefix = le64(index);
+	blake3_hasher_update(&state(state_), prefix.data(), prefix.size());
+}
+
+void ChunkHasher::update(std::span<const std::byte> data) noexcept
+{
+	blake3_hasher_update(&state(state_), data.data(), data.size());
+}
+
+ChunkHash ChunkHasher::digest() const noexcept
+{
+	ChunkHash out{};
+	blake3_hasher_finalize(&state(state_), reinterpret_cast<std::uint8_t *>(out.data()), out.size());
+	return out;
+}
+
+ChunkHash chunk_hash(std::uint64_t index, std::span<const std::byte> chunk) noexcept
+{
+	ChunkHasher hasher(index);
+	hasher.update(chunk);
+	return hasher.digest();
 }
 
 void HashTree::push(const Hash &leaf) noexcept

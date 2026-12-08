@@ -278,7 +278,8 @@ std::expected<Predicted, Error> build_predicted(const Image &image, std::span<co
 			 .group = {.format = static_cast<std::uint64_t>(image.format),
 				   .map_blocks = map.size(),
 				   .overlay_fields = overlay.size(),
-				   .table_entries = budget.used()}};
+				   .table_entries = budget.used(),
+				   .map_frame = {}}};
 }
 
 std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const std::byte> old_data,
@@ -318,22 +319,23 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 		prepare_patch(predicted->old_prime_span(), new_data, copies, layout.chunk_size, &workers);
 	predicted->release_old_prime();
 	release(copies);
-	Hash old_hash{};
-	Hash new_hash{};
+	PatchHashes hashes;
 	{
-		old_hash = hash_of(old_data, &workers);
-		new_hash = hash_of(new_data, &workers);
+		hashes.old_hash = hash_of(old_data, &workers);
+		hashes.new_hash = hash_of(new_data, &workers);
+		hashes.chunks = hash_chunks(new_data, layout.chunk_size, &workers);
 	}
-	const ExeEncoding exe{.group = predicted->group, .map = predicted->map_bytes, .old_hash = old_hash};
+	const ExeEncoding exe{.group = predicted->group, .map = predicted->map_bytes, .old_hash = hashes.old_hash};
 	std::expected<std::vector<std::byte>, Error> patch = finish_patch(std::move(prepared), old_data.size(),
-									  new_data.size(), old_hash, new_hash,
+									  new_data.size(), hashes,
 									  {.level = options.level,
 									   .window_log = options.window_log,
 									   .threads = workers.count(),
 									   .memory_budget = options.memory_budget,
 									   .held = inputs_held,
-									   .chunk_size = layout.chunk_size},
-									  &exe);
+									   .chunk_size = layout.chunk_size,
+									   .frame_content = layout.frame_content},
+									  &exe, &workers);
 	if (!patch) {
 		return patch;
 	}
@@ -386,23 +388,24 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	PreparedPatch c0_prep = prepare_patch(old_data, new_data, copies, layout.chunk_size, &workers);
 	const std::uint64_t c0_raw = c0_prep.body.size();
 
-	Hash old_hash{};
-	Hash new_hash{};
+	PatchHashes hashes;
 	{
-		old_hash = hash_of(old_data, &workers);
-		new_hash = hash_of(new_data, &workers);
+		hashes.old_hash = hash_of(old_data, &workers);
+		hashes.new_hash = hash_of(new_data, &workers);
+		hashes.chunks = hash_chunks(new_data, layout.chunk_size, &workers);
 	}
 
 	const auto compress_c0 = [&](std::uint64_t extra_held) -> std::expected<std::vector<std::byte>, Error> {
 		std::expected<std::vector<std::byte>, Error> res = finish_patch(std::move(c0_prep), old_data.size(),
-										new_data.size(), old_hash, new_hash,
+										new_data.size(), hashes,
 										{.level = options.level,
 										 .window_log = options.window_log,
 										 .threads = workers.count(),
 										 .memory_budget = options.memory_budget,
 										 .held = inputs_held + extra_held,
-										 .chunk_size = layout.chunk_size},
-										nullptr);
+										 .chunk_size = layout.chunk_size,
+										 .frame_content = layout.frame_content},
+										nullptr, &workers);
 		return res;
 	};
 
@@ -537,16 +540,19 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		const std::uint64_t encode_held = inputs_held + images_held + (best ? best->capacity() : 0) +
 						  (old_refs.capacity() * sizeof(Reference)) +
 						  (copies.capacity() * sizeof(Copy));
-		const ExeEncoding exe{.group = predicted->group, .map = predicted->map_bytes, .old_hash = old_hash};
+		const ExeEncoding exe{.group = predicted->group,
+				      .map = predicted->map_bytes,
+				      .old_hash = hashes.old_hash};
 		std::expected<std::vector<std::byte>, Error> patch =
-			finish_patch(std::move(cand_prep), old_data.size(), new_data.size(), old_hash, new_hash,
+			finish_patch(std::move(cand_prep), old_data.size(), new_data.size(), hashes,
 				     {.level = options.level,
 				      .window_log = options.window_log,
 				      .threads = workers.count(),
 				      .memory_budget = options.memory_budget,
 				      .held = encode_held,
-				      .chunk_size = layout.chunk_size},
-				     &exe);
+				      .chunk_size = layout.chunk_size,
+				      .frame_content = layout.frame_content},
+				     &exe, &workers);
 		if (!patch) {
 			return patch;
 		}
@@ -567,7 +573,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			const EncodeOptions probe{.level = options.level,
 						  .window_log = options.window_log,
 						  .threads = workers.count(),
-						  .chunk_size = layout.chunk_size};
+						  .chunk_size = layout.chunk_size,
+						  .frame_content = layout.frame_content};
 			const std::size_t body0 = pending[0].prepared.body.size();
 			const std::size_t body1 = pending[1].prepared.body.size();
 			const unsigned j0 = zstd_workers(body0, probe, 0);
@@ -611,15 +618,16 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 				workers.run(2, [&](std::size_t i) {
 					const ExeEncoding exe{.group = pending[i].group,
 							      .map = pending[i].map_bytes,
-							      .old_hash = old_hash};
+							      .old_hash = hashes.old_hash};
 					results[i] = finish_patch(std::move(pending[i].prepared), old_data.size(),
-								  new_data.size(), old_hash, new_hash,
+								  new_data.size(), hashes,
 								  {.level = options.level,
 								   .window_log = options.window_log,
 								   .threads = slot_workers[i],
 								   .memory_budget = 0,
 								   .held = 0,
-								   .chunk_size = layout.chunk_size},
+								   .chunk_size = layout.chunk_size,
+								   .frame_content = layout.frame_content},
 								  &exe);
 				});
 				for (std::size_t i = 0; i < 2; ++i) {
@@ -640,16 +648,17 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			}
 			const ExeEncoding exe{.group = pending[i].group,
 					      .map = pending[i].map_bytes,
-					      .old_hash = old_hash};
-			std::expected<std::vector<std::byte>, Error> patch = finish_patch(
-				std::move(pending[i].prepared), old_data.size(), new_data.size(), old_hash, new_hash,
-				{.level = options.level,
-				 .window_log = options.window_log,
-				 .threads = workers.count(),
-				 .memory_budget = options.memory_budget,
-				 .held = inputs_held + (best ? best->capacity() : 0) + rest_held,
-				 .chunk_size = layout.chunk_size},
-				&exe);
+					      .old_hash = hashes.old_hash};
+			std::expected<std::vector<std::byte>, Error> patch =
+				finish_patch(std::move(pending[i].prepared), old_data.size(), new_data.size(), hashes,
+					     {.level = options.level,
+					      .window_log = options.window_log,
+					      .threads = workers.count(),
+					      .memory_budget = options.memory_budget,
+					      .held = inputs_held + (best ? best->capacity() : 0) + rest_held,
+					      .chunk_size = layout.chunk_size,
+					      .frame_content = layout.frame_content},
+					     &exe, &workers);
 			if (!patch) {
 				return patch;
 			}

@@ -84,6 +84,7 @@ int info(const std::string &path)
 	std::println("old BLAKE3-{}    {}", info->hash_size * 8, hex(std::span(info->old_hash).first(info->hash_size)));
 	std::println("new size          {}", info->new_size);
 	std::println("new BLAKE3-{}    {}", info->hash_size * 8, hex(std::span(info->new_hash).first(info->hash_size)));
+	std::println("chunks            {}", info->chunks);
 	std::println("apply memory      {}", info->memory);
 	std::println("executable-aware  {}", info->executable_aware ? "yes" : "no");
 	if (info->executable_aware) {

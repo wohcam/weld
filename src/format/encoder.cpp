@@ -19,6 +19,7 @@
 #include <cstring>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -157,9 +158,8 @@ private:
 
 class BodyBuilder {
 public:
-	BodyBuilder(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::uint64_t chunk_size,
-		    std::uint64_t start_old_pos = 0)
-		: old_(old_data), new_(new_data), chunk_size_(chunk_size), old_pos_(start_old_pos)
+	BodyBuilder(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::uint64_t chunk_size)
+		: old_(old_data), new_(new_data), chunk_size_(chunk_size)
 	{
 	}
 
@@ -205,7 +205,7 @@ public:
 	}
 
 	std::vector<std::byte> &body() { return body_; }
-	std::uint64_t max_chunk() const { return max_chunk_; }
+	std::vector<std::size_t> &chunk_ends() { return chunk_ends_; }
 	std::uint64_t max_control() const { return max_control_; }
 	std::uint64_t max_runs() const { return max_runs_; }
 
@@ -246,26 +246,27 @@ private:
 		runs_.clear();
 		others_.clear();
 		split_zero_runs(pairs_, runs_, others_);
-		put_uleb(body_, produced_);
 		put_uleb(body_, control_.size());
 		put_uleb(body_, runs_.size());
 		put_uleb(body_, others_.size());
 		for (const std::vector<std::byte> *section : {&control_, &runs_, &others_, &literals_}) {
 			body_.insert(body_.end(), section->begin(), section->end());
 		}
-		max_chunk_ = std::max(max_chunk_, produced_);
+		chunk_ends_.push_back(body_.size());
 		max_control_ = std::max<std::uint64_t>(max_control_, control_.size());
 		max_runs_ = std::max<std::uint64_t>(max_runs_, runs_.size());
 		control_.clear();
 		pairs_.clear();
 		literals_.clear();
 		produced_ = 0;
+		old_pos_ = 0;
 	}
 
 	std::span<const std::byte> old_;
 	std::span<const std::byte> new_;
 	std::uint64_t chunk_size_;
 	std::vector<std::byte> body_;
+	std::vector<std::size_t> chunk_ends_;
 	std::vector<std::byte> control_;
 	std::vector<DifferencePair> pairs_;
 	std::vector<std::byte> runs_;
@@ -277,7 +278,6 @@ private:
 	std::uint64_t copy_ = 0;
 	std::uint64_t literal_ = 0;
 	bool open_ = false;
-	std::uint64_t max_chunk_ = 0;
 	std::uint64_t max_control_ = 0;
 	std::uint64_t max_runs_ = 0;
 };
@@ -404,54 +404,70 @@ unsigned zstd_workers(std::size_t body, const EncodeOptions &options, std::uint6
 	return workers;
 }
 
+std::vector<ChunkHash> hash_chunks(std::span<const std::byte> new_data, std::uint64_t chunk_size, Workers *workers)
+{
+	if (chunk_size == 0 || new_data.size() <= chunk_size) {
+		return {};
+	}
+	const auto size = static_cast<std::size_t>(chunk_size);
+	std::vector<ChunkHash> hashes((new_data.size() + size - 1) / size);
+	const auto one = [&](std::size_t c) {
+		const std::size_t at = c * size;
+		hashes[c] = chunk_hash(c, new_data.subspan(at, std::min(size, new_data.size() - at)));
+	};
+	if (workers != nullptr && workers->count() > 1) {
+		workers->run(hashes.size(), one);
+	} else {
+		for (std::size_t c = 0; c < hashes.size(); ++c) {
+			one(c);
+		}
+	}
+	return hashes;
+}
+
 PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers)
 {
-	if (workers != nullptr && workers->count() > 1 && chunk_size > 0 && new_data.size() > chunk_size) {
-		const auto num_chunks = static_cast<std::size_t>((new_data.size() + chunk_size - 1) / chunk_size);
-		struct ChunkPlan {
-			std::uint64_t begin = 0;
-			std::uint64_t end = 0;
-			std::uint64_t start_old_pos = 0;
-			std::size_t first_copy = 0;
+	chunk_size = std::min<std::uint64_t>(chunk_size, new_data.size());
+	struct ChunkResult {
+		std::vector<std::byte> body;
+		std::uint64_t max_control = 0;
+		std::uint64_t max_runs = 0;
+	};
+	const auto result_of = [](BodyBuilder &builder) {
+		return ChunkResult{.body = std::move(builder.body()),
+				   .max_control = builder.max_control(),
+				   .max_runs = builder.max_runs(),
 		};
-		std::vector<ChunkPlan> plans(num_chunks);
+	};
+	PreparedPatch out;
+	out.chunk_size = chunk_size;
+	if (workers != nullptr && workers->count() > 1 && chunk_size > 0 && new_data.size() > chunk_size) {
+		// Every chunk starts at old position 0, so each is built on its own from the copies that reach it.
+		const auto num_chunks = static_cast<std::size_t>((new_data.size() + chunk_size - 1) / chunk_size);
+		std::vector<std::size_t> first_copy(num_chunks);
 		std::size_t idx = 0;
-		std::uint64_t last_old_pos = 0;
 		for (std::size_t c = 0; c < num_chunks; ++c) {
 			const std::uint64_t begin = static_cast<std::uint64_t>(c) * chunk_size;
-			const std::uint64_t end = std::min<std::uint64_t>(new_data.size(), begin + chunk_size);
 			while (idx < copies.size() &&
 			       (copies[idx].length == 0 || copies[idx].new_pos + copies[idx].length <= begin)) {
-				if (copies[idx].length > 0) {
-					last_old_pos = copies[idx].old_pos + copies[idx].length;
-				}
 				++idx;
 			}
-			const std::uint64_t start_old_pos =
-				idx < copies.size() && copies[idx].new_pos < begin
-					? copies[idx].old_pos + (begin - copies[idx].new_pos)
-					: last_old_pos;
-			plans[c] = {.begin = begin, .end = end, .start_old_pos = start_old_pos, .first_copy = idx};
+			first_copy[c] = idx;
 		}
-		struct ChunkResult {
-			std::vector<std::byte> body;
-			std::uint64_t max_chunk = 0;
-			std::uint64_t max_control = 0;
-			std::uint64_t max_runs = 0;
-		};
 		std::vector<ChunkResult> results(num_chunks);
 		workers->run(num_chunks, [&](std::size_t c) {
-			const ChunkPlan &plan = plans[c];
-			BodyBuilder builder(old_data, new_data, chunk_size, plan.start_old_pos);
-			std::uint64_t at = plan.begin;
-			for (std::size_t k = plan.first_copy; k < copies.size() && copies[k].new_pos < plan.end; ++k) {
+			const std::uint64_t begin = static_cast<std::uint64_t>(c) * chunk_size;
+			const std::uint64_t end = std::min<std::uint64_t>(new_data.size(), begin + chunk_size);
+			BodyBuilder builder(old_data, new_data, chunk_size);
+			std::uint64_t at = begin;
+			for (std::size_t k = first_copy[c]; k < copies.size() && copies[k].new_pos < end; ++k) {
 				const Copy &copy = copies[k];
 				if (copy.length == 0) {
 					continue;
 				}
 				const std::uint64_t clip_begin = std::max(copy.new_pos, at);
-				const std::uint64_t clip_end = std::min(copy.new_pos + copy.length, plan.end);
+				const std::uint64_t clip_end = std::min(copy.new_pos + copy.length, end);
 				if (clip_begin > at) {
 					builder.literal(at, clip_begin - at);
 				}
@@ -463,27 +479,23 @@ PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const
 				}
 				at = clip_end;
 			}
-			if (plan.end > at) {
-				builder.literal(at, plan.end - at);
+			if (end > at) {
+				builder.literal(at, end - at);
 			}
 			builder.finish();
-			results[c] = {.body = std::move(builder.body()),
-				      .max_chunk = builder.max_chunk(),
-				      .max_control = builder.max_control(),
-				      .max_runs = builder.max_runs(),
-			};
+			results[c] = result_of(builder);
 		});
-		PreparedPatch out;
 		std::size_t total_body = 0;
 		for (const ChunkResult &r : results) {
 			total_body += r.body.size();
-			out.max_chunk = std::max(out.max_chunk, r.max_chunk);
-			out.max_control = std::max(out.max_control, r.max_control);
-			out.max_runs = std::max(out.max_runs, r.max_runs);
 		}
 		out.body.reserve(total_body);
+		out.chunk_ends.reserve(num_chunks);
 		for (ChunkResult &r : results) {
 			out.body.insert(out.body.end(), r.body.begin(), r.body.end());
+			out.chunk_ends.push_back(out.body.size());
+			out.max_control = std::max(out.max_control, r.max_control);
+			out.max_runs = std::max(out.max_runs, r.max_runs);
 			release(r.body);
 		}
 		return out;
@@ -497,62 +509,143 @@ PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const
 	}
 	builder.literal(at, new_data.size() - at);
 	builder.finish();
-	return {.body = std::move(builder.body()),
-		.max_chunk = builder.max_chunk(),
-		.max_control = builder.max_control(),
-		.max_runs = builder.max_runs()};
+	out.chunk_ends = std::move(builder.chunk_ends());
+	ChunkResult result = result_of(builder);
+	out.body = std::move(result.body);
+	out.max_control = result.max_control;
+	out.max_runs = result.max_runs;
+	return out;
 }
 
 std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared, std::uint64_t old_size,
-							  std::uint64_t new_size, const Hash &old_hash,
-							  const Hash &new_hash, const EncodeOptions &options,
-							  const ExeEncoding *exe)
+							  std::uint64_t new_size, const PatchHashes &hashes,
+							  const EncodeOptions &options, const ExeEncoding *exe,
+							  Workers *workers)
 {
 	Header header;
 	header.old_size = old_size;
 	header.new_size = new_size;
-	header.old_hash = old_hash;
-	header.new_hash = new_hash;
+	header.old_hash = hashes.old_hash;
+	header.new_hash = hashes.new_hash;
+	header.chunk_size = prepared.chunk_size;
+	header.control_size = prepared.max_control;
+	header.runs_size = prepared.max_runs;
+	const std::span<const std::byte> body = prepared.body;
+	std::vector<ChunkEntry> chunks(prepared.chunk_ends.size());
+	std::vector<FrameEntry> frames;
+	std::vector<std::size_t> frame_ends;
+	{
+		std::size_t begin = 0;
+		std::uint64_t in_frame = 0;
+		std::uint64_t held = 0;
+		for (std::size_t c = 0; c < chunks.size(); ++c) {
+			const std::size_t end = prepared.chunk_ends[c];
+			chunks[c].content = end - begin;
+			if (chunks.size() > 1) {
+				chunks[c].hash = hashes.chunks[c];
+			}
+			in_frame += end - begin;
+			++held;
+			begin = end;
+			if (in_frame >= options.frame_content || c + 1 == chunks.size()) {
+				frames.push_back({.frame = {}, .chunks = held});
+				frame_ends.push_back(end);
+				in_frame = 0;
+				held = 0;
+			}
+		}
+	}
+	const std::size_t count = frames.size();
+	const auto content = [&](std::size_t f) {
+		const std::size_t begin = f == 0 ? 0 : frame_ends[f - 1];
+		return body.subspan(begin, frame_ends[f] - begin);
+	};
+	std::vector<std::vector<std::byte>> compressed_frames(count);
+	std::vector<std::uint64_t> window_logs(count, kMinWindowLog);
+	std::vector<std::optional<Error>> failures(count);
+	// A frame that is no smaller than its content is replaced by the content as it is.
+	const auto code = [&](std::size_t f, const EncodeOptions &frame_options, std::uint64_t held) {
+		std::expected<std::vector<std::byte>, Error> frame =
+			compress(content(f), frame_options, held, window_logs[f]);
+		if (!frame) {
+			failures[f] = std::move(frame.error());
+		} else if (frame->size() < content(f).size()) {
+			frames[f].frame = {.codec = Codec::kZstd, .size = frame->size()};
+			compressed_frames[f] = std::move(*frame);
+		} else {
+			frames[f].frame = {.codec = Codec::kRaw, .size = content(f).size()};
+		}
+	};
+	{
+		if (workers != nullptr && workers->count() > 1 && count > 1 && options.memory_budget == 0) {
+			EncodeOptions shared = options;
+			shared.threads = std::max(1U, workers->count() / static_cast<unsigned>(std::min<std::size_t>(
+										 count, workers->count())));
+			workers->run(count, [&](std::size_t f) { code(f, shared, 0); });
+		} else {
+			for (std::size_t f = 0; f < count; ++f) {
+				code(f, options, options.held + prepared.body.capacity());
+			}
+		}
+	}
+	for (std::size_t f = 0; f < count; ++f) {
+		if (std::optional<Error> &failure = failures[f]; failure) {
+			return std::unexpected(std::move(*failure));
+		}
+		if (frames[f].frame.codec == Codec::kZstd) {
+			header.window_log = std::max(header.window_log, window_logs[f]);
+		}
+	}
+	std::vector<std::byte> map_frame;
 	if (exe != nullptr) {
 		header.flags = kExecutableAware;
 		header.exe = exe->group;
 		header.exe.map_size = exe->map.size();
-	}
-	header.chunk_size = prepared.max_chunk;
-	header.control_size = prepared.max_control;
-	header.runs_size = prepared.max_runs;
-	const std::uint64_t held = options.held + prepared.body.capacity();
-	std::expected<std::vector<std::byte>, Error> frame =
-		std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""));
-	{
-		frame = compress(prepared.body, options, held, header.window_log);
-	}
-	if (!frame) {
-		return frame;
-	}
-	release(prepared.body);
-	std::vector<std::byte> map_frame;
-	if (exe != nullptr) {
 		std::uint64_t map_window_log = 0;
 		std::expected<std::vector<std::byte>, Error> compressed =
 			std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""));
 		{
-			compressed = compress(exe->map, options, options.held + frame->size(), map_window_log);
+			compressed =
+				compress(exe->map, options, options.held + prepared.body.capacity(), map_window_log);
 		}
 		if (!compressed) {
 			return compressed;
 		}
-		map_frame = std::move(*compressed);
-		header.window_log = std::max(header.window_log, map_window_log);
+		if (compressed->size() < exe->map.size()) {
+			header.exe.map_frame = {.codec = Codec::kZstd, .size = compressed->size()};
+			map_frame = std::move(*compressed);
+			header.window_log = std::max(header.window_log, map_window_log);
+		} else {
+			header.exe.map_frame = {.codec = Codec::kRaw, .size = exe->map.size()};
+			map_frame.assign(exe->map.begin(), exe->map.end());
+		}
+	}
+	std::vector<std::byte> index;
+	encode_index(frames, chunks, false, index);
+	std::uint64_t frames_size = 0;
+	for (const FrameEntry &entry : frames) {
+		frames_size += entry.frame.size;
 	}
 	header.flags |= kCompactHashes;
 	std::vector<std::byte> patch = encode_header(header);
-	if (patch.size() + map_frame.size() + frame->size() >= kCompactPatch) {
+	if (patch.size() + index.size() + map_frame.size() + frames_size >= kCompactPatch) {
 		header.flags &= ~kCompactHashes;
 		patch = encode_header(header);
+		index.clear();
+		encode_index(frames, chunks, header.chunk_hashes(), index);
 	}
+	patch.reserve(patch.size() + index.size() + map_frame.size() + frames_size);
+	patch.insert(patch.end(), index.begin(), index.end());
 	patch.insert(patch.end(), map_frame.begin(), map_frame.end());
-	patch.insert(patch.end(), frame->begin(), frame->end());
+	for (std::size_t f = 0; f < count; ++f) {
+		if (frames[f].frame.codec == Codec::kRaw) {
+			const std::span<const std::byte> raw = content(f);
+			patch.insert(patch.end(), raw.begin(), raw.end());
+		} else {
+			patch.insert(patch.end(), compressed_frames[f].begin(), compressed_frames[f].end());
+			release(compressed_frames[f]);
+		}
+	}
 	return patch;
 }
 
@@ -561,16 +654,15 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 						    const EncodeOptions &options, const ExeEncoding *exe)
 {
 	PreparedPatch prepared = prepare_patch(old_data, new_data, copies, options.chunk_size);
-	Hash old_hash{};
-	Hash new_hash{};
+	PatchHashes hashes;
 	{
-		old_hash = exe != nullptr ? exe->old_hash : hash_of(old_data);
-		new_hash = hash_of(new_data);
+		hashes.old_hash = exe != nullptr ? exe->old_hash : hash_of(old_data);
+		hashes.new_hash = hash_of(new_data);
+		hashes.chunks = hash_chunks(new_data, prepared.chunk_size);
 	}
 	EncodeOptions with_copies = options;
 	with_copies.held += copies.size_bytes();
-	return finish_patch(std::move(prepared), old_data.size(), new_data.size(), old_hash, new_hash, with_copies,
-			    exe);
+	return finish_patch(std::move(prepared), old_data.size(), new_data.size(), hashes, with_copies, exe);
 }
 
 } // namespace weld::detail
