@@ -41,6 +41,10 @@ enum class Kind : std::uint8_t {
 	// that an LDR (literal) loads and an ADD then adds the PC to, anchored at that PC.
 	kPrel31,
 	kArmLiteral,
+	// 32-bit x86 position-independent code: a disp32 the GOT's address is added to, anchored at the GOT, and the imm32
+	// that makes a code address the GOT's, anchored at that address.
+	kGotOff,
+	kGotPc,
 	// ARM64 instructions, whose immediate holds the target: B and BL; B.cond, CBZ, CBNZ and LDR (literal); TBZ and
 	// TBNZ; ADR; ADRP; and the ADD (immediate) and the load or store (unsigned offset) that take the low 12 bits of
 	// the target from an ADRP.
@@ -64,10 +68,10 @@ enum class Kind : std::uint8_t {
 	kRvLowS,
 };
 
-inline constexpr std::array<std::string_view, 31> kKindNames = {
+inline constexpr std::array<std::string_view, 33> kKindNames = {
 	"rel32",  "rip32",   "abs32",    "abs64",  "pdata",   "unwind", "rela",  "ehhdr", "ehframe", "data64", "data32",
-	"symbol", "chained", "unwind24", "prel31", "literal", "b26",    "b19",   "b14",   "adr",     "adrp",   "add12",
-	"ldst12", "t24",     "blx",      "t20",    "jal",     "bcc",    "auipc", "lo12i", "lo12s"};
+	"symbol", "chained", "unwind24", "prel31", "literal", "gotoff", "gotpc", "b26",   "b19",     "b14",    "adr",
+	"adrp",   "add12",   "ldst12",   "t24",    "blx",     "t20",    "jal",   "bcc",   "auipc",   "lo12i",  "lo12s"};
 
 // Whether a field is an instruction, whose value is the whole instruction: of ARM64, Thumb-2 or RISC-V.
 constexpr bool is_instruction(Kind kind) noexcept

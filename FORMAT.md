@@ -299,7 +299,10 @@ addresses every `SHT_RELR` entry relocates and the `r_offset` of every entry of 
 for RISC-V, or, from the low byte of `r_info`, `R_386_RELATIVE` (8) for x86 or `R_ARM_RELATIVE` (23)
 for ARM: each that maps to an offset with a pointer's bytes inside the file gives that offset. In
 an ARM file, the last `SHT_ARM_EXIDX` (0x70000001) section of at least 8 bytes gives `.ARM.exidx`,
-its size rounded down to a multiple of 8.
+its size rounded down to a multiple of 8. In an x86 file, each `SHT_DYNAMIC` (6) section is read in
+8-byte entries while 8 bytes of it remain, up to its first entry whose tag (4 bytes) is 0 or 3
+(`DT_PLTGOT`); the value (4 bytes at 4) of the last tag-3 entry so read is the *GOT address*, 0
+when there is none.
 
 **Mach-O (64-bit).** The file's first 32 bytes lie inside it, and its cputype (4 bytes at 4) is
 0x0100000C (ARM64, `exe_format` 5) or 0x01000007 (x86-64, `exe_format` 6). The `ncmds` load
@@ -446,7 +449,12 @@ All formats:
 7. x86: `rel32` and `abs32`, as x86-64 but with the decoder in 32-bit mode: there is no REX prefix
    and no RIP-relative operand (ModRM mod 0 with r/m 5 is a disp32 that is not RIP-relative), the
    67 prefix selects 16-bit addressing, a moffs has 4 bytes, and with the 66 prefix a near branch
-   has a 2-byte displacement, which is not a field.
+   has a 2-byte displacement, which is not a field. In a file without fixed addresses whose GOT
+   address `G` is not 0, also `gotoff` and `gotpc`: a disp32 that is not RIP-relative, when its
+   value, signed, plus `G` is a target, is a field anchored at `G`; and the 4-byte immediate of an
+   instruction whose first byte is 81 and whose next byte has its top 5 bits 11000 (ADD to a
+   register), when its value, signed, plus the instruction's address `a`, or else plus `a - 1`, is
+   `G`, is a field whose target is `G`, anchored at that address.
 7. ARM64: each code section is read as 4-byte words `w` from its start, as many as fit in it; a
    word's address is the section's address plus its distance from the section's start. Fields are
    whole words, kept only when the address they name, for a word at address `a`, is one of the
@@ -542,7 +550,8 @@ are, and otherwise keeps its bytes; the anchor of an `unwind24` field is `projec
 
 An ARM `prel31` field takes its predicted value, a signed difference, in its low 31 bits when it
 is from -2^30 to 2^30 - 1, bit 31 staying as it is; a `literal` field's anchor is `project` of the
-ADD's address plus 4, its value signed.
+ADD's address plus 4, its value signed. An x86 `gotoff` or `gotpc` field's anchor is `project` of its
+anchor, its value signed.
 
 An ARM64 field's predicted bytes are its word with the immediate recoded, where `T` is
 `project(target)` and `A` is `project` of the word's address (its offset mapped back to an address;

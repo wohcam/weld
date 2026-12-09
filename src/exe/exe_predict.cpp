@@ -200,8 +200,14 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 					continue;
 				}
 				anchor = *address + r->pc_offset;
+			} else if (r->kind == Kind::kGotOff) {
+				if (new_image.got == 0) {
+					continue;
+				}
+				value = sign_extend32(value);
+				anchor = new_image.got;
 			} else if (r->kind == Kind::kEhHdr || r->kind == Kind::kUnwind24 ||
-				   r->kind == Kind::kArmLiteral) {
+				   r->kind == Kind::kArmLiteral || r->kind == Kind::kGotPc) {
 				continue;
 			} else if ((r->kind == Kind::kAbs64 || r->kind == Kind::kAbs32) && pe) {
 				anchor = std::uint64_t{0} - new_image.base;
@@ -634,7 +640,8 @@ void rewrite_batch(const Image &old_image, std::span<const Block> map, const Map
 				continue;
 			}
 			anchor = project_near(map, *at, block) + r.pc_offset;
-		} else if (r.kind == Kind::kEhHdr || r.kind == Kind::kUnwind24 || r.kind == Kind::kArmLiteral) {
+		} else if (r.kind == Kind::kEhHdr || r.kind == Kind::kUnwind24 || r.kind == Kind::kArmLiteral ||
+			   r.kind == Kind::kGotOff || r.kind == Kind::kGotPc) {
 			anchor = index.project(r.bias);
 		}
 		const std::uint64_t target = index.project(r.target);
@@ -652,7 +659,8 @@ void rewrite_batch(const Image &old_image, std::span<const Block> map, const Map
 			}
 			value |= r.value & ~mask;
 		} else if (r.width == 4) {
-			const bool is_signed = r.pc_relative || r.kind == Kind::kEhHdr || r.kind == Kind::kArmLiteral;
+			const bool is_signed = r.pc_relative || r.kind == Kind::kEhHdr || r.kind == Kind::kArmLiteral ||
+					       r.kind == Kind::kGotOff || r.kind == Kind::kGotPc;
 			const auto as_signed = static_cast<std::int64_t>(value);
 			const bool fits = is_signed ? as_signed >= std::numeric_limits<std::int32_t>::min() &&
 							      as_signed <= std::numeric_limits<std::int32_t>::max()

@@ -2013,6 +2013,47 @@ private:
 			if (insn.displacement32 != 0) {
 				absolute(view, out, taken, pos + insn.displacement32, 4, Kind::kAbs32, 0);
 			}
+		} else if (image_.got != 0) {
+			got_relative(view, s, pos, insn, out, taken);
+		}
+	}
+
+	// In 32-bit x86 position-independent code, a disp32 that names an address when added to the GOT's, and the imm32
+	// of an ADD to a register (81 /0, mod 3) that makes the GOT's address from the instruction's own address, or from
+	// the one before it, where a POP took that address from a CALL.
+	void got_relative(const FileView &view, const Section &s, std::uint64_t pos, const Instruction &insn,
+			  Batch &out, TakenSlice &taken)
+	{
+		const std::uint64_t got = image_.got;
+		if (insn.displacement32 != 0) {
+			const std::uint64_t at = pos + insn.displacement32;
+			const std::uint64_t value = view.le(at, 4);
+			const std::uint64_t target = got + static_cast<std::uint64_t>(sign_extend32(value));
+			if (is_target(image_, target)) {
+				keep(out, taken,
+				     {.location = at,
+				      .target = target,
+				      .bias = got,
+				      .value = value,
+				      .kind = Kind::kGotOff});
+			}
+		}
+		if (insn.immediate_size == 4 && view.at(pos) == std::byte{0x81} &&
+		    (std::to_integer<unsigned>(view.at(pos + 1)) & 0xF8U) == 0xC0U) {
+			const std::uint64_t at = pos + insn.immediate;
+			const std::uint64_t value = view.le(at, 4);
+			const std::uint64_t address = s.address + (pos - s.offset);
+			for (const std::uint64_t anchor : {address, address - 1}) {
+				if (anchor + static_cast<std::uint64_t>(sign_extend32(value)) == got) {
+					keep(out, taken,
+					     {.location = at,
+					      .target = got,
+					      .bias = anchor,
+					      .value = value,
+					      .kind = Kind::kGotPc});
+					break;
+				}
+			}
 		}
 	}
 

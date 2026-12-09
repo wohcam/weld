@@ -103,6 +103,8 @@ struct Image {
 	Range pdata;
 	// ARM .ARM.exidx entries, 8 bytes each.
 	Range exidx;
+	// 32-bit x86 ELF: the GOT's address, DT_PLTGOT, which position-independent code adds to its operands; 0 without.
+	std::uint64_t got = 0;
 	// The PE base relocation directory when it is used; size 0 otherwise.
 	Range base_relocations;
 	Range eh_frame;
