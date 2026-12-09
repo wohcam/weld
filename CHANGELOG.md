@@ -108,6 +108,18 @@
 - `diff_file` with a memory budget drops the two files' pages from memory as it reads them, and
   keeps a diff whose files are larger than the budget within it: smaller chunks, no suffix search
   that would not fit, no executable candidates when old's copy would not fit.
+- Executable-aware patches for more files: PE32+ ARM64 images, ELF64 ARM64 and RISC-V 64 files,
+  64-bit Mach-O ARM64 and x86-64 files and the first ARM64 (else x86-64) slice of a Universal file,
+  PE32 and ELF32 x86 files, and ELF32 ARM files, whose code is read as Thumb-2. ARM64 code gives
+  its branches, ADR, and each ADRP with the ADD, load or store that takes its low 12 bits; Thumb-2
+  code its 4-byte branches and the literal pools its ADDs of the PC use; RISC-V code its JAL,
+  branches and AUIPC pairs; 32-bit x86 code its rel32 operands and, in position-independent ELF
+  code, the operands the GOT's address is added to. Mach-O files give their rebased and chained
+  pointers, symbols and `__unwind_info`, ARM files `.ARM.exidx`, and ELF files of every instruction
+  set their symbol values, which makes default patches of unstripped x86-64 ELF files smaller.
+  `exe_format` names a container and an instruction set together, and `PatchInfo::instruction_set`
+  and `weld info` report the instruction set.
+- Fuzz targets for Mach-O files and for ARM64, Thumb-2 and RISC-V code and its prediction.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with
   `std::expected` errors, a memory limit, old-file verification and cancellation.
 - `weld::diff_file`, `weld::apply_file` and `weld::inspect_file`, which write through a temporary
