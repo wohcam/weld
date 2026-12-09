@@ -44,15 +44,19 @@ struct Case {
 std::vector<Case> cases()
 {
 	using Kind = std::pair<const char *, const char *>;
-	const Kind kinds[] = {{"pe", ".exe"}, {"elf-pie", ".elf"}, {"elf-exec", ".elf"}};
+	const Kind kinds[] = {{"pe", ".exe"},       {"elf-pie", ".elf"},       {"elf-exec", ".elf"},
+			      {"arm64-pe", ".exe"}, {"arm64-elf-pie", ".elf"}, {"arm64-elf-exec", ".elf"}};
 	std::vector<Case> out;
 	for (const auto &[kind, suffix] : kinds) {
+		// The ARM64 programs are small enough that their general patch codes inserted functions as well.
+		const bool arm64 = std::string_view(kind).starts_with("arm64");
 		for (const char *edit : {"shifted", "inserted", "removed", "edited", "moved", "mixed"}) {
 			const std::string_view name = edit;
-			out.push_back({.name = std::string(kind) + "-" + edit,
-				       .old_file = std::string(kind) + "-base" + suffix,
-				       .new_file = std::string(kind) + "-" + edit + suffix,
-				       .aware = name == "shifted" || name == "inserted" || name == "edited"});
+			out.push_back(
+				{.name = std::string(kind) + "-" + edit,
+				 .old_file = std::string(kind) + "-base" + suffix,
+				 .new_file = std::string(kind) + "-" + edit + suffix,
+				 .aware = name == "shifted" || (name == "inserted" && !arm64) || name == "edited"});
 		}
 	}
 	out.push_back({.name = "elf-pie-separate-code",

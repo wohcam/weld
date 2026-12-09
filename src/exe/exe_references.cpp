@@ -1,7 +1,8 @@
 #include "exe/exe_references.hpp"
 
-#include "exe/exe_image.hpp"
 #include "core/parallel.hpp"
+#include "exe/arm64.hpp"
+#include "exe/exe_image.hpp"
 #include "exe/x86_decode.hpp"
 
 #if !WELD_IMPORT_STD
@@ -27,8 +28,9 @@ constexpr std::uint8_t kUdata4 = 0x03;
 constexpr std::uint8_t kDataRelSdata4 = 0x3B;
 constexpr std::uint64_t kUnwindChained = 4;
 constexpr std::uint64_t kUnwindHandlers = 3;
-// The most bytes an unwind info's header, codes and fields take.
+// The most bytes an unwind info's header, codes and fields take, and an ARM64 one's.
 constexpr std::uint64_t kUnwindSpan = 4 + (2 * 256) + 12;
+constexpr std::uint64_t kArm64UnwindSpan = 8 + (4 * (0xFFFF + 0xFF)) + 8;
 
 // One view of the file is cut into at most this many pieces, of at least this many items or bytes each.
 constexpr std::size_t kMaxPieces = 128;
@@ -43,6 +45,9 @@ constexpr std::uint64_t kMeet = 256;
 // A view of items read through the window ends before a gap of more bytes than this between them, which take longer
 // to read than another view.
 constexpr std::uint64_t kGap = std::uint64_t{64} << 10;
+// An ARM64 low-12 instruction pairs with an ADRP at most this many instructions before it.
+constexpr std::uint64_t kPairWindow = 64;
+constexpr std::uint64_t kPairReach = kPairWindow * 4;
 
 std::int64_t sign_extend32(std::uint64_t v) noexcept
 {
@@ -243,16 +248,28 @@ public:
 			return false;
 		}
 		std::vector<std::uint64_t> unwinds;
-		const std::uint64_t entries = image_.pdata.size / 12;
+		const bool arm64 = isa_of(image_.format) == Isa::kArm64;
+		const std::uint64_t stride = arm64 ? 8 : 12;
+		const std::uint64_t span = arm64 ? kArm64UnwindSpan : kUnwindSpan;
+		const std::uint64_t entries = image_.pdata.size / stride;
 		if (!reserve(unwinds, entries, TableBudget::kEntry)) {
 			return false;
 		}
 		unwinds.resize(static_cast<std::size_t>(entries));
 		const std::uint64_t pdata = image_.pdata.offset;
-		each_strided(unwinds.size(), pdata, 12, 12,
+		each_strided(unwinds.size(), pdata, stride, stride,
 			     [&](auto &src, std::size_t from, std::size_t to, Batch &out, TakenSlice &taken) {
 				     for (std::size_t e = from; e < to; ++e) {
-					     const std::uint64_t entry = pdata + (std::uint64_t{12} * e);
+					     const std::uint64_t entry = pdata + (stride * e);
+					     if (arm64) {
+						     absolute(src, out, taken, entry, 4, Kind::kPdata, 0);
+						     const std::uint64_t unwind = src.le(entry + 4, 4);
+						     unwinds[e] = (unwind & 3U) == 0 ? unwind : kNowhere;
+						     if ((unwind & 3U) == 0) {
+							     absolute(src, out, taken, entry + 4, 4, Kind::kPdata, 0);
+						     }
+						     continue;
+					     }
 					     for (unsigned k = 0; k < 3; ++k) {
 						     absolute(src, out, taken, entry + (std::uint64_t{4} * k), 4,
 							      Kind::kPdata, 0);
@@ -274,6 +291,10 @@ public:
 		std::erase(unwinds, kNowhere);
 		// A piece may begin at an unwind info at or past every field of those before it in the view.
 		const auto reach = [&](std::uint64_t o, const FileView &view) {
+			if (arm64) {
+				const std::optional<std::uint64_t> handler = xdata_handler(view, o);
+				return handler ? *handler + 8 : o;
+			}
 			const std::uint64_t flags = view.le(o, 1) >> 3U;
 			const std::uint64_t after = o + 4 + (2 * ((view.le(o + 2, 1) + 1) & ~std::uint64_t{1}));
 			if ((flags & kUnwindChained) != 0) {
@@ -283,6 +304,13 @@ public:
 		};
 		const auto process_unwind = [&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
 			const std::uint64_t o = unwinds[i];
+			if (arm64) {
+				if (const std::optional<std::uint64_t> handler = xdata_handler(src, o)) {
+					absolute(src, out, taken, *handler, 4, Kind::kUnwind, 0);
+					absolute(src, out, taken, *handler + 4, 4, Kind::kUnwind, 0);
+				}
+				return;
+			}
 			const std::uint64_t flags = src.le(o, 1) >> 3U;
 			const std::uint64_t codes = src.le(o + 2, 1);
 			const std::uint64_t after = o + 4 + (2 * ((codes + 1) & ~std::uint64_t{1}));
@@ -308,13 +336,12 @@ public:
 					    if (cut <= cuts[pieces]) {
 						    continue;
 					    }
-					    // Only unwind infos starting within kUnwindSpan bytes before unwinds[cut]
+					    // Only unwind infos starting within span bytes before unwinds[cut]
 					    // can reach into it.
 					    while (cut < n) {
 						    std::uint64_t max_reach = 0;
 						    for (std::size_t j = cut;
-							 j > cuts[pieces] &&
-							 unwinds[cut] - unwinds[j - 1] < kUnwindSpan;
+							 j > cuts[pieces] && unwinds[cut] - unwinds[j - 1] < span;
 							 --j) {
 							    max_reach =
 								    std::max(max_reach, reach(unwinds[j - 1], view));
@@ -344,7 +371,7 @@ public:
 		}
 		each(
 			unwinds.size(), [&](std::size_t i) { return unwinds[i]; },
-			[&](std::size_t i) { return std::min(unwinds[i] + kUnwindSpan, size_); },
+			[&](std::size_t i) { return std::min(unwinds[i] + span, size_); },
 			[&, fields = std::uint64_t{0}](std::size_t i, const FileView &view) mutable {
 				fields = std::max(fields, reach(unwinds[i - 1], view));
 				return unwinds[i] >= fields;
@@ -647,6 +674,66 @@ public:
 				if (file_.failed()) {
 					return false;
 				}
+			}
+		}
+		return true;
+	}
+
+	// Each ARM64 code section, a word at a time from its start, in pieces that each first read up to
+	// kPairReach bytes before them for the ADRP state.
+	bool code_arm64()
+	{
+		for (const Section &s : image_.sections) {
+			if (!s.code || s.size < 4) {
+				continue;
+			}
+			const std::uint64_t end = s.offset + (s.size & ~std::uint64_t{3});
+			for (std::uint64_t pos = s.offset; pos < end;) {
+				const std::uint64_t warm = pos - std::min(pos - s.offset, kPairReach);
+				const FileView view = file_.view(warm, end - warm);
+				const std::uint64_t stop =
+					s.offset + ((std::min(end, view.end()) - s.offset) & ~std::uint64_t{3});
+				if (stop <= pos || view.begin() > warm) {
+					Batch out(found_);
+					TakenSlice taken(taken_, false);
+					arm64_piece(file_, s, warm, pos, pos + 4, out, taken);
+					out.flush();
+					pos += 4;
+					if (file_.failed()) {
+						return false;
+					}
+					continue;
+				}
+				const std::size_t want = pieces_wanted();
+				const std::uint64_t grain =
+					std::max<std::uint64_t>(kCodeGrain, ((stop - pos) / want) + 1) &
+					~std::uint64_t{3};
+				std::array<std::uint64_t, kMaxPieces + 1> cuts{};
+				std::size_t pieces = 0;
+				cuts[0] = pos;
+				for (std::uint64_t at = pos + grain; at < stop && pieces + 1 < want; at += grain) {
+					cuts[++pieces] = at;
+				}
+				cuts[++pieces] = stop;
+				run(
+					pieces,
+					[&](std::size_t k, Batch &out) {
+						TakenSlice taken(taken_, workers_ != nullptr, cuts[k], cuts[k + 1]);
+						const std::uint64_t from =
+							cuts[k] - std::min(cuts[k] - warm, kPairReach);
+						arm64_piece(view, s, from, cuts[k], cuts[k + 1], out, taken);
+					},
+					[&] {
+						if (stop < end) {
+							const std::uint64_t ahead =
+								stop - std::min(stop - s.offset, kPairReach);
+							read_ahead(ahead, end - ahead);
+						}
+					});
+				if (file_.failed()) {
+					return false;
+				}
+				pos = stop;
 			}
 		}
 		return true;
@@ -1035,6 +1122,30 @@ private:
 		}
 	}
 
+	// Where an ARM64 .xdata record at o, whose first 4 bytes lie inside the file, has its exception handler's two
+	// fields, when it has a handler.
+	template<class Src> std::optional<std::uint64_t> xdata_handler(Src &src, std::uint64_t o) const noexcept
+	{
+		const std::uint64_t header = src.le(o, 4);
+		std::uint64_t epilogs = (header >> 22U) & 31U;
+		std::uint64_t codes = (header >> 27U) & 31U;
+		std::uint64_t after = o + 4;
+		if (epilogs == 0 && codes == 0) {
+			if (!fits(o, 8)) {
+				return std::nullopt;
+			}
+			const std::uint64_t extended = src.le(o + 4, 4);
+			epilogs = extended & 0xFFFFU;
+			codes = (extended >> 16U) & 0xFFU;
+			after += 4;
+		}
+		if ((header & (std::uint64_t{1} << 20U)) == 0) {
+			return std::nullopt;
+		}
+		const std::uint64_t scopes = (header & (std::uint64_t{1} << 21U)) != 0 ? 0 : epilogs;
+		return after + (4 * scopes) + (4 * codes);
+	}
+
 	static void keep(Batch &out, TakenSlice &taken, const Reference &r)
 	{
 		if (!taken.claim(r.location, r.width)) {
@@ -1415,6 +1526,103 @@ private:
 		}
 	}
 
+	// The ARM64 words of section s from warm up to until: from on, it keeps the fields; before, it only follows which
+	// registers hold an ADRP's page. A register holds one from the ADRP that writes it until an instruction writes it
+	// again, a B or BL ends every one, or it is kPairWindow instructions old. An ADD (immediate) or a load or store
+	// (unsigned offset) based on a register that holds a page names the page plus its offset; the ADRP is kept with
+	// the first one that does.
+	template<class Src>
+	void arm64_piece(Src &src, const Section &s, std::uint64_t warm, std::uint64_t from, std::uint64_t until,
+			 Batch &out, TakenSlice &taken)
+	{
+		struct Held {
+			std::uint64_t at = 0;
+			std::uint64_t page = 0;
+			std::uint32_t word = 0;
+			bool kept = false;
+		};
+		std::array<Held, 32> held{};
+		std::uint32_t live = 0;
+		const auto forget = [&](unsigned r) {
+			live &= ~(std::uint32_t{1} << r);
+		};
+		for (std::uint64_t o = warm; o < until; o += 4) {
+			const auto w = static_cast<std::uint32_t>(src.le(o, 4));
+			const std::uint64_t address = s.address + (o - s.offset);
+			const bool keeping = o >= from;
+			const auto field = [&](Kind kind) {
+				if (!keeping) {
+					return;
+				}
+				const std::uint64_t target = arm64::target_of(kind, w, address);
+				if (code_target(target)) {
+					keep(out, taken,
+					     {.location = o,
+					      .target = target,
+					      .value = w,
+					      .kind = kind,
+					      .pc_relative = true});
+				}
+			};
+			if (arm64::is_branch26(w)) {
+				field(Kind::kBranch26);
+				live = 0;
+			} else if (arm64::is_adrp(w)) {
+				const unsigned r = arm64::rd(w);
+				if (r != 31) {
+					held.at(r) = {.at = o,
+						      .page = arm64::target_of(Kind::kAdrp, w, address),
+						      .word = w};
+					live |= std::uint32_t{1} << r;
+				}
+			} else if (arm64::is_add_low12(w) || arm64::is_load_low12(w)) {
+				const Kind kind = arm64::is_add_low12(w) ? Kind::kAddLow12 : Kind::kLoadLow12;
+				const unsigned base = arm64::rn(w);
+				Held &h = held.at(base);
+				const std::uint64_t low = arm64::target_of(kind, w, address);
+				if ((live & (std::uint32_t{1} << base)) != 0 && o - h.at <= kPairReach &&
+				    low <= 0xFFF) {
+					const std::uint64_t target = h.page + low;
+					if (code_target(target)) {
+						if (keeping) {
+							if (!h.kept) {
+								keep(out, taken,
+								     {.location = h.at,
+								      .target = target,
+								      .value = h.word,
+								      .kind = Kind::kAdrp,
+								      .pc_relative = true});
+							}
+							keep(out, taken,
+							     {.location = o,
+							      .target = target,
+							      .value = w,
+							      .kind = kind,
+							      .pair = static_cast<std::int16_t>(
+								      -static_cast<std::int64_t>((o - h.at) / 4))});
+						}
+						h.kept = true;
+					}
+				}
+				if (kind == Kind::kAddLow12 || arm64::loads_general(w)) {
+					forget(arm64::rd(w));
+				}
+			} else if (arm64::is_branch19(w)) {
+				field(Kind::kBranch19);
+				if (arm64::is_literal_load(w) && (w & 0x04000000U) == 0) {
+					forget(arm64::rd(w));
+				}
+			} else if (arm64::is_branch14(w)) {
+				field(Kind::kBranch14);
+			} else if (arm64::is_adr(w)) {
+				field(Kind::kAdr);
+				forget(arm64::rd(w));
+			} else {
+				forget(arm64::rd(w));
+			}
+		}
+	}
+
 	Cie cie(std::uint64_t o, std::uint64_t body, std::uint64_t next) noexcept
 	{
 		Cie c{.offset = o};
@@ -1485,8 +1693,17 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 		finder.elf_tables();
 		break;
 	}
-	if (!finder.code()) {
-		return false;
+	switch (isa_of(image.format)) {
+	case Isa::kX64:
+		if (!finder.code()) {
+			return false;
+		}
+		break;
+	case Isa::kArm64:
+		if (!finder.code_arm64()) {
+			return false;
+		}
+		break;
 	}
 	if (image.fixed_address) {
 		finder.data_words();

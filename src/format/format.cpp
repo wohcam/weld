@@ -414,9 +414,10 @@ PatchInfo patch_info(const Header &header) noexcept
 	info.memory = memory_needed(header);
 	info.executable_aware = header.executable_aware();
 	if (info.executable_aware) {
-		info.executable_format = format_traits(header.exe.format)->container == Container::kPe
-						 ? ExecutableFormat::kPe
-						 : ExecutableFormat::kElf;
+		const FormatTraits &traits = *format_traits(header.exe.format);
+		info.executable_format = traits.container == Container::kPe ? ExecutableFormat::kPe
+									    : ExecutableFormat::kElf;
+		info.instruction_set = traits.isa == Isa::kX64 ? InstructionSet::kX64 : InstructionSet::kArm64;
 		info.map_blocks = header.exe.map_blocks;
 		info.changed_fields = header.exe.overlay_fields;
 		info.executable_rules = header.exe.rules;

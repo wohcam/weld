@@ -188,7 +188,9 @@ std::expected<Image, ImageError> parse_pe(ExeFile &file, TableBudget &budget)
 		});
 	}
 	if (const std::optional<Range> pdata = directory(kExceptionDirectory)) {
-		image.pdata = {pdata->offset, pdata->size / 12 * 12};
+		// A function entry has 12 bytes on x86-64 and 8 on ARM64.
+		const std::uint64_t entry = traits->isa == Isa::kArm64 ? 8 : 12;
+		image.pdata = {pdata->offset, pdata->size / entry * entry};
 	}
 	return image;
 }

@@ -31,14 +31,33 @@ enum class Kind : std::uint8_t {
 	kEhHdr,
 	kEhFrame,
 	kData64,
+	// ARM64 instructions, whose immediate holds the target: B and BL; B.cond, CBZ, CBNZ and LDR (literal); TBZ and
+	// TBNZ; ADR; ADRP; and the ADD (immediate) and the load or store (unsigned offset) that take the low 12 bits of
+	// the target from an ADRP.
+	kBranch26,
+	kBranch19,
+	kBranch14,
+	kAdr,
+	kAdrp,
+	kAddLow12,
+	kLoadLow12,
 };
 
-inline constexpr std::array<std::string_view, 10> kKindNames = {"rel32",  "rip32", "abs32", "abs64",   "pdata",
-								"unwind", "rela",  "ehhdr", "ehframe", "data64"};
+inline constexpr std::array<std::string_view, 17> kKindNames = {"rel32",  "rip32", "abs32", "abs64",   "pdata",
+								"unwind", "rela",  "ehhdr", "ehframe", "data64",
+								"b26",    "b19",   "b14",   "adr",     "adrp",
+								"add12",  "ldst12"};
+
+// Whether a field is an ARM64 instruction, whose value is the whole instruction.
+constexpr bool is_instruction(Kind kind) noexcept
+{
+	return kind >= Kind::kBranch26;
+}
 
 // A field whose value is sign * (target - anchor), little-endian, width bytes at location, modulo 2^64. The anchor
 // is the field's own address plus pc_offset when pc_relative is set, otherwise bias: 0, minus the PE ImageBase, or
-// the address of .eh_frame_hdr.
+// the address of .eh_frame_hdr. An ARM64 instruction field holds the instruction, its immediate coding the target as
+// its kind says; pair is the distance in instructions from a low-12 field to its ADRP.
 struct Reference {
 	std::uint64_t location = 0;
 	std::uint64_t target = 0;
@@ -50,6 +69,7 @@ struct Reference {
 	Kind kind = Kind::kRel32;
 	bool pc_relative = false;
 	bool negated = false;
+	std::int16_t pair = 0;
 };
 
 // The most references the finder hands a sink at once.

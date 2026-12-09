@@ -1,5 +1,5 @@
-"""Builds the executables in exe/: one small C program as a PE32+ x86-64 file, an ELF64 PIE and a fixed-address ELF64
-file, each with edited versions, for the round-trip tests of executable-aware patches.
+"""Builds the executables in exe/: one small C program as a PE32+ file, an ELF64 PIE and a fixed-address ELF64 file
+for x86-64 and for ARM64, each with edited versions, for the round-trip tests of executable-aware patches.
 
 usage: make_exe_cases.py <clang>
 clang must have lld beside it (Visual Studio's or LLVM's). Run with Python 3.12 or newer.
@@ -72,9 +72,11 @@ def build(clang, source, kind, path, work):
     c.write_text(source)
     common = ["-O2", "-fno-stack-protector", "-ffreestanding", "-fno-builtin", "-funwind-tables", "-w", "-fuse-ld=lld",
               "-nostdlib"]
-    elf = ["--target=x86_64-unknown-linux-gnu", *common]
+    arm64 = kind.startswith("arm64-")
+    kind = kind.removeprefix("arm64-")
+    elf = ["--target=aarch64-unknown-linux-gnu" if arm64 else "--target=x86_64-unknown-linux-gnu", *common]
     args = {
-        "pe": ["--target=x86_64-pc-windows-msvc", *common,
+        "pe": ["--target=aarch64-pc-windows-msvc" if arm64 else "--target=x86_64-pc-windows-msvc", *common,
                "-Wl,/entry:start,/subsystem:console,/dynamicbase,/nodefaultlib,/Brepro"],
         "elf-pie": [*elf, "-fPIE", "-Wl,-pie,--no-dynamic-linker,--eh-frame-hdr,-e,start"],
         "elf-pie-separate": [*elf, "-fPIE", "-Wl,-pie,--no-dynamic-linker,--eh-frame-hdr,-e,start,-z,separate-code"],
@@ -99,7 +101,8 @@ def main():
     OUT.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
-        for kind, suffix in (("pe", ".exe"), ("elf-pie", ".elf"), ("elf-exec", ".elf")):
+        for kind, suffix in (("pe", ".exe"), ("elf-pie", ".elf"), ("elf-exec", ".elf"), ("arm64-pe", ".exe"),
+                             ("arm64-elf-pie", ".elf"), ("arm64-elf-exec", ".elf")):
             for name, edit in edits.items():
                 build(clang, program(**edit), kind, OUT / f"{kind}-{name}{suffix}", work)
         build(clang, program(ids=base), "elf-pie-separate", OUT / "elf-pie-separate-code.elf", work)

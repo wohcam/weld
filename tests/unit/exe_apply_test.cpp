@@ -336,7 +336,7 @@ TEST(ExeApply, HeaderValuesOutOfRangeAreInvalid)
 	const Pair pair = make_pair("elf/pie");
 	const Header original = header_of(pair.patch);
 	Header header = original;
-	header.exe.format = 3;
+	header.exe.format = 0;
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kInvalidPatch);
 	header = original;
 	header.exe.map_blocks = (header.exe.map_size / 2) + 1;

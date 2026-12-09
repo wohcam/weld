@@ -100,8 +100,9 @@ int info(const std::expected<weld::PatchInfo, weld::Error> &info)
 	std::println("executable-aware  {}", info->executable_aware ? "yes" : "no");
 	if (info->executable_aware) {
 		std::println("executable rules  {}", info->executable_rules);
-		std::println("old format        {}",
-			     info->executable_format == weld::ExecutableFormat::kPe ? "PE" : "ELF");
+		std::println("old format        {} {}",
+			     info->executable_format == weld::ExecutableFormat::kPe ? "PE" : "ELF",
+			     info->instruction_set == weld::InstructionSet::kX64 ? "x86-64" : "ARM64");
 		std::println("map blocks        {}", info->map_blocks);
 		std::println("changed fields    {}", info->changed_fields);
 	}

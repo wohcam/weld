@@ -3,6 +3,7 @@
 #include "core/parallel.hpp"
 #include "core/types.hpp"
 #include "core/varint.hpp"
+#include "exe/arm64.hpp"
 #include "exe/exe_image.hpp"
 #include "exe/exe_references.hpp"
 
@@ -56,6 +57,36 @@ struct Vote {
 	auto operator<=>(const Vote &) const = default;
 };
 
+// The new target an ARM64 instruction field of old names through new's instruction at the same place in a copy,
+// when new has one of its kind there; a low-12 instruction names it with new's ADRP at its pair's place.
+std::optional<std::uint64_t> new_instruction_target(const Image &new_image, std::span<const std::byte> new_file,
+						    const Reference &r, const Copy &c, std::uint64_t at,
+						    const Section *&section) noexcept
+{
+	const auto w = static_cast<std::uint32_t>(load_le(new_file, at, 4));
+	if (r.kind == Kind::kAdrp || !arm64::matches(r.kind, w)) {
+		return std::nullopt;
+	}
+	if (r.kind != Kind::kAddLow12 && r.kind != Kind::kLoadLow12) {
+		const std::optional<std::uint64_t> address = address_near(new_image, at, section);
+		return address ? std::optional(arm64::target_of(r.kind, w, *address)) : std::nullopt;
+	}
+	const std::uint64_t back = std::uint64_t{4} * static_cast<std::uint64_t>(-std::int64_t{r.pair});
+	if (back > r.location - c.old_pos) {
+		return std::nullopt;
+	}
+	const auto adrp = static_cast<std::uint32_t>(load_le(new_file, at - back, 4));
+	if (!arm64::is_adrp(adrp) || arm64::rd(adrp) != arm64::rn(w)) {
+		return std::nullopt;
+	}
+	const Section *adrp_section = section;
+	const std::optional<std::uint64_t> address = address_near(new_image, at - back, adrp_section);
+	if (!address) {
+		return std::nullopt;
+	}
+	return arm64::target_of(Kind::kAdrp, adrp, *address) + arm64::target_of(r.kind, w, 0);
+}
+
 void collect_votes(const Image &new_image, std::span<const std::byte> new_file, std::span<const Reference> old_refs,
 		   std::span<const Copy> copies, std::vector<Vote> &votes)
 {
@@ -66,6 +97,14 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 		for (; r != old_refs.end() && r->location + r->width <= c.old_pos + c.length; ++r) {
 			const std::uint64_t at = c.new_pos + (r->location - c.old_pos);
 			if (r->width > new_file.size() || at > new_file.size() - r->width) {
+				continue;
+			}
+			if (is_instruction(r->kind)) {
+				const std::optional<std::uint64_t> target =
+					new_instruction_target(new_image, new_file, *r, c, at, section);
+				if (target && (pe ? *target < new_image.image_size : is_target(new_image, *target))) {
+					votes.push_back({.old_target = r->target, .new_target = *target});
+				}
 				continue;
 			}
 			std::uint64_t value = load_le(new_file, at, r->width);
@@ -483,6 +522,22 @@ void rewrite_batch(const Image &old_image, std::span<const Block> map, const Map
 	const Section *section = nullptr;
 	std::size_t block = 0;
 	for (const Reference &r : batch) {
+		if (is_instruction(r.kind)) {
+			std::uint64_t address = 0;
+			if (r.pc_relative) {
+				const std::optional<std::uint64_t> at = address_near(old_image, r.location, section);
+				if (!at) {
+					continue;
+				}
+				address = project_near(map, *at, block);
+			}
+			const std::optional<std::uint32_t> word = arm64::recode(
+				r.kind, static_cast<std::uint32_t>(r.value), address, index.project(r.target));
+			if (word && *word != r.value) {
+				changed[count++] = {.place = r.location << 1U, .value = *word};
+			}
+			continue;
+		}
 		std::uint64_t anchor = r.bias;
 		if (r.pc_relative) {
 			const std::optional<std::uint64_t> at = address_near(old_image, r.location, section);

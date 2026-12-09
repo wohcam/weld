@@ -33,8 +33,9 @@ WELD_EXPORT enum class Codec : std::uint8_t { kRaw, kZstd, kLzma2, kLz4 };
 // which weld diff --max picks, its patches are the smallest. Patches of every profile apply the same way.
 WELD_EXPORT enum class Profile : std::uint8_t { kFast, kBalanced, kMax };
 
-// What an executable-aware patch reads old as.
+// What an executable-aware patch reads old as, and the instruction set of the code it reads.
 WELD_EXPORT enum class ExecutableFormat : std::uint8_t { kNone, kPe, kElf };
+WELD_EXPORT enum class InstructionSet : std::uint8_t { kNone, kX64, kArm64 };
 
 WELD_EXPORT struct PatchInfo {
 	std::uint32_t version = 0;
@@ -52,6 +53,7 @@ WELD_EXPORT struct PatchInfo {
 	// For an executable-aware patch: old's format, the blocks of the address map, and how many of old's reference
 	// fields apply rewrites before the copies read them.
 	ExecutableFormat executable_format = ExecutableFormat::kNone;
+	InstructionSet instruction_set = InstructionSet::kNone;
 	std::uint64_t map_blocks = 0;
 	std::uint64_t changed_fields = 0;
 	// Wire prediction rules, or zero for a general patch.

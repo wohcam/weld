@@ -32,10 +32,10 @@ using Release = void (*)(std::span<const std::byte> done) noexcept;
 // What holds an executable's code and tables.
 enum class Container : std::uint8_t { kPe, kElf };
 // The instruction set of an executable's code.
-enum class Isa : std::uint8_t { kX64 };
+enum class Isa : std::uint8_t { kX64, kArm64 };
 
 // The values are the patch header's exe_format.
-enum class ExeFormat : std::uint8_t { kPe = 1, kElf = 2 };
+enum class ExeFormat : std::uint8_t { kPe = 1, kElf = 2, kPeArm64 = 3, kElfArm64 = 4 };
 
 // Each exe_format names one container and one instruction set, which the file states as machine: PE Machine or ELF
 // e_machine. relative is the type of an ELF RELATIVE relocation.
@@ -47,9 +47,15 @@ struct FormatTraits {
 	std::uint32_t relative = 0;
 };
 
-inline constexpr std::array<FormatTraits, 2> kFormats = {{
+inline constexpr std::array<FormatTraits, 4> kFormats = {{
 	{.format = ExeFormat::kPe, .container = Container::kPe, .isa = Isa::kX64, .machine = 0x8664},
 	{.format = ExeFormat::kElf, .container = Container::kElf, .isa = Isa::kX64, .machine = 62, .relative = 8},
+	{.format = ExeFormat::kPeArm64, .container = Container::kPe, .isa = Isa::kArm64, .machine = 0xAA64},
+	{.format = ExeFormat::kElfArm64,
+	 .container = Container::kElf,
+	 .isa = Isa::kArm64,
+	 .machine = 183,
+	 .relative = 1027},
 }};
 
 // The format with this exe_format value, if any.
