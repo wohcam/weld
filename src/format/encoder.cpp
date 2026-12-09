@@ -337,6 +337,22 @@ std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte>
 	return frame;
 }
 
+// Eight samples of 1 KiB spread over content all look random.
+bool looks_like_noise(std::span<const std::byte> content) noexcept
+{
+	constexpr std::size_t kSamples = 8;
+	constexpr std::size_t kSample = 1024;
+	if (content.size() < kSamples * kSample) {
+		return false;
+	}
+	for (std::size_t i = 0; i < kSamples; ++i) {
+		if (!looks_random(content.subspan(i * ((content.size() - kSample) / (kSamples - 1)), kSample))) {
+			return false;
+		}
+	}
+	return true;
+}
+
 std::expected<std::vector<std::byte>, Error> compress_frame(std::span<const std::byte> content,
 							    const EncodeOptions &options, std::uint64_t held,
 							    std::uint64_t &window_log)
@@ -610,7 +626,8 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 	// A frame that is no smaller than its content is replaced by the content as it is.
 	const auto code = [&](std::size_t f, const EncodeOptions &frame_options, std::uint64_t held) {
 		Frame &frame = groups[f / kSections].frames[f % kSections];
-		if (content(f).empty() || options.codec == Codec::kRaw) {
+		if (content(f).empty() || options.codec == Codec::kRaw ||
+		    (options.raw_noise && looks_like_noise(content(f)))) {
 			frame = {.codec = Codec::kRaw, .size = content(f).size()};
 			return;
 		}

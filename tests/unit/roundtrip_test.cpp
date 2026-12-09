@@ -143,6 +143,21 @@ TEST(RoundTrip, FastProfile)
 	expect_round_trip(old_data, new_data, "fast, three megabytes", 3, kFast);
 }
 
+TEST(RoundTrip, FastProfileFindsCopiesAmidNoise)
+{
+	const Bytes old_data = random_bytes(300'000, 61);
+	Bytes new_data = random_bytes(40'000, 62);
+	new_data.insert(new_data.end(), old_data.begin() + 50'000, old_data.begin() + 150'000);
+	const Bytes tail = random_bytes(40'000, 63);
+	new_data.insert(new_data.end(), tail.begin(), tail.end());
+	const auto patch = weld::diff(old_data, new_data, {.profile = weld::Profile::kFast});
+	ASSERT_TRUE(patch.has_value());
+	EXPECT_LT(patch->size(), 90'000U);
+	const auto rebuilt = weld::apply(old_data, *patch);
+	ASSERT_TRUE(rebuilt.has_value());
+	EXPECT_EQ(*rebuilt, new_data);
+}
+
 TEST(RoundTrip, ManyChunks)
 {
 	const Bytes old_data = random_bytes(3'000'000, 11, 16);

@@ -37,6 +37,8 @@ struct EncodeOptions {
 	std::uint64_t held = 0;
 	std::uint64_t chunk_size = kMinChunk;
 	std::uint64_t group_content = kGroupContent;
+	// A frame whose sampled bytes look random is stored as it is without trying the codec.
+	bool raw_noise = false;
 };
 
 // The chunks' sections before they are compressed: each kind of section of every chunk one after another, and each

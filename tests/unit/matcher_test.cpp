@@ -76,6 +76,15 @@ std::uint64_t replay(const Bytes &old_data, const Bytes &new_data, const std::ve
 	return literals.size();
 }
 
+TEST(LooksRandom, FlatHistogramsOfAtLeastAKibibyte)
+{
+	EXPECT_TRUE(weld::detail::looks_random(random_bytes(1024, 7)));
+	EXPECT_TRUE(weld::detail::looks_random(random_bytes(1 << 20, 8)));
+	EXPECT_FALSE(weld::detail::looks_random(random_bytes(1023, 9)));
+	EXPECT_FALSE(weld::detail::looks_random(random_bytes(4096, 10, 128)));
+	EXPECT_FALSE(weld::detail::looks_random(Bytes(4096)));
+}
+
 template<class Index> class Matcher : public testing::Test {};
 
 using Widths = testing::Types<std::uint32_t, std::uint64_t>;

@@ -42,6 +42,9 @@ namespace {
 // The search runs on blocks of this many new bytes, so its copies do not depend on the thread count.
 constexpr std::size_t kSearchBlock = std::size_t{256} << 10;
 
+// The fast search tests new for noise in stretches of this many bytes.
+constexpr std::size_t kNoiseBlock = std::size_t{16} << 10;
+
 // Below this much old text the suffix array's threads cost more than they save.
 constexpr std::size_t kParallelIndex = std::size_t{1} << 20;
 
@@ -224,6 +227,31 @@ DiffOptions resolved(const DiffOptions &options)
 	return out;
 }
 
+// A stretch of new whose bytes look random and that the index finds nowhere in old at a few places is left to the
+// literals unsearched: noise costs the search a probe every few bytes and yields nothing.
+template<class Index>
+bool is_noise(std::span<const std::byte> old_data, const HashIndex<Index> &index,
+	      std::span<const std::byte> part) noexcept
+{
+	constexpr std::size_t kSample = 1024;
+	constexpr std::size_t kSpots = 4;
+	constexpr std::size_t kProbes = 16;
+	constexpr std::size_t kKey = HashIndex<Index>::kKey;
+	if (part.size() < kSample || !looks_random(part.first(kSample))) {
+		return false;
+	}
+	for (std::size_t spot = 0; spot < kSpots; ++spot) {
+		const std::size_t begin = spot * (part.size() / kSpots);
+		for (std::size_t at = begin; at < begin + kProbes && at + kKey <= part.size(); ++at) {
+			const Index found = index.find(&part[at]);
+			if (found != HashIndex<Index>::kNone && std::memcmp(&old_data[found], &part[at], kKey) == 0) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 template<class Index>
 std::vector<Copy> search_hashed(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 				Workers &workers, const DiffOptions &options)
@@ -240,13 +268,25 @@ std::vector<Copy> search_hashed(std::span<const std::byte> old_data, std::span<c
 			MatchScratch scratch(std::min(kSearchBlock, new_data.size()));
 			for (std::size_t block = next++; block < blocks && !options.stop.stop_requested();
 			     block = next++) {
-				const std::size_t begin = block * kSearchBlock;
-				found[block] = match<Index>(
-					old_data, *index,
-					new_data.subspan(begin, std::min(kSearchBlock, new_data.size() - begin)),
-					&scratch);
-				for (Copy &copy : found[block]) {
-					copy.new_pos += begin;
+				const std::size_t end = std::min(new_data.size(), (block + 1) * kSearchBlock);
+				const auto noise = [&](std::size_t at) {
+					return is_noise(old_data, *index,
+							new_data.subspan(at, std::min(kNoiseBlock, end - at)));
+				};
+				for (std::size_t at = block * kSearchBlock; at < end;) {
+					std::size_t stop = at;
+					while (stop < end && !noise(stop)) {
+						stop = std::min(end, stop + kNoiseBlock);
+					}
+					if (stop > at) {
+						std::vector<Copy> part = match<Index>(
+							old_data, *index, new_data.subspan(at, stop - at), &scratch);
+						for (Copy &copy : part) {
+							copy.new_pos += at;
+						}
+						found[block].insert(found[block].end(), part.begin(), part.end());
+					}
+					at = std::min(end, stop + kNoiseBlock);
 				}
 			}
 		});
@@ -435,7 +475,8 @@ std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byt
 									   .memory_budget = options.memory_budget,
 									   .held = old_data.size() + new_data.size(),
 									   .chunk_size = chunk_size,
-									   .group_content = layout.group_content},
+									   .group_content = layout.group_content,
+									   .raw_noise = true},
 									  nullptr, &workers);
 	if (!patch) {
 		return patch;

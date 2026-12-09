@@ -6,6 +6,7 @@
 import std;
 #else
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +59,27 @@ inline std::size_t common_prefix(std::span<const std::byte> a, std::span<const s
 		++i;
 	}
 	return i;
+}
+
+// Whether bytes look random: at least 1 KiB whose byte histogram is about as flat as random bytes', a chi-square below
+// 400 over 255 degrees of freedom.
+inline bool looks_random(std::span<const std::byte> bytes) noexcept
+{
+	constexpr std::uint64_t kLeast = 1024;
+	constexpr std::uint64_t kChiSquare = 400;
+	if (bytes.size() < kLeast) {
+		return false;
+	}
+	std::array<std::uint32_t, 256> counts{};
+	for (const std::byte b : bytes) {
+		++counts[std::to_integer<std::size_t>(b)];
+	}
+	std::uint64_t squares = 0;
+	for (const std::uint32_t count : counts) {
+		squares += std::uint64_t{count} * count;
+	}
+	const std::uint64_t n = bytes.size();
+	return squares * counts.size() <= n * (n + kChiSquare);
 }
 
 } // namespace weld::detail
