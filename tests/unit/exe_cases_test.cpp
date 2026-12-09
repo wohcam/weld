@@ -44,17 +44,29 @@ struct Case {
 std::vector<Case> cases()
 {
 	using Kind = std::pair<const char *, const char *>;
-	const Kind kinds[] = {{"pe", ".exe"},          {"elf-pie", ".elf"},       {"elf-exec", ".elf"},
-			      {"arm64-pe", ".exe"},    {"arm64-elf-pie", ".elf"}, {"arm64-elf-exec", ".elf"},
-			      {"macho", ".macho"},     {"arm64-macho", ".macho"}, {"arm64-macho-chained", ".macho"},
-			      {"universal", ".macho"}, {"x86-pe", ".exe"},        {"x86-elf-pie", ".elf"},
-			      {"x86-elf-exec", ".elf"}};
+	const Kind kinds[] = {{"pe", ".exe"},
+			      {"elf-pie", ".elf"},
+			      {"elf-exec", ".elf"},
+			      {"arm64-pe", ".exe"},
+			      {"arm64-elf-pie", ".elf"},
+			      {"arm64-elf-exec", ".elf"},
+			      {"macho", ".macho"},
+			      {"arm64-macho", ".macho"},
+			      {"arm64-macho-chained", ".macho"},
+			      {"universal", ".macho"},
+			      {"x86-pe", ".exe"},
+			      {"x86-elf-pie", ".elf"},
+			      {"x86-elf-exec", ".elf"},
+			      {"arm-elf-pie", ".elf"},
+			      {"arm-elf-exec", ".elf"},
+			      {"riscv64-elf-pie", ".elf"},
+			      {"riscv64-elf-exec", ".elf"}};
 	std::vector<Case> out;
 	for (const auto &[kind, suffix] : kinds) {
-		// The ARM64 programs and the x86 PE file are small enough that their general patch codes inserted
-		// functions as well.
+		// The ARM64 programs, the x86 PE file and the fixed-address ARM file are small enough that their general
+		// patch codes inserted functions as well.
 		const std::string_view k = kind;
-		const bool small = k.starts_with("arm64") || k == "universal" || k == "x86-pe";
+		const bool small = k.starts_with("arm64") || k == "universal" || k == "x86-pe" || k == "arm-elf-exec";
 		for (const char *edit : {"shifted", "inserted", "removed", "edited", "moved", "mixed"}) {
 			const std::string_view name = edit;
 			out.push_back(

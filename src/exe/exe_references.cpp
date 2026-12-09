@@ -3,6 +3,8 @@
 #include "core/parallel.hpp"
 #include "exe/arm64.hpp"
 #include "exe/exe_image.hpp"
+#include "exe/riscv.hpp"
+#include "exe/thumb.hpp"
 #include "exe/x86_decode.hpp"
 
 #if !WELD_IMPORT_STD
@@ -45,13 +47,23 @@ constexpr std::uint64_t kMeet = 256;
 // A view of items read through the window ends before a gap of more bytes than this between them, which take longer
 // to read than another view.
 constexpr std::uint64_t kGap = std::uint64_t{64} << 10;
-// An ARM64 low-12 instruction pairs with an ADRP at most this many instructions before it.
+// An ARM64 low-12 instruction pairs with an ADRP at most this many instructions before it, and a RISC-V one with an
+// AUIPC at most as many bytes before it; an ARM ADD of the PC with an LDR (literal) at most kLiteralReach bytes before.
 constexpr std::uint64_t kPairWindow = 64;
 constexpr std::uint64_t kPairReach = kPairWindow * 4;
+constexpr std::uint64_t kLiteralReach = 64;
+// Thumb-2 and RISC-V code is read in blocks of this many bytes from each code section's start, each from its own
+// start: their instructions have 2 or 4 bytes, and a block cannot know where the one before it ended.
+constexpr std::uint64_t kBlock = std::uint64_t{16} << 10;
 
 std::int64_t sign_extend32(std::uint64_t v) noexcept
 {
 	return static_cast<std::int32_t>(static_cast<std::uint32_t>(v));
+}
+
+std::int64_t sign_extend31(std::uint64_t v) noexcept
+{
+	return static_cast<std::int64_t>((v & 0x3FFFFFFFU) - (v & 0x40000000U));
 }
 
 template<bool Mode32> Instruction decode_fast(const std::byte *code) noexcept
@@ -776,6 +788,271 @@ public:
 		return true;
 	}
 
+	// The two words of each ARM .ARM.exidx entry: the function, and the unwind table entry when the second word is
+	// neither 1 nor an inline entry (bit 31 set).
+	void arm_exidx()
+	{
+		const Range x = image_.exidx;
+		each_strided(static_cast<std::size_t>(x.size / 8), x.offset, 8, 8,
+			     [&](auto &src, std::size_t from, std::size_t to, Batch &out, TakenSlice &taken) {
+				     for (std::size_t i = from; i < to; ++i) {
+					     const std::uint64_t entry = x.offset + (std::uint64_t{8} * i);
+					     prel31(src, out, taken, entry);
+					     const std::uint64_t second = src.le(entry + 4, 4);
+					     if (second != 1 && (second & 0x80000000U) == 0) {
+						     prel31(src, out, taken, entry + 4);
+					     }
+				     }
+			     });
+	}
+
+	// Each code section of Thumb-2 or RISC-V code in blocks of kBlock bytes, which block(src, section, from, until,
+	// out, taken) reads, finding fields only inside [from, until).
+	template<class Block> bool code_blocks(const Block &block)
+	{
+		for (const Section &s : image_.sections) {
+			if (!s.code || s.size < 4) {
+				continue;
+			}
+			const std::uint64_t end = s.offset + s.size;
+			for (std::uint64_t pos = s.offset; pos < end;) {
+				const FileView view = file_.view(pos, end - pos);
+				std::uint64_t stop = pos;
+				while (stop < end && std::min(end, stop + kBlock) <= view.end() &&
+				       view.begin() <= pos) {
+					stop = std::min(end, stop + kBlock);
+				}
+				if (stop == pos) {
+					const std::uint64_t next = std::min(end, pos + kBlock);
+					Batch out(found_);
+					TakenSlice taken(taken_, false);
+					block(file_, s, pos, next, out, taken);
+					out.flush();
+					if (file_.failed()) {
+						return false;
+					}
+					pos = next;
+					continue;
+				}
+				const std::uint64_t blocks = (stop - pos + kBlock - 1) / kBlock;
+				const auto pieces =
+					static_cast<std::size_t>(std::min<std::uint64_t>(pieces_wanted(), blocks));
+				std::array<std::uint64_t, kMaxPieces + 1> cuts{};
+				for (std::size_t k = 0; k < pieces; ++k) {
+					cuts[k] = pos + (blocks * k / pieces * kBlock);
+				}
+				cuts[pieces] = stop;
+				run(
+					pieces,
+					[&](std::size_t k, Batch &out) {
+						TakenSlice taken(taken_, workers_ != nullptr, cuts[k], cuts[k + 1]);
+						for (std::uint64_t b = cuts[k]; b < cuts[k + 1]; b += kBlock) {
+							block(view, s, b, std::min(cuts[k + 1], b + kBlock), out,
+							      taken);
+						}
+					},
+					[&] {
+						if (stop < end) {
+							read_ahead(stop, end - stop);
+						}
+					});
+				if (file_.failed()) {
+					return false;
+				}
+				pos = stop;
+			}
+		}
+		return true;
+	}
+
+	// The halfwords of a Thumb-2 block from from: a halfword whose top 5 bits are 11101, 11110 or 11111 starts an
+	// instruction of 4 bytes, which must end in the block. A BL, B.W, BLX or B<c>.W is a field. An ADD of the PC to a
+	// register that an LDR (literal) loaded at most kLiteralReach bytes before makes the literal, when it lies in the
+	// block, a field whose anchor is the ADD's address plus 4.
+	template<class Src>
+	void thumb_block(Src &src, const Section &s, std::uint64_t from, std::uint64_t until, Batch &out,
+			 TakenSlice &taken)
+	{
+		struct Loaded {
+			std::uint64_t at = 0;
+			std::uint64_t literal = 0;
+		};
+		std::array<Loaded, 16> loaded{};
+		std::uint32_t live = 0;
+		const auto load = [&](unsigned r, std::uint64_t at, std::uint64_t literal) {
+			loaded.at(r) = {.at = at, .literal = literal};
+			live |= std::uint32_t{1} << r;
+		};
+		for (std::uint64_t o = from; o + 2 <= until;) {
+			const auto half = static_cast<std::uint32_t>(src.le(o, 2));
+			const std::uint64_t address = s.address + (o - s.offset);
+			// A literal's place from the address of its LDR, Align(PC, 4) plus the offset, as a file offset.
+			const auto literal_at = [&](std::int64_t offset) {
+				return o + ((((address + 4) & ~std::uint64_t{3}) + static_cast<std::uint64_t>(offset)) -
+					    address);
+			};
+			if (!thumb::is_wide(half)) {
+				if ((half & 0xF800U) == 0x4800U) {
+					load((half >> 8U) & 7U, o, literal_at((half & 0xFFU) * 4));
+				} else if ((half & 0xFF78U) == 0x4478U) {
+					const unsigned r = (half & 7U) | ((half >> 4U) & 8U);
+					const Loaded &l = loaded.at(r);
+					if ((live & (std::uint32_t{1} << r)) != 0 && o - l.at <= kLiteralReach &&
+					    l.literal >= from && l.literal <= until && until - l.literal >= 4) {
+						const std::uint64_t value = src.le(l.literal, 4);
+						const std::uint64_t anchor = address + 4;
+						const std::uint64_t target =
+							anchor + static_cast<std::uint64_t>(sign_extend32(value));
+						if (is_target(image_, target)) {
+							keep(out, taken,
+							     {.location = l.literal,
+							      .target = target,
+							      .bias = anchor,
+							      .value = value,
+							      .kind = Kind::kArmLiteral});
+						}
+					}
+					live &= ~(std::uint32_t{1} << r);
+				}
+				o += 2;
+				continue;
+			}
+			if (until - o < 4) {
+				break;
+			}
+			const auto w = static_cast<std::uint32_t>(src.le(o, 4));
+			if ((w & 0xFF7FU) == 0xF85FU) {
+				const std::int64_t offset = (w >> 16U) & 0xFFFU;
+				load(w >> 28U, o, literal_at((w & 0x80U) != 0 ? offset : -offset));
+			}
+			Kind kind = Kind::kThumb24;
+			if (thumb::is_branch24(w)) {
+				kind = Kind::kThumb24;
+			} else if (thumb::is_blx(w)) {
+				kind = Kind::kThumbBlx;
+			} else if (thumb::is_branch20(w)) {
+				kind = Kind::kThumb20;
+			} else {
+				o += 4;
+				continue;
+			}
+			const std::uint64_t target = thumb::target_of(kind, w, address);
+			if (code_target(target)) {
+				keep(out, taken,
+				     {.location = o, .target = target, .value = w, .kind = kind, .pc_relative = true});
+			}
+			o += 4;
+		}
+	}
+
+	// The parcels of a RISC-V block from from: a parcel whose low 2 bits are 3 starts an instruction of 4 bytes, which
+	// must end in the block. JAL and the conditional branches are fields. A register holds an AUIPC's upper address
+	// from the AUIPC that writes it until an instruction writes it again, a jump ends every one, or it is kPairReach
+	// bytes old; an I-type or S-type instruction of the kinds above based on such a register names the upper address
+	// plus its offset, and is a field, and so is the AUIPC, with the first such instruction's target.
+	template<class Src>
+	void riscv_block(Src &src, const Section &s, std::uint64_t from, std::uint64_t until, Batch &out,
+			 TakenSlice &taken)
+	{
+		struct Held {
+			std::uint64_t at = 0;
+			std::uint64_t upper = 0;
+			std::uint32_t word = 0;
+			bool kept = false;
+		};
+		std::array<Held, 32> held{};
+		std::uint32_t live = 0;
+		const auto forget = [&](unsigned r) {
+			live &= ~(std::uint32_t{1} << r);
+		};
+		for (std::uint64_t o = from; o + 2 <= until;) {
+			const auto parcel = static_cast<std::uint32_t>(src.le(o, 2));
+			if (!riscv::is_wide(parcel)) {
+				// A compressed instruction's destination: rd' in bits 2 to 4 for quadrant 0, rd' in bits 7 to 9
+				// for quadrant 1's arithmetic, rd in bits 7 to 11 otherwise; C.J, C.JR and C.JALR jump.
+				const unsigned quadrant = parcel & 3U;
+				const unsigned op = parcel >> 13U;
+				if (quadrant == 0) {
+					forget(8 + ((parcel >> 2U) & 7U));
+				} else if (quadrant == 1 && op == 4) {
+					forget(8 + ((parcel >> 7U) & 7U));
+				} else {
+					forget((parcel >> 7U) & 31U);
+				}
+				if ((quadrant == 1 && op == 5) || (quadrant == 2 && op == 4 && (parcel & 0x7CU) == 0)) {
+					live = 0;
+				}
+				o += 2;
+				continue;
+			}
+			if (until - o < 4) {
+				break;
+			}
+			const auto w = static_cast<std::uint32_t>(src.le(o, 4));
+			const std::uint64_t address = s.address + (o - s.offset);
+			const auto field = [&](Kind kind) {
+				const std::uint64_t target = riscv::target_of(kind, w, address);
+				if (code_target(target)) {
+					keep(out, taken,
+					     {.location = o,
+					      .target = target,
+					      .value = w,
+					      .kind = kind,
+					      .pc_relative = true});
+				}
+			};
+			if (riscv::is_jal(w)) {
+				field(Kind::kRvJal);
+				live = 0;
+			} else if (riscv::is_branch(w)) {
+				field(Kind::kRvBranch);
+			} else if (riscv::is_auipc(w)) {
+				const unsigned r = riscv::rd(w);
+				if (r != 0) {
+					held.at(r) = {.at = o,
+						      .upper = riscv::target_of(Kind::kRvAuipc, w, address),
+						      .word = w};
+					live |= std::uint32_t{1} << r;
+				}
+			} else if (riscv::is_low_i(w) || riscv::is_low_s(w)) {
+				const Kind kind = riscv::is_low_i(w) ? Kind::kRvLowI : Kind::kRvLowS;
+				const unsigned base = riscv::rs1(w);
+				Held &h = held.at(base);
+				if ((live & (std::uint32_t{1} << base)) != 0 && o - h.at <= kPairReach) {
+					const std::uint64_t target = h.upper + riscv::target_of(kind, w, 0);
+					if (code_target(target)) {
+						if (!h.kept) {
+							keep(out, taken,
+							     {.location = h.at,
+							      .target = target,
+							      .value = h.word,
+							      .kind = Kind::kRvAuipc,
+							      .pc_relative = true});
+						}
+						keep(out, taken,
+						     {.location = o,
+						      .target = target,
+						      .value = w,
+						      .kind = kind,
+						      .pc_relative = true,
+						      .pair = static_cast<std::int16_t>(
+							      -static_cast<std::int64_t>((o - h.at) / 2))});
+						h.kept = true;
+					}
+				}
+				if (kind == Kind::kRvLowI) {
+					forget(riscv::rd(w));
+					if (riscv::opcode(w) == 0x67U) {
+						live = 0;
+					}
+				}
+			} else if (riscv::opcode(w) != 0x23U && riscv::opcode(w) != 0x27U) {
+				forget(riscv::rd(w));
+			}
+			o += 4;
+		}
+	}
+
 	// Mach-O: the rebased pointers, of the rebase opcodes and of the chains of fixups, the symbols' values and
 	// __unwind_info, whose offsets count from the header's address.
 	bool macho_tables()
@@ -1363,6 +1640,26 @@ private:
 		}
 	}
 
+	// An ARM prel31 word: its low 31 bits, sign-extended, from its own address; bit 31 stays as it is.
+	template<class Src> void prel31(Src &src, Batch &out, TakenSlice &taken, std::uint64_t location)
+	{
+		const std::optional<std::uint64_t> address = to_address(image_, location);
+		if (!address || !fits(location, 4)) {
+			return;
+		}
+		const std::uint64_t value = src.le(location, 4);
+		const std::uint64_t target = *address + static_cast<std::uint64_t>(sign_extend31(value));
+		if (is_target(image_, target)) {
+			keep(out, taken,
+			     {.location = location,
+			      .target = target,
+			      .value = value,
+			      .kind = Kind::kPrel31,
+			      .pc_relative = true,
+			      .bits = 31});
+		}
+	}
+
 	// A pc-relative sdata4 field: target = its own address + value.
 	template<class Src>
 	void pc_relative_at(Src &src, Batch &out, TakenSlice &taken, std::uint64_t location,
@@ -1891,6 +2188,7 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 			return false;
 		}
 		finder.elf_tables();
+		finder.arm_exidx();
 		break;
 	}
 	switch (isa_of(image.format)) {
@@ -1901,6 +2199,20 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 		break;
 	case Isa::kX86:
 		if (!finder.code<true>()) {
+			return false;
+		}
+		break;
+	case Isa::kArm:
+		if (!finder.code_blocks(
+			    [&](auto &src, const Section &s, std::uint64_t from, std::uint64_t until, Batch &out,
+				TakenSlice &bits) { finder.thumb_block(src, s, from, until, out, bits); })) {
+			return false;
+		}
+		break;
+	case Isa::kRiscV64:
+		if (!finder.code_blocks(
+			    [&](auto &src, const Section &s, std::uint64_t from, std::uint64_t until, Batch &out,
+				TakenSlice &bits) { finder.riscv_block(src, s, from, until, out, bits); })) {
 			return false;
 		}
 		break;

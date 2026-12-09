@@ -6,6 +6,8 @@
 #include "exe/arm64.hpp"
 #include "exe/exe_image.hpp"
 #include "exe/exe_references.hpp"
+#include "exe/riscv.hpp"
+#include "exe/thumb.hpp"
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
@@ -38,6 +40,24 @@ std::uint64_t sign_extend32(std::uint64_t v) noexcept
 	return static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(v)));
 }
 
+std::uint64_t sign_extend31(std::uint64_t v) noexcept
+{
+	return (v & 0x3FFFFFFFU) - (v & 0x40000000U);
+}
+
+// An instruction field's word with its immediate coding target, for an instruction at address, or for a RISC-V
+// AUIPC and its low instructions at the AUIPC's address.
+std::optional<std::uint32_t> recode(Kind kind, std::uint32_t w, std::uint64_t address, std::uint64_t target) noexcept
+{
+	if (is_riscv(kind)) {
+		return riscv::recode(kind, w, address, target);
+	}
+	if (is_thumb(kind)) {
+		return thumb::recode(kind, w, address, target);
+	}
+	return arm64::recode(kind, w, address, target);
+}
+
 // to_address(image, place), trying first section, the section that held the previous place, and setting it to the one
 // that holds this place when no two sections share file bytes.
 std::optional<std::uint64_t> address_near(const Image &image, std::uint64_t place, const Section *&section) noexcept
@@ -57,13 +77,54 @@ struct Vote {
 	auto operator<=>(const Vote &) const = default;
 };
 
-// The new target an ARM64 instruction field of old names through new's instruction at the same place in a copy,
-// when new has one of its kind there; a low-12 instruction names it with new's ADRP at its pair's place.
+// The new target a RISC-V instruction field of old names through new's instruction at the same place in a copy,
+// as new_instruction_target.
+std::optional<std::uint64_t> new_riscv_target(const Image &new_image, std::span<const std::byte> new_file,
+					      const Reference &r, const Copy &c, std::uint64_t at,
+					      const Section *&section) noexcept
+{
+	const auto w = static_cast<std::uint32_t>(load_le(new_file, at, 4));
+	if (r.kind == Kind::kRvAuipc || !riscv::matches(r.kind, w)) {
+		return std::nullopt;
+	}
+	if (r.kind == Kind::kRvJal || r.kind == Kind::kRvBranch) {
+		const std::optional<std::uint64_t> address = address_near(new_image, at, section);
+		return address ? std::optional(riscv::target_of(r.kind, w, *address)) : std::nullopt;
+	}
+	const std::uint64_t back = std::uint64_t{2} * static_cast<std::uint64_t>(-std::int64_t{r.pair});
+	if (back > r.location - c.old_pos) {
+		return std::nullopt;
+	}
+	const auto auipc = static_cast<std::uint32_t>(load_le(new_file, at - back, 4));
+	if (!riscv::is_auipc(auipc) || riscv::rd(auipc) != riscv::rs1(w)) {
+		return std::nullopt;
+	}
+	const Section *auipc_section = section;
+	const std::optional<std::uint64_t> address = address_near(new_image, at - back, auipc_section);
+	if (!address) {
+		return std::nullopt;
+	}
+	return riscv::target_of(Kind::kRvAuipc, auipc, *address) + riscv::target_of(r.kind, w, 0);
+}
+
+// The new target an instruction field of old names through new's instruction at the same place in a copy, when new
+// has one of its kind there; an ARM64 low-12 instruction names it with new's ADRP at its pair's place, and a RISC-V
+// one with new's AUIPC.
 std::optional<std::uint64_t> new_instruction_target(const Image &new_image, std::span<const std::byte> new_file,
 						    const Reference &r, const Copy &c, std::uint64_t at,
 						    const Section *&section) noexcept
 {
 	const auto w = static_cast<std::uint32_t>(load_le(new_file, at, 4));
+	if (is_riscv(r.kind)) {
+		return new_riscv_target(new_image, new_file, r, c, at, section);
+	}
+	if (is_thumb(r.kind)) {
+		if (!thumb::matches(r.kind, w)) {
+			return std::nullopt;
+		}
+		const std::optional<std::uint64_t> address = address_near(new_image, at, section);
+		return address ? std::optional(thumb::target_of(r.kind, w, *address)) : std::nullopt;
+	}
 	if (r.kind == Kind::kAdrp || !arm64::matches(r.kind, w)) {
 		return std::nullopt;
 	}
@@ -128,7 +189,9 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 				}
 				value &= (std::uint64_t{1} << r->bits) - 1;
 			}
-			if (r->pc_relative || r->kind == Kind::kEhHdr) {
+			if (r->kind == Kind::kPrel31) {
+				value = sign_extend31(value);
+			} else if (r->pc_relative || r->kind == Kind::kEhHdr) {
 				value = sign_extend32(value);
 			}
 			if (r->pc_relative) {
@@ -137,7 +200,8 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 					continue;
 				}
 				anchor = *address + r->pc_offset;
-			} else if (r->kind == Kind::kEhHdr || r->kind == Kind::kUnwind24) {
+			} else if (r->kind == Kind::kEhHdr || r->kind == Kind::kUnwind24 ||
+				   r->kind == Kind::kArmLiteral) {
 				continue;
 			} else if ((r->kind == Kind::kAbs64 || r->kind == Kind::kAbs32) && pe) {
 				anchor = std::uint64_t{0} - new_image.base;
@@ -549,10 +613,15 @@ void rewrite_batch(const Image &old_image, std::span<const Block> map, const Map
 				if (!at) {
 					continue;
 				}
-				address = project_near(map, *at, block);
+				// A RISC-V low instruction is coded from its AUIPC's address.
+				const std::uint64_t back =
+					r.kind == Kind::kRvLowI || r.kind == Kind::kRvLowS
+						? std::uint64_t{2} * static_cast<std::uint64_t>(-std::int64_t{r.pair})
+						: 0;
+				address = project_near(map, *at - back, block);
 			}
-			const std::optional<std::uint32_t> word = arm64::recode(
-				r.kind, static_cast<std::uint32_t>(r.value), address, index.project(r.target));
+			const std::optional<std::uint32_t> word =
+				recode(r.kind, static_cast<std::uint32_t>(r.value), address, index.project(r.target));
 			if (word && *word != r.value) {
 				changed[count++] = {.place = r.location << 1U, .value = *word};
 			}
@@ -565,19 +634,25 @@ void rewrite_batch(const Image &old_image, std::span<const Block> map, const Map
 				continue;
 			}
 			anchor = project_near(map, *at, block) + r.pc_offset;
-		} else if (r.kind == Kind::kEhHdr || r.kind == Kind::kUnwind24) {
+		} else if (r.kind == Kind::kEhHdr || r.kind == Kind::kUnwind24 || r.kind == Kind::kArmLiteral) {
 			anchor = index.project(r.bias);
 		}
 		const std::uint64_t target = index.project(r.target);
 		std::uint64_t value = r.negated ? anchor - target : target - anchor;
-		if (r.bits != 0) {
+		if (r.kind == Kind::kPrel31) {
+			const auto offset = static_cast<std::int64_t>(value);
+			if (offset < -(std::int64_t{1} << 30) || offset >= (std::int64_t{1} << 30)) {
+				continue;
+			}
+			value = (value & 0x7FFFFFFFU) | (r.value & 0x80000000U);
+		} else if (r.bits != 0) {
 			const std::uint64_t mask = (std::uint64_t{1} << r.bits) - 1;
 			if (value > mask) {
 				continue;
 			}
 			value |= r.value & ~mask;
 		} else if (r.width == 4) {
-			const bool is_signed = r.pc_relative || r.kind == Kind::kEhHdr;
+			const bool is_signed = r.pc_relative || r.kind == Kind::kEhHdr || r.kind == Kind::kArmLiteral;
 			const auto as_signed = static_cast<std::int64_t>(value);
 			const bool fits = is_signed ? as_signed >= std::numeric_limits<std::int32_t>::min() &&
 							      as_signed <= std::numeric_limits<std::int32_t>::max()

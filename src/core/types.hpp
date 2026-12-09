@@ -32,7 +32,8 @@ using Release = void (*)(std::span<const std::byte> done) noexcept;
 // What holds an executable's code and tables.
 enum class Container : std::uint8_t { kPe, kElf, kMachO };
 // The instruction set of an executable's code.
-enum class Isa : std::uint8_t { kX64, kArm64, kX86 };
+// ARM code is read as Thumb-2.
+enum class Isa : std::uint8_t { kX64, kArm64, kX86, kArm, kRiscV64 };
 
 // The values are the patch header's exe_format.
 enum class ExeFormat : std::uint8_t {
@@ -44,6 +45,8 @@ enum class ExeFormat : std::uint8_t {
 	kMachO = 6,
 	kPeX86 = 7,
 	kElfX86 = 8,
+	kElfArm = 9,
+	kElfRiscV64 = 10,
 };
 
 // Each exe_format names one container and one instruction set, which the file states as machine: PE Machine, ELF
@@ -58,7 +61,7 @@ struct FormatTraits {
 	std::uint8_t pointer = 8;
 };
 
-inline constexpr std::array<FormatTraits, 8> kFormats = {{
+inline constexpr std::array<FormatTraits, 10> kFormats = {{
 	{.format = ExeFormat::kPe, .container = Container::kPe, .isa = Isa::kX64, .machine = 0x8664},
 	{.format = ExeFormat::kElf, .container = Container::kElf, .isa = Isa::kX64, .machine = 62, .relative = 8},
 	{.format = ExeFormat::kPeArm64, .container = Container::kPe, .isa = Isa::kArm64, .machine = 0xAA64},
@@ -76,6 +79,17 @@ inline constexpr std::array<FormatTraits, 8> kFormats = {{
 	 .machine = 3,
 	 .relative = 8,
 	 .pointer = 4},
+	{.format = ExeFormat::kElfArm,
+	 .container = Container::kElf,
+	 .isa = Isa::kArm,
+	 .machine = 40,
+	 .relative = 23,
+	 .pointer = 4},
+	{.format = ExeFormat::kElfRiscV64,
+	 .container = Container::kElf,
+	 .isa = Isa::kRiscV64,
+	 .machine = 243,
+	 .relative = 3},
 }};
 
 // The format with this exe_format value, if any.

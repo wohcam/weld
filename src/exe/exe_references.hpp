@@ -37,6 +37,10 @@ enum class Kind : std::uint8_t {
 	kSymbol,
 	kChained,
 	kUnwind24,
+	// ARM: an .ARM.exidx word whose low 31 bits hold a signed offset from its own address, and a word of a literal pool
+	// that an LDR (literal) loads and an ADD then adds the PC to, anchored at that PC.
+	kPrel31,
+	kArmLiteral,
 	// ARM64 instructions, whose immediate holds the target: B and BL; B.cond, CBZ, CBNZ and LDR (literal); TBZ and
 	// TBNZ; ADR; ADRP; and the ADD (immediate) and the load or store (unsigned offset) that take the low 12 bits of
 	// the target from an ADRP.
@@ -47,24 +51,52 @@ enum class Kind : std::uint8_t {
 	kAdrp,
 	kAddLow12,
 	kLoadLow12,
+	// Thumb-2 instructions of 4 bytes: BL and B.W; BLX; B<c>.W.
+	kThumb24,
+	kThumbBlx,
+	kThumb20,
+	// RISC-V instructions of 4 bytes: JAL; the conditional branches; AUIPC; and the I-type (ADDI, JALR, loads) and
+	// S-type (stores) instructions that add the low 12 bits of the target to an AUIPC's register.
+	kRvJal,
+	kRvBranch,
+	kRvAuipc,
+	kRvLowI,
+	kRvLowS,
 };
 
-inline constexpr std::array<std::string_view, 21> kKindNames = {
-	"rel32",  "rip32",   "abs32",    "abs64", "pdata", "unwind", "rela", "ehhdr", "ehframe", "data64", "data32",
-	"symbol", "chained", "unwind24", "b26",   "b19",   "b14",    "adr",  "adrp",  "add12",   "ldst12"};
+inline constexpr std::array<std::string_view, 31> kKindNames = {
+	"rel32",  "rip32",   "abs32",    "abs64",  "pdata",   "unwind", "rela",  "ehhdr", "ehframe", "data64", "data32",
+	"symbol", "chained", "unwind24", "prel31", "literal", "b26",    "b19",   "b14",   "adr",     "adrp",   "add12",
+	"ldst12", "t24",     "blx",      "t20",    "jal",     "bcc",    "auipc", "lo12i", "lo12s"};
 
-// Whether a field is an ARM64 instruction, whose value is the whole instruction.
+// Whether a field is an instruction, whose value is the whole instruction: of ARM64, Thumb-2 or RISC-V.
 constexpr bool is_instruction(Kind kind) noexcept
 {
 	return kind >= Kind::kBranch26;
 }
 
+constexpr bool is_arm64(Kind kind) noexcept
+{
+	return kind >= Kind::kBranch26 && kind <= Kind::kLoadLow12;
+}
+
+constexpr bool is_thumb(Kind kind) noexcept
+{
+	return kind >= Kind::kThumb24 && kind <= Kind::kThumb20;
+}
+
+constexpr bool is_riscv(Kind kind) noexcept
+{
+	return kind >= Kind::kRvJal;
+}
+
 // A field whose value is sign * (target - anchor), little-endian, width bytes at location, modulo 2^64. The anchor
 // is the field's own address plus pc_offset when pc_relative is set, otherwise bias: 0, minus the PE ImageBase, the
-// address of .eh_frame_hdr or of a Mach-O header, or the first function of an __unwind_info page. When bits is not 0,
-// only the field's low bits bits hold the value, the others staying as they are. An ARM64 instruction field holds the
-// instruction, its immediate coding the target as its kind says; pair is the distance in instructions from a low-12
-// field to its ADRP, and for a symbol a check of its entry.
+// address of .eh_frame_hdr or of a Mach-O header, the first function of an __unwind_info page, or the PC an ARM
+// literal is added to. When bits is not 0, only the field's low bits bits hold the value, the others staying as they
+// are. An instruction field holds the instruction, its immediate coding the target as its kind says; pair is the
+// distance from a low-12 field to its ADRP in instructions or to its AUIPC in 2-byte parcels, and for a symbol a check
+// of its entry.
 struct Reference {
 	std::uint64_t location = 0;
 	std::uint64_t target = 0;

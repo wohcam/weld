@@ -101,6 +101,8 @@ struct Image {
 	Range unwind_info;
 	// PE RUNTIME_FUNCTION entries, 12 bytes each.
 	Range pdata;
+	// ARM .ARM.exidx entries, 8 bytes each.
+	Range exidx;
 	// The PE base relocation directory when it is used; size 0 otherwise.
 	Range base_relocations;
 	Range eh_frame;

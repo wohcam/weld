@@ -436,6 +436,12 @@ PatchInfo patch_info(const Header &header) noexcept
 		case Isa::kX86:
 			info.instruction_set = InstructionSet::kX86;
 			break;
+		case Isa::kArm:
+			info.instruction_set = InstructionSet::kArm;
+			break;
+		case Isa::kRiscV64:
+			info.instruction_set = InstructionSet::kRiscV64;
+			break;
 		}
 		info.map_blocks = header.exe.map_blocks;
 		info.changed_fields = header.exe.overlay_fields;

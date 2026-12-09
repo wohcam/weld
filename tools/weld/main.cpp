@@ -109,6 +109,10 @@ std::string_view instruction_set_name(weld::InstructionSet set)
 		return "ARM64";
 	case weld::InstructionSet::kX86:
 		return "x86";
+	case weld::InstructionSet::kArm:
+		return "ARM (Thumb-2)";
+	case weld::InstructionSet::kRiscV64:
+		return "RISC-V 64";
 	case weld::InstructionSet::kNone:
 		break;
 	}

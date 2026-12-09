@@ -1,7 +1,8 @@
 """Builds the executables in exe/: one small C program as a PE32+ file, an ELF64 PIE, a fixed-address ELF64 file and
 a Mach-O file for x86-64 and for ARM64, an ARM64 Mach-O file with chained fixups, a Universal file of both Mach-O
-files, and a PE32 file, an ELF32 PIE and a fixed-address ELF32 file for x86, each with edited versions, for the
-round-trip tests of executable-aware patches.
+files, a PE32 file, an ELF32 PIE and a fixed-address ELF32 file for x86, an ELF32 PIE and a fixed-address ELF32 file
+of Thumb-2 code for ARM, and an ELF64 PIE and a fixed-address ELF64 file for RISC-V 64, each with edited versions, for
+the round-trip tests of executable-aware patches.
 
 usage: make_exe_cases.py <clang>
 clang must have lld beside it (Visual Studio's or LLVM's). Run with Python 3.12 or newer.
@@ -76,12 +77,14 @@ def build(clang, source, kind, path, work):
     common = ["-O2", "-fno-stack-protector", "-ffreestanding", "-fno-builtin", "-funwind-tables", "-w", "-fuse-ld=lld",
               "-nostdlib"]
     isa, _, rest = kind.partition("-")
-    isa, kind = (isa, rest) if isa in ("arm64", "x86") else ("x86_64", kind)
+    isa, kind = (isa, rest) if isa in ("arm64", "x86", "arm", "riscv64") else ("x86_64", kind)
     linux, windows = {"x86_64": ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"),
                       "arm64": ("aarch64-unknown-linux-gnu", "aarch64-pc-windows-msvc"),
-                      "x86": ("i686-unknown-linux-gnu", "i686-pc-windows-msvc")}[isa]
+                      "x86": ("i686-unknown-linux-gnu", "i686-pc-windows-msvc"),
+                      "arm": ("armv7a-unknown-linux-gnueabihf", None),
+                      "riscv64": ("riscv64-unknown-linux-gnu", None)}[isa]
     arm64 = isa == "arm64"
-    elf = [f"--target={linux}", *common]
+    elf = [f"--target={linux}", *(["-mthumb"] if isa == "arm" else []), *common]
     args = {
         "pe": [f"--target={windows}", *common,
                "-Wl,/entry:start,/subsystem:console,/dynamicbase,/nodefaultlib,/Brepro"],
@@ -131,7 +134,8 @@ def main():
         for kind, suffix in (("pe", ".exe"), ("elf-pie", ".elf"), ("elf-exec", ".elf"), ("arm64-pe", ".exe"),
                              ("arm64-elf-pie", ".elf"), ("arm64-elf-exec", ".elf"), ("macho", ".macho"),
                              ("arm64-macho", ".macho"), ("arm64-macho-chained", ".macho"), ("x86-pe", ".exe"),
-                             ("x86-elf-pie", ".elf"), ("x86-elf-exec", ".elf")):
+                             ("x86-elf-pie", ".elf"), ("x86-elf-exec", ".elf"), ("arm-elf-pie", ".elf"),
+                             ("arm-elf-exec", ".elf"), ("riscv64-elf-pie", ".elf"), ("riscv64-elf-exec", ".elf")):
             for name, edit in edits.items():
                 build(clang, program(**edit), kind, OUT / f"{kind}-{name}{suffix}", work)
         build(clang, program(ids=base), "elf-pie-separate", OUT / "elf-pie-separate-code.elf", work)

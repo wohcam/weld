@@ -59,7 +59,7 @@ chunk_entry = control_length runs_length others_length literals_length chunk_has
 | `control_size` | uleb | No chunk has more `control` bytes than this |
 | `group_size` | uleb | No group's four streams hold more bytes than this together |
 | `exe_rules` | uleb | 1: the rules the new file is produced with (appendix "Executable rules 1") |
-| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file; 5: a 64-bit Mach-O ARM64 file; 6: a 64-bit Mach-O x86-64 file; 7: a PE32 x86 image; 8: an ELF32 x86 file |
+| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file; 5: a 64-bit Mach-O ARM64 file; 6: a 64-bit Mach-O x86-64 file; 7: a PE32 x86 image; 8: an ELF32 x86 file; 9: an ELF32 ARM file, its code read as Thumb-2; 10: an ELF64 RISC-V 64 file |
 | `map_size` | uleb | Bytes of `map` |
 | `map_blocks` | uleb | Blocks in `map`; at most `map_size / 2` |
 | `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size / 4` |
@@ -277,8 +277,8 @@ place*. The exception directory (index 3) holds function entries of 12 bytes for
 ARM64, as many as fit in it; x86 files have none.
 
 **ELF64 and ELF32.** The file starts with `7F 45 4C 46`, byte 5 is 1, and the 2 bytes at 18 are 62
-(x86-64, `exe_format` 2) or 183 (ARM64, `exe_format` 4) with byte 4 2 (ELF64), or 3 (x86,
-`exe_format` 8) with byte 4 1 (ELF32). The header, program headers, section headers, symbols and
+(x86-64, `exe_format` 2), 183 (ARM64, `exe_format` 4) or 243 (RISC-V, `exe_format` 10) with byte 4
+2 (ELF64), or 3 (x86, `exe_format` 8) or 40 (ARM, `exe_format` 9) with byte 4 1 (ELF32). The header, program headers, section headers, symbols and
 relocations are laid out as the ELF specification lays them out for the class; addresses, offsets
 and sizes in them have 8 bytes in ELF64 and 4 in ELF32, and a pointer has as many. A file of type 2
 (`ET_EXEC`, at 16) has *fixed addresses*. When there are program headers, their entry size is at
@@ -295,9 +295,11 @@ The relocation tables are the `SHT_RELA` sections with 24-byte entries in ELF64,
 sections with 8-byte entries in ELF32, and the `SHT_RELR` sections with entries of a pointer's
 size, whose bitmaps cover 63 pointers in ELF64 and 31 in ELF32. The relocated places come from the
 addresses every `SHT_RELR` entry relocates and the `r_offset` of every entry of type
-`R_X86_64_RELATIVE` (8) for x86-64, `R_AARCH64_RELATIVE` (1027) for ARM64 or `R_386_RELATIVE` (8,
-the low byte of `r_info`) for x86: each that maps to an offset with a pointer's bytes inside the
-file gives that offset.
+`R_X86_64_RELATIVE` (8) for x86-64, `R_AARCH64_RELATIVE` (1027) for ARM64, `R_RISCV_RELATIVE` (3)
+for RISC-V, or, from the low byte of `r_info`, `R_386_RELATIVE` (8) for x86 or `R_ARM_RELATIVE` (23)
+for ARM: each that maps to an offset with a pointer's bytes inside the file gives that offset. In
+an ARM file, the last `SHT_ARM_EXIDX` (0x70000001) section of at least 8 bytes gives `.ARM.exidx`,
+its size rounded down to a multiple of 8.
 
 **Mach-O (64-bit).** The file's first 32 bytes lie inside it, and its cputype (4 bytes at 4) is
 0x0100000C (ARM64, `exe_format` 5) or 0x01000007 (x86-64, `exe_format` 6). The `ncmds` load
@@ -402,6 +404,9 @@ ELF:
    0x3B: `eh_frame_ptr` (pc-relative, anchor its own address), then both 4-byte fields of each table
    entry, as many as its count and the section hold, signed, anchor the address that the offset of
    `.eh_frame_hdr` maps back to (no table fields when it maps back to none).
+6. `prel31`, in an ARM file: for each 8-byte entry of `.ARM.exidx`, its first word, and its second
+   when that is neither 1 nor has bit 31 set: a pc-relative field (anchor its own address) of
+   which only the low 31 bits hold the value, sign-extended from bit 30.
 
 Mach-O:
 
@@ -428,7 +433,7 @@ Mach-O:
 
 All formats:
 
-6. x86-64: `rel32`, `rip32` and `abs32`: each code section with bytes in the file is swept from its
+7. x86-64: `rel32`, `rip32` and `abs32`: each code section with bytes in the file is swept from its
    start. At each offset one instruction is decoded from at most 15 bytes, which stop at the
    section's end and at the next function start. The function starts are the address in the first
    field of every PE function entry and the address each `pc_begin` read above names, whether or
@@ -438,11 +443,11 @@ All formats:
    or RIP-relative disp32 is a pc-relative field whose anchor is the end of the instruction. In a
    file with fixed addresses, a 4-byte immediate and a disp32 that is not RIP-relative are fields
    with anchor 0.
-6. x86: `rel32` and `abs32`, as x86-64 but with the decoder in 32-bit mode: there is no REX prefix
+7. x86: `rel32` and `abs32`, as x86-64 but with the decoder in 32-bit mode: there is no REX prefix
    and no RIP-relative operand (ModRM mod 0 with r/m 5 is a disp32 that is not RIP-relative), the
    67 prefix selects 16-bit addressing, a moffs has 4 bytes, and with the 66 prefix a near branch
    has a 2-byte displacement, which is not a field.
-6. ARM64: each code section is read as 4-byte words `w` from its start, as many as fit in it; a
+7. ARM64: each code section is read as 4-byte words `w` from its start, as many as fit in it; a
    word's address is the section's address plus its distance from the section's start. Fields are
    whole words, kept only when the address they name, for a word at address `a`, is one of the
    targets (for PE, below SizeOfImage):
@@ -467,7 +472,53 @@ All formats:
      load empties `Rt` when bit 26 is clear; B.cond, CBZ, CBNZ, TBZ and TBNZ change nothing; any
      other word, `adr` included, empties register `w & 1F`. Each code section's sweep starts with no
      register holding a page.
-7. `data64`, in a file with fixed addresses: each pointer's bytes (`data32` in ELF32) that start at
+7. ARM: `t24`, `blx`, `t20` and `literal`: each code section with bytes in the file is read in
+   blocks of 16 KiB from its start (the last one shorter), each block from its own start and
+   finding fields only inside itself. A 2-byte halfword `h` at an offset is an instruction of 4
+   bytes, `w` = `h` plus the next halfword times 65536, when its top 5 bits are 11101, 11110 or
+   11111 and the 4 bytes lie in the block (otherwise the block's sweep ends), and of 2 bytes
+   otherwise; the sweep moves past it. An instruction's address `a` is the section's address plus
+   its distance from the section's start. Fields of 4 bytes, kept only when the address they name
+   is a target:
+   - `t24` (BL and B.W, `w & F800` is `F000` and `w & 90000000` is `90000000`) and `blx` (BLX,
+     `w & F800` is `F000` and `w & D0010000` is `C0000000`): `S:I1:I2:imm10:imm11:0` sign-extended
+     from 25 bits, where `S` is bit 10 of `w`, `imm10` bits 0 to 9, `imm11` bits 16 to 26, and `I1`
+     and `I2` are bits 29 and 27 each exclusive-ored with `S` and inverted; added to `a + 4`, or for
+     `blx` to `a + 4` with its low 2 bits cleared.
+   - `t20` (B<c>.W, `w & F800` is `F000`, `w & D0000000` is `80000000` and bits 7 to 9 are not all
+     set): `S:J2:J1:imm6:imm11:0` sign-extended from 21 bits, `J1` and `J2` being bits 29 and 27 and
+     `imm6` bits 0 to 5, added to `a + 4`.
+   - `literal`: an LDR (literal) of 2 bytes (`h & F800` is `4800`) loads register `h >> 8 & 7`
+     from `(a + 4) & ~3` plus 4 times its low 8 bits, and one of 4 bytes (`w & FF7F` is `F85F`)
+     register `w >> 28` from `(a + 4) & ~3` plus or minus (as bit 7 is set or clear) bits 16 to 27;
+     an ADD of the PC of 2 bytes (`h & FF78` is `4478`) to register `(h & 7) | (h >> 4 & 8)` that
+     such a load last loaded at most 64 bytes before it makes the loaded 4 bytes, when they lie in
+     the block, a field whose value, signed, is the target minus the anchor, `a + 4` of the ADD; the
+     ADD then clears the register.
+7. RISC-V: `jal`, `bcc`, `auipc`, `lo12i` and `lo12s`: each code section with bytes in the file is
+   read in blocks of 16 KiB from its start, each from its own start and finding fields only inside
+   itself. A 2-byte parcel `p` whose low 2 bits are 3 starts an instruction of 4 bytes `w`, which
+   must lie in the block (otherwise the block's sweep ends); any other is a compressed instruction
+   of 2 bytes. Fields are whole 4-byte instructions, kept only when the address they name, for an
+   instruction at address `a`, is a target:
+   - `jal` (`w & 7F` is `6F`): `a` plus the J-type immediate.
+   - `bcc` (`w & 7F` is `63`, bits 12 to 14 not 2 or 3): `a` plus the B-type immediate.
+   - `auipc`, `lo12i` and `lo12s`: an AUIPC (`w & 7F` is `17`) with `rd` (bits 7 to 11) other than
+     0 makes `rd` hold `a + sext(w & FFFFF000, 32)`. An ADDI or JALR (`w & 707F` is `13` or `67`),
+     an integer load (`w & 7F` is `3`) or a floating-point load with bits 12 to 14 from 1 to 4 (`w &
+     7F` is `7`) is `lo12i`, its offset the I-type immediate; an integer store (`w & 7F` is `23`) or
+     a floating-point store with bits 12 to 14 from 1 to 4 (`w & 7F` is `27`) is `lo12s`, its offset
+     the S-type immediate. When its base register `rs1` (bits 15 to 19) holds an address from an
+     AUIPC at most 256 bytes before it, it names that address plus its offset, and is a field when
+     that is a target, and so is the AUIPC, for the first instruction that names a target through
+     it. Each instruction then changes what the registers hold: JAL, JALR, C.J (`p & E003` is
+     `A001`), and C.JR, C.JALR and C.EBREAK (`p & E07F` is `8002`) empty them all, after a `lo12i` JALR is
+     read; an AUIPC sets `rd`; a store, a branch, and a `lo12i` instruction before it is read change
+     nothing more, and a `lo12i` instruction then empties its `rd`; any other instruction of 4 bytes
+     empties its `rd`; a compressed one empties `8 + (p >> 2 & 7)` in quadrant 0 (`p & 3` is 0),
+     `8 + (p >> 7 & 7)` when `p & E003` is `8001`, and `p >> 7 & 1F` otherwise. Each block's sweep
+     starts with no register holding an address.
+8. `data64`, in a file with fixed addresses: each pointer's bytes (`data32` in ELF32) that start at
    an offset that is a multiple of the pointer's size and lie inside an allocated section that is not code and whose name does not
    start with `.eh_frame` or `.rela`, anchor 0.
 
@@ -489,6 +540,10 @@ value when the value fits: from -2^31 to 2^31 - 1 for pc-relative and `ehhdr` fi
 takes the predicted value there when it is from 0 to 2^bits - 1, its other bits staying as they
 are, and otherwise keeps its bytes; the anchor of an `unwind24` field is `project` of its function.
 
+An ARM `prel31` field takes its predicted value, a signed difference, in its low 31 bits when it
+is from -2^30 to 2^30 - 1, bit 31 staying as it is; a `literal` field's anchor is `project` of the
+ADD's address plus 4, its value signed.
+
 An ARM64 field's predicted bytes are its word with the immediate recoded, where `T` is
 `project(target)` and `A` is `project` of the word's address (its offset mapped back to an address;
 a field whose offset maps back to none keeps its bytes): for `b26`, `b19` and `b14`, `(T - A) / 4`
@@ -496,6 +551,15 @@ in the field's bits, when `T - A` is a multiple of 4 and the quotient fits them 
 `T - A` in its 21 bits; for `adrp`, `((T & ~FFF) - (A & ~FFF)) / 4096` in its 21 bits; for
 `add12`, `T & FFF` in bits 10 to 21; for `ldst12`, `(T & FFF)` shifted right by the scale in bits 10
 to 21, when the bits shifted out are 0. A value that does not fit keeps the field's bytes.
+
+A Thumb-2 field's predicted bytes recode its offset `T - B`, where `B` is `A + 4`, for `blx` with
+its low 2 bits cleared: in 25 bits for `t24` and `blx` (`J1` and `J2` from `I1`, `I2` and `S` as
+above, H, bit 16, 0 for `blx`), in 21 bits for `t20`, when it is a multiple of 2 (4 for `blx`) and
+fits them signed. A RISC-V field's predicted bytes recode `T - A` in its J-type or B-type immediate
+for `jal` and `bcc`, when it is a multiple of 2 and fits 21 or 13 bits signed; for `auipc`, `lo12i`
+and `lo12s`, `A` is `project` of the AUIPC's address, the field's own address less twice its
+pair distance for a low instruction, and `D = T - A`: an AUIPC takes `(D + 800) & FFFFF000` in its
+upper 20 bits when `D + 800` fits 32 bits signed, and a low instruction `D & FFF` as its immediate.
 
 old' is old with every kept field's
 predicted bytes and, in a PE file, the rebuilt base relocation table below; `overlay_fields` counts

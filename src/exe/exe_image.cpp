@@ -37,6 +37,7 @@ constexpr std::uint32_t kShtNobits = 8;
 constexpr std::uint32_t kShtRel = 9;
 constexpr std::uint32_t kShtDynsym = 11;
 constexpr std::uint32_t kShtRelr = 19;
+constexpr std::uint32_t kShtArmExidx = 0x70000001;
 constexpr std::uint64_t kShfAlloc = 2;
 constexpr std::uint64_t kShfExecinstr = 4;
 
@@ -352,6 +353,9 @@ std::expected<Image, ImageError> parse_elf(ExeFile &file, TableBudget &budget)
 		}
 		if (s.name == SectionName::kEhFrame && s.size != 0) {
 			image.eh_frame = {s.offset, s.size};
+		}
+		if (type == kShtArmExidx && traits->isa == Isa::kArm && s.size >= 8) {
+			image.exidx = {s.offset, s.size / 8 * 8};
 		}
 		if (s.name == SectionName::kEhFrameHdr && s.size != 0) {
 			image.eh_frame_hdr = {s.offset, s.size};
