@@ -345,7 +345,9 @@ fixups, else the segment is passed over. Formats 2 and 6 have 4-byte strides and
 15 set has no chain. A chain runs from its start while the position is below the page size: the
 pointer at the segment's file offset plus the page's start plus the position must have 8 bytes
 inside the segment's file bytes, else the chain ends; when its bind bit is clear it is a *chained place* of the
-segment's format; a `next` of 0 ends the chain, and otherwise the position moves on `next` strides.
+segment's format; a `next` of 0 ends the chain, and otherwise the position moves on `next` strides. Every page start
+read and every pointer read counts, and the walk of all the chains ends after as many of them as the
+file has whole 4-byte words.
 
 For every format the relocated places, which are offsets, are then sorted, and repeated ones
 dropped.
@@ -429,7 +431,8 @@ Mach-O:
    8-byte page header lies inside: a page of kind 2 (its first 4 bytes) has, from the page plus 2
    bytes at 4, as many 8-byte entries as 2 bytes at 6 say, whose first 4 bytes are fields; a page of
    kind 3 has as many 4-byte entries there, each a field `unwind24` whose low 24 bits hold the value,
-   anchored at the header address plus the index entry's function offset; then the LSDA index, the
+   anchored at the header address plus the index entry's function offset; the second-level entries
+   read in all, in index order, are at most a quarter of `__unwind_info`'s size; then the LSDA index, the
    8-byte entries from the first index entry's LSDA offset (its last 4 bytes) up to the last one's,
    each two fields.
 5. `ehframe`, from `__eh_frame`, as ELF rule 1.

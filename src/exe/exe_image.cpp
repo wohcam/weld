@@ -531,7 +531,9 @@ void for_each_rebase(ExeFile &file, Range info, std::span<const Segment> segment
 }
 
 // Calls place(offset, format) for each pointer the chains of fixups in fixups rebase: of the 64-bit pointer formats 1,
-// 2, 6, 9 and 12, in pages with one chain start, each pointer lying inside its segment's file bytes.
+// 2, 6, 9 and 12, in pages with one chain start, each pointer lying inside its segment's file bytes. Segments may share
+// file bytes and start records, so the walk ends after as many page starts and pointers in all as the file has 4-byte
+// words.
 template<class Place>
 void for_each_chained(ExeFile &file, Range fixups, std::span<const Segment> segments, const Place &place)
 {
@@ -547,6 +549,7 @@ void for_each_chained(ExeFile &file, Range fixups, std::span<const Segment> segm
 		return;
 	}
 	const std::uint64_t count = std::min<std::uint64_t>(file.le(starts, 4), segments.size());
+	std::uint64_t left = file.size() / 4;
 	for (std::uint64_t i = 0; i < count && inside(starts + 4 + (4 * i), 4); ++i) {
 		const std::uint64_t info = file.le(starts + 4 + (4 * i), 4);
 		const std::uint64_t in = starts + info;
@@ -563,6 +566,10 @@ void for_each_chained(ExeFile &file, Range fixups, std::span<const Segment> segm
 		}
 		const std::uint64_t stride = arm64e ? 8 : 4;
 		for (std::uint64_t p = 0; p < pages; ++p) {
+			if (left == 0) {
+				return;
+			}
+			--left;
 			std::uint64_t at = file.le(in + 22 + (2 * p), 2);
 			if ((at & 0x8000U) != 0) {
 				continue;
@@ -572,6 +579,10 @@ void for_each_chained(ExeFile &file, Range fixups, std::span<const Segment> segm
 				if (within > segment.size || segment.size - within < 8) {
 					break;
 				}
+				if (left == 0) {
+					return;
+				}
+				--left;
 				const std::uint64_t word = file.le(segment.offset + within, 8);
 				const bool bind = arm64e ? ((word >> 62U) & 1U) != 0 : (word >> 63U) != 0;
 				if (!bind) {

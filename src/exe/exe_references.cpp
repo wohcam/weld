@@ -1142,10 +1142,11 @@ public:
 			field(personalities + (4 * i));
 		}
 		const std::uint64_t index = u.offset + file_.le(u.offset + 20, 4);
-		std::uint64_t entries = file_.le(u.offset + 24, 4);
-		while (entries != 0 && !inside(index + (12 * (entries - 1)), 12)) {
-			--entries;
-		}
+		const std::uint64_t entries = index <= end ? std::min(file_.le(u.offset + 24, 4), (end - index) / 12)
+							   : 0;
+		// Index entries may share a second-level page, so the pages give at most a quarter of the section's bytes
+		// in entries in all.
+		std::uint64_t left = u.size / 4;
 		for (std::uint64_t i = 0; i < entries; ++i) {
 			const std::uint64_t entry = index + (12 * i);
 			const std::uint64_t function = base + file_.le(entry, 4);
@@ -1157,10 +1158,14 @@ public:
 			const std::uint64_t kind = file_.le(page, 4);
 			const std::uint64_t first = page + file_.le(page + 4, 2);
 			const std::uint64_t count = file_.le(page + 6, 2);
-			for (std::uint64_t k = 0; kind == 2 && k < count && inside(first + (8 * k), 8); ++k) {
+			for (std::uint64_t k = 0; kind == 2 && k < count && inside(first + (8 * k), 8) && left != 0;
+			     ++k) {
+				--left;
 				field(first + (8 * k));
 			}
-			for (std::uint64_t k = 0; kind == 3 && k < count && inside(first + (4 * k), 4); ++k) {
+			for (std::uint64_t k = 0; kind == 3 && k < count && inside(first + (4 * k), 4) && left != 0;
+			     ++k) {
+				--left;
 				const std::uint64_t at = first + (4 * k);
 				const std::uint64_t value = file_.le(at, 4);
 				const std::uint64_t target = function + (value & 0xFFFFFFU);
