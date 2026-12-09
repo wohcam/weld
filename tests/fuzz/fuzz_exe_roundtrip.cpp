@@ -31,7 +31,7 @@ void check_rebuilds(std::span<const std::byte> old_data, std::span<const std::by
 // Input: a byte for the level and the chunk size, the old file's size as two little-endian bytes, the map's size as a
 // byte, an address map as a patch holds it, the old file, then the new file. The differ checks each patch through
 // small buffers, so the reference finder also reads old through a window of a few KiB. The old file's size picks the
-// codec.
+// codec and the profile.
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size)
 {
 	const std::span<const std::byte> input = std::as_bytes(std::span(data, size));
@@ -65,7 +65,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 	constexpr std::array kLevels{1, 3, 9, 19};
 	const auto settings = static_cast<std::size_t>(input[0]);
 	constexpr std::array kCodecs{weld::Codec::kZstd, weld::Codec::kLzma2, weld::Codec::kLz4, weld::Codec::kRaw};
-	const weld::DiffOptions options{.level = kLevels[settings % kLevels.size()],
+	constexpr std::array kProfiles{weld::Profile::kBalanced, weld::Profile::kFast, weld::Profile::kMax};
+	const weld::DiffOptions options{.profile = kProfiles[(old_size / 4) % kProfiles.size()],
+					.level = kLevels[settings % kLevels.size()],
 					.codec = kCodecs[old_size % kCodecs.size()],
 					.threads = 1};
 	const weld::detail::DiffLayout layout{.chunk_size = std::uint64_t{64} << ((settings / kLevels.size()) % 8),

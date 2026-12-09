@@ -10,7 +10,7 @@
 #include <vector>
 
 // Input: a byte for the level and the chunk size, the old file's size as two little-endian bytes, the old file, then
-// the new file. The old file's size picks the codec of the patch in chunks.
+// the new file. The old file's size picks the profile, and the codec of the patch in chunks.
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size)
 {
 	const std::span<const std::byte> input = std::as_bytes(std::span(data, size));
@@ -26,7 +26,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 	const int level = kLevels[settings % kLevels.size()];
 	const std::span<const std::byte> old_data = input.subspan(3, old_size);
 	const std::span<const std::byte> new_data = input.subspan(3 + old_size);
-	const auto patch = weld::diff(old_data, new_data, {.level = level});
+	constexpr std::array kProfiles{weld::Profile::kBalanced, weld::Profile::kFast, weld::Profile::kMax};
+	const weld::Profile profile = kProfiles[(old_size / 4) % kProfiles.size()];
+	const auto patch = weld::diff(old_data, new_data, {.profile = profile, .level = level});
 	if (!patch) {
 		__builtin_trap();
 	}
@@ -38,11 +40,11 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 	// Chunks of 64 bytes to 8 KB in groups of one chunk to all of them, checked by the differ through small
 	// buffers, cross the applier's boundaries often.
 	constexpr std::array kCodecs{weld::Codec::kZstd, weld::Codec::kLzma2, weld::Codec::kLz4, weld::Codec::kRaw};
-	const auto chunked = weld::detail::diff(old_data, new_data,
-						{.level = level, .codec = kCodecs[old_size % kCodecs.size()]},
-						{.chunk_size = std::uint64_t{64} << ((settings / kLevels.size()) % 8),
-						 .check_buffers = weld::detail::kSmallBuffers,
-						 .group_content = std::uint64_t{1} << (((settings / 32) % 8) * 3)});
+	const auto chunked = weld::detail::diff(
+		old_data, new_data, {.profile = profile, .level = level, .codec = kCodecs[old_size % kCodecs.size()]},
+		{.chunk_size = std::uint64_t{64} << ((settings / kLevels.size()) % 8),
+		 .check_buffers = weld::detail::kSmallBuffers,
+		 .group_content = std::uint64_t{1} << (((settings / 32) % 8) * 3)});
 	if (!chunked) {
 		__builtin_trap();
 	}
