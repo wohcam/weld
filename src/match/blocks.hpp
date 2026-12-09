@@ -10,6 +10,7 @@ import std;
 #else
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
@@ -21,8 +22,9 @@ inline constexpr std::size_t kBlockSize = 1024;
 
 // Finds runs of at least kBlockSize bytes that old and new share, by hashing every aligned block of old and rolling
 // a window over new. The copies are in new order, do not overlap in new, and are the same for any thread count.
+// release, when given, gets each stretch of old and new read once it is done.
 std::vector<Copy> match_blocks(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-			       Workers &workers);
+			       Workers &workers, Release release = nullptr);
 
 // A run of packed bytes and where it came from.
 struct Segment {
@@ -42,8 +44,9 @@ struct Packed {
 	std::vector<Segment> new_segments;
 };
 
+// When the packed views plus a suffix array of packed old would take more than most bytes, both views are empty.
 Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::span<const Copy> blocks,
-	    Workers &workers);
+	    Workers &workers, std::uint64_t most = std::numeric_limits<std::uint64_t>::max());
 
 // Maps copies found in the packed views back to the inputs, splitting a copy that spans two segments, merges the
 // block copies in and links collinear neighbours. The result is in new order and does not overlap in new.

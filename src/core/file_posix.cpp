@@ -179,7 +179,7 @@ MappedFile::~MappedFile()
 	}
 }
 
-std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &path) noexcept
+std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &path, bool ahead) noexcept
 {
 	std::expected<InputFile, Error> file = InputFile::open(path);
 	if (!file) {
@@ -188,11 +188,23 @@ std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &p
 	if (file->size() == 0) {
 		return MappedFile({});
 	}
-	void *view = mmap(nullptr, file->size(), PROT_READ, MAP_PRIVATE | MAP_POPULATE, native(file->handle()), 0);
+	void *view = mmap(nullptr, file->size(), PROT_READ, MAP_PRIVATE | (ahead ? MAP_POPULATE : 0),
+			  native(file->handle()), 0);
 	if (view == MAP_FAILED) {
 		return std::unexpected(system_error("cannot map", path, last_error()));
 	}
 	return MappedFile({static_cast<std::byte *>(view), static_cast<std::size_t>(file->size())});
+}
+
+void drop_resident(std::span<const std::byte> mapped) noexcept
+{
+	const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+	const auto begin = (reinterpret_cast<std::uintptr_t>(mapped.data()) + page - 1) & ~(page - 1);
+	const auto end = (reinterpret_cast<std::uintptr_t>(mapped.data()) + mapped.size()) & ~(page - 1);
+	if (begin < end) {
+		// NOLINTNEXTLINE(performance-no-int-to-ptr): the pages of a mapping the caller holds.
+		madvise(reinterpret_cast<void *>(begin), end - begin, MADV_DONTNEED);
+	}
 }
 
 #ifdef __linux__

@@ -3,6 +3,7 @@
 #include "core/parallel.hpp"
 #include "core/types.hpp"
 #include "engine/memory_io.hpp"
+#include "format/format.hpp"
 
 #include <weld/error.hpp>
 #include <weld/file.hpp>
@@ -10,6 +11,9 @@
 #include <weld/patch.hpp>
 
 #if !WELD_IMPORT_STD
+#include <algorithm>
+#include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -17,6 +21,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -103,6 +108,30 @@ Error explain(Error error, const OldFile &old_file, const PatchFile &patch, cons
 	error.offset = offset;
 	return error;
 }
+
+// What a diff that drops its inputs' pages as it goes counts them as against its budget: about what its threads read
+// between two drops.
+constexpr std::uint64_t kTrimmedInputs = std::uint64_t{64} << 20;
+
+// While it lives, takes two mapped files' pages out of the process's resident memory every few milliseconds, so that
+// reading them through holds only what was read since.
+class Trimmer {
+public:
+	Trimmer(const MappedFile &first, const MappedFile &second)
+		: thread_([&first, &second](const std::stop_token &stop) {
+			  constexpr auto kPeriod = std::chrono::milliseconds(4);
+			  while (!stop.stop_requested()) {
+				  first.drop_resident();
+				  second.drop_resident();
+				  std::this_thread::sleep_for(kPeriod);
+			  }
+		  })
+	{
+	}
+
+private:
+	std::jthread thread_;
+};
 
 #if defined(__linux__) || defined(_WIN32)
 // A mapped old file makes an executable-aware patch faster on Windows but any other slower: faulting the file in there
@@ -336,11 +365,24 @@ std::expected<void, Error> diff_file(const std::filesystem::path &old_file, cons
 	if (std::expected<void, Error> checked = detail::check_output(patch, old_file, new_file); !checked) {
 		return checked;
 	}
-	std::expected<detail::MappedFile, Error> old_data = detail::MappedFile::open(old_file);
+	// With a budget the inputs are mapped without reading them ahead and their pages dropped as diff goes. Inputs
+	// larger together than the budget bound the search too.
+	std::uint64_t new_size = 0;
+	bool bounded = false;
+	if (options.memory_budget != 0) {
+		const std::expected<detail::InputFile, Error> old_input = detail::InputFile::open(old_file);
+		const std::expected<detail::InputFile, Error> new_input = detail::InputFile::open(new_file);
+		if (old_input && new_input) {
+			new_size = new_input->size();
+			bounded = old_input->size() + new_size > options.memory_budget;
+		}
+	}
+	const bool dropped = options.memory_budget != 0;
+	std::expected<detail::MappedFile, Error> old_data = detail::MappedFile::open(old_file, !dropped);
 	if (!old_data) {
 		return std::unexpected(std::move(old_data.error()));
 	}
-	std::expected<detail::MappedFile, Error> new_data = detail::MappedFile::open(new_file);
+	std::expected<detail::MappedFile, Error> new_data = detail::MappedFile::open(new_file, !dropped);
 	if (!new_data) {
 		return std::unexpected(std::move(new_data.error()));
 	}
@@ -349,13 +391,34 @@ std::expected<void, Error> diff_file(const std::filesystem::path &old_file, cons
 	if (!output) {
 		return std::unexpected(std::move(output.error()));
 	}
-	detail::NewFile sink{&*output};
-	std::expected<void, Error> made = diff(old_data->bytes(), new_data->bytes(), sink, options);
-	if (!made) {
-		if (sink.failed) {
-			return std::unexpected(output->error());
+	const auto run = [&]() -> std::expected<std::vector<std::byte>, Error> {
+		if (!dropped) {
+			return detail::diff(old_data->bytes(), new_data->bytes(), options, {});
 		}
-		return made;
+		std::optional<detail::Trimmer> trimmer;
+		try {
+			trimmer.emplace(*old_data, *new_data);
+		} catch (const std::exception &) {
+			return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+		}
+		detail::DiffLayout layout;
+		layout.inputs_held = detail::kTrimmedInputs;
+		layout.release = detail::drop_resident;
+		if (bounded) {
+			layout.bounded = true;
+			// Chunks small enough that every thread building one at once holds a small share of the budget.
+			layout.chunk_size =
+				std::min(detail::chunk_size_for(new_size),
+					 std::max(detail::kMinChunk, std::bit_floor(options.memory_budget / 256)));
+		}
+		return detail::diff(old_data->bytes(), new_data->bytes(), options, layout);
+	};
+	std::expected<std::vector<std::byte>, Error> made = run();
+	if (!made) {
+		return std::unexpected(std::move(made.error()));
+	}
+	if (!output->write(*made)) {
+		return std::unexpected(output->error());
 	}
 	return output->commit();
 }

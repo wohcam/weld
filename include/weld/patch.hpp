@@ -82,7 +82,7 @@ WELD_EXPORT struct DiffOptions {
 	int threads = 0;
 	// Bytes diff aims to stay within besides old and new, or 0 for no budget. It runs fewer threads and zstd
 	// workers to fit, down to one each, so a budget below what one thread needs is exceeded. The patch does not
-	// depend on the budget.
+	// depend on the budget, except from diff_file when old and new are larger together than it.
 	std::uint64_t memory_budget = 0;
 	// For a PE32+ or ELF64 x86-64 old and new, the balanced profile also codes new against old with its reference
 	// fields moved as new's moved, and keeps the smaller patch. Patches of other files are the same either way.

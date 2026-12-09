@@ -51,7 +51,10 @@ WELD_EXPORT [[nodiscard]] std::expected<void, Error> apply_file(const std::files
 								const ApplyOptions &options = {},
 								const FileOptions &file_options = {}) noexcept;
 
-// Maps both inputs into memory; the output and concurrency rules follow apply_file.
+// Maps both inputs into memory; the output and concurrency rules follow apply_file. With options.memory_budget it
+// drops their pages from memory as it goes. When they are larger together than the budget, it also keeps the search
+// within it: a suffix search that would not fit leaves the bytes it would search to the literals, and executables are
+// coded the general way when old does not fit beside the budget's other needs. The patch then depends on the budget.
 WELD_EXPORT [[nodiscard]] std::expected<void, Error> diff_file(const std::filesystem::path &old_file,
 							       const std::filesystem::path &new_file,
 							       const std::filesystem::path &patch,

@@ -25,6 +25,10 @@ struct Copy {
 	friend bool operator==(const Copy &, const Copy &) = default;
 };
 
+// Called with a stretch of an input that a pass is done with, so that a caller who mapped the input can drop the
+// stretch's pages.
+using Release = void (*)(std::span<const std::byte> done) noexcept;
+
 // The values are the patch header's exe_format.
 enum class ExeFormat : std::uint8_t { kPe = 1, kElf = 2 };
 

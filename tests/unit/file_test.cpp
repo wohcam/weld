@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <expected>
 #include <filesystem>
@@ -95,6 +96,43 @@ protected:
 	Bytes old_data_;
 	Bytes new_data_;
 };
+
+TEST_F(Files, DiffWithinABudgetBelowItsInputs)
+{
+	const Bytes old_data = weld_test::random_bytes(3'000'000, 3, 64);
+	Bytes new_data = old_data;
+	for (std::size_t at = 1000; at < new_data.size(); at += 100'000) {
+		new_data[at] = static_cast<std::byte>(std::to_integer<unsigned>(new_data[at]) + 1);
+	}
+	write_file(folder_ / "big-old.bin", old_data);
+	write_file(folder_ / "big-new.bin", new_data);
+	for (const int threads : {1, 4}) {
+		const auto made = weld::diff_file(folder_ / "big-old.bin", folder_ / "big-new.bin", folder_ / "p.weld",
+						  {.threads = threads, .memory_budget = std::uint64_t{1} << 20},
+						  {.overwrite = true});
+		ASSERT_TRUE(made.has_value()) << made.error().detail;
+		const Bytes patch = read_file(folder_ / "p.weld");
+		EXPECT_LT(patch.size(), 20'000U);
+		const auto rebuilt = weld::apply(old_data, patch);
+		ASSERT_TRUE(rebuilt.has_value());
+		EXPECT_EQ(*rebuilt, new_data);
+		if (threads == 1) {
+			write_file(folder_ / "one.weld", patch);
+		} else {
+			EXPECT_EQ(patch, read_file(folder_ / "one.weld"));
+		}
+	}
+}
+
+TEST_F(Files, DiffWithinABudgetAboveItsInputsWritesThePatchOfNoBudget)
+{
+	ASSERT_TRUE(weld::diff_file(folder_ / "old.bin", folder_ / "new.bin", folder_ / "p.weld").has_value());
+	const Bytes unbounded = read_file(folder_ / "p.weld");
+	const auto made = weld::diff_file(folder_ / "old.bin", folder_ / "new.bin", folder_ / "p.weld",
+					  {.memory_budget = std::uint64_t{1} << 30}, {.overwrite = true});
+	ASSERT_TRUE(made.has_value()) << made.error().detail;
+	EXPECT_EQ(read_file(folder_ / "p.weld"), unbounded);
+}
 
 TEST_F(Files, RoundTrip)
 {

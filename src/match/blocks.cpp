@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
 #include <utility>
@@ -70,7 +71,7 @@ public:
 		bool repeated = false;
 	};
 
-	BlockTable(std::span<const std::byte> old_data, Workers &workers)
+	BlockTable(std::span<const std::byte> old_data, Workers &workers, Release release)
 	{
 		const std::size_t count = old_data.size() / kBlockSize;
 		std::vector<std::uint64_t> hashes(count);
@@ -78,6 +79,10 @@ public:
 			const std::size_t end = std::min(count, (group + 1) * kHashGroup);
 			for (std::size_t block = group * kHashGroup; block < end; ++block) {
 				hashes[block] = hash_block(old_data, block * kBlockSize);
+			}
+			if (release != nullptr) {
+				release(old_data.subspan(group * kHashGroup * kBlockSize,
+							 (end - (group * kHashGroup)) * kBlockSize));
 			}
 		});
 		unsigned bits = 1;
@@ -329,19 +334,25 @@ void copy_piece(std::span<const std::byte> data, std::span<const Segment> segmen
 } // namespace
 
 std::vector<Copy> match_blocks(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-			       Workers &workers)
+			       Workers &workers, Release release)
 {
 	std::vector<Copy> copies;
 	if (old_data.size() < kBlockSize || new_data.size() < kBlockSize) {
 		return copies;
 	}
-	const BlockTable table(old_data, workers);
+	const BlockTable table(old_data, workers, release);
 	const std::size_t chunks = (new_data.size() + kScanChunk - 1) / kScanChunk;
 	std::vector<std::vector<Copy>> found(chunks);
 	workers.run(chunks, [&](std::size_t chunk) {
 		const std::size_t begin = chunk * kScanChunk;
-		scan_chunk(old_data, new_data, table, begin, std::min(new_data.size(), begin + kScanChunk),
-			   found[chunk]);
+		const std::size_t end = std::min(new_data.size(), begin + kScanChunk);
+		scan_chunk(old_data, new_data, table, begin, end, found[chunk]);
+		if (release != nullptr) {
+			release(new_data.subspan(begin, end - begin));
+			for (const Copy &copy : found[chunk]) {
+				release(old_data.subspan(copy.old_pos, copy.length));
+			}
+		}
 	});
 	for (const std::vector<Copy> &part : found) {
 		for (const Copy &copy : part) {
@@ -357,12 +368,17 @@ std::vector<Copy> match_blocks(std::span<const std::byte> old_data, std::span<co
 }
 
 Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::span<const Copy> blocks,
-	    Workers &workers)
+	    Workers &workers, std::uint64_t most)
 {
+	const auto index_bytes = [](std::uint64_t old_size) {
+		return old_size * (old_size <= std::uint64_t{std::numeric_limits<std::int32_t>::max()} ? 4U : 8U);
+	};
 	Packed packed;
 	if (blocks.empty()) {
-		packed.old_view = old_data;
-		packed.new_view = new_data;
+		if (index_bytes(old_data.size()) <= most) {
+			packed.old_view = old_data;
+			packed.new_view = new_data;
+		}
 		return packed;
 	}
 	std::vector<std::pair<std::uint64_t, std::uint64_t>> old_ranges;
@@ -385,6 +401,9 @@ Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_
 	packed.new_segments = gaps(new_data.size(), new_ranges, 1);
 	const auto old_size = static_cast<std::size_t>(packed_size(packed.old_segments));
 	const auto new_size = static_cast<std::size_t>(packed_size(packed.new_segments));
+	if (old_size + new_size + index_bytes(old_size) > most) {
+		return {};
+	}
 	packed.old_bytes = std::make_unique_for_overwrite<std::byte[]>(old_size);
 	packed.new_bytes = std::make_unique_for_overwrite<std::byte[]>(new_size);
 	const std::size_t old_pieces = (old_size + kPackPiece - 1) / kPackPiece;

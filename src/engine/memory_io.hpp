@@ -142,6 +142,15 @@ struct DiffLayout {
 	// When set, the check reads old through buffers of these sizes instead of in place.
 	std::optional<BufferSizes> check_buffers;
 	std::uint64_t group_content = kGroupContent;
+	// Bytes of old and new the memory budget counts, or none for their sizes, as when they are mapped and their pages
+	// dropped as diff goes.
+	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
+	std::optional<std::uint64_t> inputs_held{};
+	// The budget bounds the search too: a suffix search that would not fit leaves what it would search to the
+	// literals, and the executable-aware candidates, which copy old, are left out when old does not fit.
+	bool bounded = false;
+	// When given, gets stretches of old and new that a pass over them is done with.
+	Release release = nullptr;
 };
 
 std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old_data,

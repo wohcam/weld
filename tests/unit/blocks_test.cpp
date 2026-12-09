@@ -182,6 +182,21 @@ TEST(Pack, SameViewsForAnyThreadCount)
 	}
 }
 
+TEST(Pack, LeavesTheViewsEmptyWhenTheyWouldNotFit)
+{
+	const Bytes old_data = random_bytes(5000, 7);
+	const Bytes new_data = random_bytes(5000, 8);
+	const std::vector<Copy> blocks{{1000, 1500, 1000}, {3000, 4000, 1000}};
+	weld::detail::Workers one(1);
+	// 3000 bytes of each view and four bytes of suffix array per packed old byte.
+	EXPECT_EQ(weld::detail::pack(old_data, new_data, blocks, one, 18'000).old_view.size(), 3000U);
+	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, blocks, one, 17'999);
+	EXPECT_TRUE(packed.old_view.empty() && packed.new_view.empty());
+	EXPECT_EQ(weld::detail::unpack({}, packed, blocks, old_data, new_data), blocks);
+	EXPECT_TRUE(weld::detail::pack(old_data, new_data, {}, one, 19'999).old_view.empty());
+	EXPECT_EQ(weld::detail::pack(old_data, new_data, {}, one, 20'000).old_view.data(), old_data.data());
+}
+
 TEST(Pack, NothingToPackKeepsTheInputs)
 {
 	const Bytes old_data = random_bytes(100, 9);

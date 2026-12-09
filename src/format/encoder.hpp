@@ -63,8 +63,9 @@ struct PatchHashes {
 };
 
 // The hashes of new's chunks of chunk_size bytes, on workers when there are any; none for one chunk or none.
+// release, when given, gets each chunk once it is hashed.
 std::vector<ChunkHash> hash_chunks(std::span<const std::byte> new_data, std::uint64_t chunk_size,
-				   Workers *workers = nullptr);
+				   Workers *workers = nullptr, Release release = nullptr);
 
 // New bytes of a copy and the old bytes they are coded against, of the same length.
 struct DifferencePair {
@@ -97,9 +98,11 @@ struct ExeEncoding {
 };
 
 // Builds the chunks' contents from the copies the matcher found, without compressing them yet. Chunks are chunk_size
-// new bytes, or new's size when that is smaller.
+// new bytes, or new's size when that is smaller. release, when given, gets each chunk's stretch of new and of old once
+// the chunk is built on workers.
 PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers = nullptr);
+			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers = nullptr,
+			    Release release = nullptr);
 
 // Groups the chunks into groups of about options.group_content bytes of sections, compresses each group's section
 // streams and any executable map in frames of their own, kept as they are where that is no larger, and writes the final

@@ -2,6 +2,7 @@
 
 #include "core/hash.hpp"
 #include "core/parallel.hpp"
+#include "core/types.hpp"
 
 #include <weld/patch.hpp>
 
@@ -178,22 +179,27 @@ Hash Hasher::digest() const noexcept
 	return tree.root(total_);
 }
 
-Hash hash_of(std::span<const std::byte> data, Workers *workers)
+Hash hash_of(std::span<const std::byte> data, Workers *workers, Release release)
 {
 	const std::size_t leaves = std::max<std::size_t>(1, (data.size() + kLeafSize - 1) / kLeafSize);
+	const auto leaf = [&](std::size_t i) {
+		const std::size_t at = i * kLeafSize;
+		const std::span<const std::byte> bytes = data.subspan(at, std::min(kLeafSize, data.size() - at));
+		const Hash digest = leaf_digest(i, bytes);
+		if (release != nullptr) {
+			release(bytes);
+		}
+		return digest;
+	};
 	HashTree tree;
 	if (workers == nullptr || workers->count() == 1 || leaves == 1) {
 		for (std::size_t i = 0; i < leaves; ++i) {
-			const std::size_t at = i * kLeafSize;
-			tree.push(leaf_digest(i, data.subspan(at, std::min(kLeafSize, data.size() - at))));
+			tree.push(leaf(i));
 		}
 		return tree.root(data.size());
 	}
 	std::vector<Hash> digests(leaves);
-	workers->run(leaves, [&](std::size_t i) {
-		const std::size_t at = i * kLeafSize;
-		digests[i] = leaf_digest(i, data.subspan(at, std::min(kLeafSize, data.size() - at)));
-	});
+	workers->run(leaves, [&](std::size_t i) { digests[i] = leaf(i); });
 	for (const Hash &digest : digests) {
 		tree.push(digest);
 	}

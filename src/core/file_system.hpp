@@ -49,10 +49,14 @@ private:
 	std::error_code error_;
 };
 
+// Takes the whole pages of mapped, which must lie in a read-only file mapping, out of the process's resident memory.
+void drop_resident(std::span<const std::byte> mapped) noexcept;
+
 // A whole file mapped read-only into memory.
 class MappedFile {
 public:
-	static std::expected<MappedFile, Error> open(const std::filesystem::path &path) noexcept;
+	// Reads the file ahead unless ahead is false.
+	static std::expected<MappedFile, Error> open(const std::filesystem::path &path, bool ahead = true) noexcept;
 #if defined(__linux__) || defined(_WIN32)
 	// Maps a file that is open and not empty, without reading it ahead.
 	static std::expected<MappedFile, Error> open(const InputFile &file) noexcept;
@@ -65,6 +69,9 @@ public:
 	~MappedFile();
 
 	std::span<const std::byte> bytes() const noexcept { return view_; }
+	// Takes the file's pages out of the process's resident memory; reading them again faults them back in from the
+	// file system's cache.
+	void drop_resident() const noexcept { weld::detail::drop_resident(view_); }
 
 private:
 	explicit MappedFile(std::span<std::byte> view) noexcept : view_(view) {}

@@ -438,7 +438,8 @@ unsigned zstd_workers(std::size_t body, const EncodeOptions &options, std::uint6
 	return workers;
 }
 
-std::vector<ChunkHash> hash_chunks(std::span<const std::byte> new_data, std::uint64_t chunk_size, Workers *workers)
+std::vector<ChunkHash> hash_chunks(std::span<const std::byte> new_data, std::uint64_t chunk_size, Workers *workers,
+				   Release release)
 {
 	if (chunk_size == 0 || new_data.size() <= chunk_size) {
 		return {};
@@ -447,7 +448,11 @@ std::vector<ChunkHash> hash_chunks(std::span<const std::byte> new_data, std::uin
 	std::vector<ChunkHash> hashes((new_data.size() + size - 1) / size);
 	const auto one = [&](std::size_t c) {
 		const std::size_t at = c * size;
-		hashes[c] = chunk_hash(c, new_data.subspan(at, std::min(size, new_data.size() - at)));
+		const std::span<const std::byte> chunk = new_data.subspan(at, std::min(size, new_data.size() - at));
+		hashes[c] = chunk_hash(c, chunk);
+		if (release != nullptr) {
+			release(chunk);
+		}
 	};
 	if (workers != nullptr && workers->count() > 1) {
 		workers->run(hashes.size(), one);
@@ -460,7 +465,7 @@ std::vector<ChunkHash> hash_chunks(std::span<const std::byte> new_data, std::uin
 }
 
 PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers)
+			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers, Release release)
 {
 	chunk_size = std::min<std::uint64_t>(chunk_size, new_data.size());
 	PreparedPatch out;
@@ -514,6 +519,12 @@ PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const
 				builder.literal(at, end - at);
 			}
 			builder.finish();
+			if (release != nullptr) {
+				release(new_data.subspan(begin, end - begin));
+				for (std::size_t k = first_copy[c]; k < copies.size() && copies[k].new_pos < end; ++k) {
+					release(old_data.subspan(copies[k].old_pos, copies[k].length));
+				}
+			}
 		});
 		for (std::size_t s = 0; s < kSections; ++s) {
 			std::size_t total = 0;

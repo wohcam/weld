@@ -3,6 +3,8 @@
 #include <weld/config.hpp> // IWYU pragma: export
 #include <weld/patch.hpp>
 
+#include "core/types.hpp"
+
 #if WELD_IMPORT_STD
 import std;
 #else
@@ -68,7 +70,8 @@ private:
 	std::uint64_t total_ = 0;
 };
 
-// The hash of data, its leaves hashed on workers when there are any and more than one leaf.
-Hash hash_of(std::span<const std::byte> data, Workers *workers = nullptr);
+// The hash of data, its leaves hashed on workers when there are any and more than one leaf. release, when given, gets
+// each leaf once it is hashed.
+Hash hash_of(std::span<const std::byte> data, Workers *workers = nullptr, Release release = nullptr);
 
 } // namespace weld::detail

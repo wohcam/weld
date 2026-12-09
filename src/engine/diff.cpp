@@ -55,6 +55,8 @@ constexpr std::size_t kSerialUnmatched = std::size_t{64} << 10;
 
 // Each search thread holds two byte-pair tables of 768 KiB and the covers of its block.
 constexpr std::uint64_t kSearchThreadMemory = std::uint64_t{2} << 20;
+// A suffix search on one thread at least: its thread and the prefix ranges of 64-bit suffixes.
+constexpr std::uint64_t kSearchMemory = kSearchThreadMemory + (std::uint64_t{65537} * 8);
 
 Error cancelled() noexcept
 {
@@ -133,18 +135,24 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 
 std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 			      Workers &workers, const DiffOptions &options, unsigned restore_workers,
-			      std::uint64_t base_held, LiteralPricing pricing)
+			      std::uint64_t base_held, LiteralPricing pricing, bool bounded = false,
+			      Release release = nullptr)
 {
 	std::vector<Copy> blocks;
 	{
-		blocks = match_blocks(old_data, new_data, workers);
+		blocks = match_blocks(old_data, new_data, workers, release);
 	}
 	if (options.stop.stop_requested()) {
 		return {};
 	}
 	Packed packed;
 	{
-		packed = pack(old_data, new_data, blocks, workers);
+		std::uint64_t most = std::numeric_limits<std::uint64_t>::max();
+		if (bounded && options.memory_budget != 0) {
+			const std::uint64_t held = base_held + (blocks.capacity() * sizeof(Copy)) + kSearchMemory;
+			most = options.memory_budget > held ? options.memory_budget - held : 0;
+		}
+		packed = pack(old_data, new_data, blocks, workers, most);
 	}
 	const std::uint64_t held = base_held + (packed.old_bytes ? packed.old_view.size() : 0) +
 				   (packed.new_bytes ? packed.new_view.size() : 0);
@@ -165,11 +173,15 @@ std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<con
 
 struct Compare {
 	std::span<const std::byte> expected;
+	Release release = nullptr;
 
 	bool operator()(std::span<const std::byte> data) noexcept
 	{
 		if (data.size() > expected.size() || !std::ranges::equal(data, expected.first(data.size()))) {
 			return false;
+		}
+		if (release != nullptr) {
+			release(expected.first(data.size()));
 		}
 		expected = expected.subspan(data.size());
 		return true;
@@ -306,7 +318,7 @@ std::expected<void, Error> check_patch(std::span<const std::byte> old_data, std:
 	std::expected<void, Error> applied;
 	{
 		SpanSource source{patch};
-		Compare compare{new_data};
+		Compare compare{.expected = new_data, .release = layout.release};
 		ApplyOptions check;
 		check.memory_limit = std::numeric_limits<std::uint64_t>::max();
 		check.verify_old = false;
@@ -403,7 +415,7 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	const std::uint64_t inputs_held = old_data.size() + new_data.size();
+	const std::uint64_t inputs_held = layout.inputs_held.value_or(old_data.size() + new_data.size());
 	std::vector<Copy> copies = find_copies(predicted->old_prime_span(), new_data, workers, options, 1U,
 					       inputs_held + predicted->old_prime_size, LiteralPricing::kPlain);
 	if (options.stop.stop_requested()) {
@@ -466,18 +478,18 @@ std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byt
 		hashes.new_hash = hash_of(new_data, &workers);
 		hashes.chunks = hash_chunks(new_data, chunk_size, &workers);
 	}
-	std::expected<std::vector<std::byte>, Error> patch = finish_patch(std::move(prepared), old_data.size(),
-									  new_data.size(), hashes,
-									  {.level = options.level,
-									   .window_log = options.window_log,
-									   .codec = options.codec,
-									   .threads = workers.count(),
-									   .memory_budget = options.memory_budget,
-									   .held = old_data.size() + new_data.size(),
-									   .chunk_size = chunk_size,
-									   .group_content = layout.group_content,
-									   .raw_noise = true},
-									  nullptr, &workers);
+	std::expected<std::vector<std::byte>, Error> patch =
+		finish_patch(std::move(prepared), old_data.size(), new_data.size(), hashes,
+			     {.level = options.level,
+			      .window_log = options.window_log,
+			      .codec = options.codec,
+			      .threads = workers.count(),
+			      .memory_budget = options.memory_budget,
+			      .held = layout.inputs_held.value_or(old_data.size() + new_data.size()),
+			      .chunk_size = chunk_size,
+			      .group_content = layout.group_content,
+			      .raw_noise = true},
+			     nullptr, &workers);
 	if (!patch) {
 		return patch;
 	}
@@ -505,7 +517,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	if (std::expected<void, Error> valid = validate_options(options); !valid) {
 		return std::unexpected(std::move(valid.error()));
 	}
-	const std::uint64_t inputs_held = old_data.size() + new_data.size();
+	const std::uint64_t inputs_held = layout.inputs_held.value_or(old_data.size() + new_data.size());
 	const std::uint64_t chunk_size = layout.chunk_size != 0 ? layout.chunk_size : chunk_size_for(new_data.size());
 	const bool defer_workers = old_data.size() <= kDeferWorkers && new_data.size() <= kDeferWorkers;
 	const unsigned requested_workers = thread_count(options.threads);
@@ -524,18 +536,19 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	const bool same_format = old_image && new_image && old_image->format == new_image->format;
 	std::vector<Copy> copies = find_copies(old_data, new_data, workers, options,
 					       defer_workers ? requested_workers : 1U, inputs_held,
-					       same_format ? LiteralPricing::kPlain : LiteralPricing::kIndex);
+					       same_format ? LiteralPricing::kPlain : LiteralPricing::kIndex,
+					       layout.bounded, layout.release);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	PreparedPatch c0_prep = prepare_patch(old_data, new_data, copies, chunk_size, &workers);
+	PreparedPatch c0_prep = prepare_patch(old_data, new_data, copies, chunk_size, &workers, layout.release);
 	const std::uint64_t c0_raw = prepared_size(c0_prep);
 
 	PatchHashes hashes;
 	{
-		hashes.old_hash = hash_of(old_data, &workers);
-		hashes.new_hash = hash_of(new_data, &workers);
-		hashes.chunks = hash_chunks(new_data, chunk_size, &workers);
+		hashes.old_hash = hash_of(old_data, &workers, layout.release);
+		hashes.new_hash = hash_of(new_data, &workers, layout.release);
+		hashes.chunks = hash_chunks(new_data, chunk_size, &workers, layout.release);
 	}
 
 	const auto compress_c0 = [&](std::uint64_t extra_held) -> std::expected<std::vector<std::byte>, Error> {
@@ -562,7 +575,9 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		return winner;
 	};
 
-	if (!options.executable_aware) {
+	const bool old_prime_fits = !layout.bounded || options.memory_budget == 0 ||
+				    inputs_held + old_data.size() <= options.memory_budget;
+	if (!options.executable_aware || !old_prime_fits) {
 		release(copies);
 		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
 		return c0 ? finalize(std::move(*c0)) : c0;
@@ -638,7 +653,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 					       pending_held;
 		copies = find_copies(predicted->old_prime_span(), new_data, workers, options,
 				     defer_workers ? requested_workers : 1U,
-				     inputs_held + predicted->old_prime_size + retained, LiteralPricing::kPlain);
+				     inputs_held + predicted->old_prime_size + retained, LiteralPricing::kPlain,
+				     layout.bounded);
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
@@ -826,8 +842,10 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 {
 	try {
 		const DiffOptions chosen = resolved(options);
-		return chosen.profile == Profile::kFast ? fast_patch(old_data, new_data, chosen, layout)
-							: best_patch(old_data, new_data, chosen, layout);
+		// A bounded diff searches as the balanced profile does: the fast index would hold several bytes per old byte.
+		return chosen.profile == Profile::kFast && !layout.bounded
+			       ? fast_patch(old_data, new_data, chosen, layout)
+			       : best_patch(old_data, new_data, chosen, layout);
 	} catch (const std::exception &) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}

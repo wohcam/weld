@@ -36,7 +36,8 @@ Options:
   --level N         compression level for diff, 1 to 22 (default 3 with --fast, else 19)
   --window-log N    window or dictionary log for diff, 10 to 31 (default 23)
   --threads N       threads for diff and apply, 0 for every core (default 0)
-  --memory MIB      memory budget or limit in MiB, 0 for default (default 0)
+  --memory MIB      MiB diff aims to stay within (a target, not a ceiling) and apply may use, 0 for default
+                    (default 0)
   --no-exe          diff codes executables the general way only
   --no-map-old      apply reads old without a memory mapping (Linux only)
   --resume          apply keeps an unfinished new file as <new>.weld-partial and goes on from it

@@ -176,7 +176,7 @@ MappedFile::~MappedFile()
 	}
 }
 
-std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &path) noexcept
+std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &path, bool ahead) noexcept
 {
 	std::expected<InputFile, Error> file = InputFile::open(path);
 	if (!file) {
@@ -195,9 +195,20 @@ std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &p
 	if (view == nullptr) {
 		return std::unexpected(system_error("cannot map", path, error));
 	}
-	WIN32_MEMORY_RANGE_ENTRY range{view, static_cast<SIZE_T>(file->size())};
-	PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+	if (ahead) {
+		WIN32_MEMORY_RANGE_ENTRY range{view, static_cast<SIZE_T>(file->size())};
+		PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+	}
 	return MappedFile({static_cast<std::byte *>(view), static_cast<std::size_t>(file->size())});
+}
+
+void drop_resident(std::span<const std::byte> mapped) noexcept
+{
+	// Unlocking pages that are not locked takes them out of the working set. VirtualUnlock reads the range only.
+	if (!mapped.empty()) {
+		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+		VirtualUnlock(const_cast<std::byte *>(mapped.data()), mapped.size());
+	}
 }
 
 std::expected<MappedFile, Error> MappedFile::open(const InputFile &file) noexcept
