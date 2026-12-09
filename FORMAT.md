@@ -217,18 +217,21 @@ that needs more than `ApplyOptions::memory_limit` (or a safe share of physical m
 ## What weld writes
 
 weld's differ cuts the new file into chunks of the smallest power of two bytes, from 2 MiB, that
-makes at most 64 of them, puts chunks in a group until its streams
-reach 32 MiB, and its runs leave single zero bytes among `others`. It compresses every frame with
-one codec, zstd unless `DiffOptions::codec` says otherwise, stores a frame's content as it is when
-the codec does not make it smaller, sets the flags bit of the codec when a frame has it, and sets
-flags bit 1 when the patch is under 4096 bytes that way. When old and new are executables of
-one format and the general patch is at least a thousandth of new, it also writes two
-executable-aware patches and keeps the smallest of the three, the earlier on a tie. Each map comes
-from votes: in each copy of the patch before it, a reference field of old and the bytes at the
-same place in new name an old and a new target; each old target moves to the new target named most
-often, targets in a row that move alike form a block, and a block named fewer than twice is left
-out. None of this is part of the format: an applier accepts any `chunk_size`, any grouping of the
-chunks, any valid runs and any valid map.
+makes at most 64 of them, puts chunks in a group until its streams reach 32 MiB, and its runs leave
+single zero bytes among `others`. It compresses every frame with one codec, zstd unless
+`DiffOptions::codec` says otherwise, stores a frame's content as it is when the codec does not make
+it smaller, sets the flags bit of the codec when a frame has it, and sets flags bit 1 when the patch
+is under 4096 bytes that way. When old and new are executables of one format and the general patch
+is at least a thousandth of new, it also writes two executable-aware patches and keeps the smallest
+of the three, the earlier on a tie. Each map comes from votes: in each copy of the patch before it,
+a reference field of old and the bytes at the same place in new name an old and a new target; each
+old target moves to the new target named most often, targets in a row that move alike form a block,
+and a block named fewer than twice is left out. With `DiffOptions::profile` set to fast it finds
+copies through a hash index of old and writes the general patch only; set to max, it writes
+executable-aware patches until a map repeats the one before it, up to eight. With a memory budget
+smaller than old and new together, `diff_file` cuts smaller chunks and may leave out the search or
+the executable-aware patches. None of this is part of the format: an applier accepts any
+`chunk_size`, any grouping of the chunks, any valid runs and any valid map.
 
 ## Appendix: Executable rules 1
 

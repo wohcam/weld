@@ -97,6 +97,17 @@
   `<new>.weld-partial`, and a later apply keeps those of its chunks that match their hashes.
 - `diff` compresses in zstd jobs of 512 KiB, or a quarter of the window when that is larger, on up
   to eight workers, so compression no longer runs on one core for bodies under 4 MiB.
+- `DiffOptions::profile` and `weld diff --fast` and `--max`. The fast profile finds copies through a
+  hash index of the old file (an 8-byte key every 7 bytes) instead of a suffix array, tries the
+  continuation of the last copy first, keeps a copy whose equal bytes outweigh its differences,
+  codes executables the general way, compresses at level 3, and leaves stretches of the new file
+  that look random and match nothing in the old file uncompressed and unsearched. It diffs the
+  80 MB `node.exe` in about 0.3 s on four cores. The max profile codes executables against the old
+  file as predicted until the map repeats, at level 22; `--max` also picks LZMA2. `level` 0, the new
+  default, means the profile's level, so default patches do not change.
+- `diff_file` with a memory budget drops the two files' pages from memory as it reads them, and
+  keeps a diff whose files are larger than the budget within it: smaller chunks, no suffix search
+  that would not fit, no executable candidates when old's copy would not fit.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with
   `std::expected` errors, a memory limit, old-file verification and cancellation.
 - `weld::diff_file`, `weld::apply_file` and `weld::inspect_file`, which write through a temporary
