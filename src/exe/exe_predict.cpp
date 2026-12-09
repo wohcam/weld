@@ -60,6 +60,7 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 		   std::span<const Copy> copies, std::vector<Vote> &votes)
 {
 	const Section *section = nullptr;
+	const bool pe = container_of(new_image.format) == Container::kPe;
 	for (const Copy &c : copies) {
 		auto r = std::ranges::lower_bound(old_refs, c.old_pos, {}, &Reference::location);
 		for (; r != old_refs.end() && r->location + r->width <= c.old_pos + c.length; ++r) {
@@ -80,12 +81,11 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 				anchor = *address + r->pc_offset;
 			} else if (r->kind == Kind::kEhHdr) {
 				continue;
-			} else if (r->kind == Kind::kAbs64 && new_image.format == ExeFormat::kPe) {
+			} else if (r->kind == Kind::kAbs64 && pe) {
 				anchor = std::uint64_t{0} - new_image.base;
 			}
 			const std::uint64_t target = r->negated ? anchor - value : value + anchor;
-			const bool valid = new_image.format == ExeFormat::kPe ? target < new_image.image_size
-									      : is_target(new_image, target);
+			const bool valid = pe ? target < new_image.image_size : is_target(new_image, target);
 			if (valid) {
 				votes.push_back({.old_target = r->target, .new_target = target});
 			}

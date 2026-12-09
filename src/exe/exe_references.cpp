@@ -1093,7 +1093,8 @@ private:
 
 	bool code_target(std::uint64_t target) const noexcept
 	{
-		return image_.format == ExeFormat::kPe ? target < image_.image_size : is_target(image_, target);
+		return container_of(image_.format) == Container::kPe ? target < image_.image_size
+								     : is_target(image_, target);
 	}
 
 	bool function_starts(std::vector<std::uint64_t> &starts)
@@ -1471,20 +1472,23 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 			const ReferenceSink &found, Workers *workers)
 {
 	Finder finder(image, file, taken, budget, found, workers);
-	if (image.format == ExeFormat::kPe) {
+	switch (container_of(image.format)) {
+	case Container::kPe:
 		if (!finder.pe_tables()) {
 			return false;
 		}
-	} else {
+		break;
+	case Container::kElf:
 		if (!finder.eh_frame()) {
 			return false;
 		}
 		finder.elf_tables();
+		break;
 	}
 	if (!finder.code()) {
 		return false;
 	}
-	if (image.format == ExeFormat::kElf && image.fixed_address) {
+	if (image.fixed_address) {
 		finder.data_words();
 	}
 	return true;

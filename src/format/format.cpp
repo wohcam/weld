@@ -352,8 +352,7 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 		return std::unexpected(std::move(map_frame.error()));
 	}
 	exe.map_frame = *map_frame;
-	if (exe.format != static_cast<std::uint64_t>(ExeFormat::kPe) &&
-	    exe.format != static_cast<std::uint64_t>(ExeFormat::kElf)) {
+	if (format_traits(exe.format) == nullptr) {
 		return std::unexpected(
 			make_error(ErrorCode::kInvalidPatch, input.offset(), "the executable format is unknown"));
 	}
@@ -415,7 +414,7 @@ PatchInfo patch_info(const Header &header) noexcept
 	info.memory = memory_needed(header);
 	info.executable_aware = header.executable_aware();
 	if (info.executable_aware) {
-		info.executable_format = header.exe.format == static_cast<std::uint64_t>(ExeFormat::kPe)
+		info.executable_format = format_traits(header.exe.format)->container == Container::kPe
 						 ? ExecutableFormat::kPe
 						 : ExecutableFormat::kElf;
 		info.map_blocks = header.exe.map_blocks;

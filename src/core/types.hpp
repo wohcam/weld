@@ -29,8 +29,60 @@ struct Copy {
 // stretch's pages.
 using Release = void (*)(std::span<const std::byte> done) noexcept;
 
+// What holds an executable's code and tables.
+enum class Container : std::uint8_t { kPe, kElf };
+// The instruction set of an executable's code.
+enum class Isa : std::uint8_t { kX64 };
+
 // The values are the patch header's exe_format.
 enum class ExeFormat : std::uint8_t { kPe = 1, kElf = 2 };
+
+// Each exe_format names one container and one instruction set, which the file states as machine: PE Machine or ELF
+// e_machine. relative is the type of an ELF RELATIVE relocation.
+struct FormatTraits {
+	ExeFormat format = ExeFormat::kPe;
+	Container container = Container::kPe;
+	Isa isa = Isa::kX64;
+	std::uint32_t machine = 0;
+	std::uint32_t relative = 0;
+};
+
+inline constexpr std::array<FormatTraits, 2> kFormats = {{
+	{.format = ExeFormat::kPe, .container = Container::kPe, .isa = Isa::kX64, .machine = 0x8664},
+	{.format = ExeFormat::kElf, .container = Container::kElf, .isa = Isa::kX64, .machine = 62, .relative = 8},
+}};
+
+// The format with this exe_format value, if any.
+constexpr const FormatTraits *format_traits(std::uint64_t value) noexcept
+{
+	for (const FormatTraits &t : kFormats) {
+		if (static_cast<std::uint64_t>(t.format) == value) {
+			return &t;
+		}
+	}
+	return nullptr;
+}
+
+// The format of a container whose files state this machine, if weld reads it.
+constexpr const FormatTraits *format_traits(Container container, std::uint32_t machine) noexcept
+{
+	for (const FormatTraits &t : kFormats) {
+		if (t.container == container && t.machine == machine) {
+			return &t;
+		}
+	}
+	return nullptr;
+}
+
+constexpr Container container_of(ExeFormat format) noexcept
+{
+	return format_traits(static_cast<std::uint64_t>(format))->container;
+}
+
+constexpr Isa isa_of(ExeFormat format) noexcept
+{
+	return format_traits(static_cast<std::uint64_t>(format))->isa;
+}
 
 // Runs read(context) and returns false instead of ending the process when read touches a page of mapped, a mapped
 // file, that cannot be read.

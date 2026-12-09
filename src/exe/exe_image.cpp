@@ -17,7 +17,6 @@
 namespace weld::detail {
 namespace {
 
-constexpr std::uint16_t kMachineAmd64 = 0x8664;
 constexpr std::uint16_t kPe32Plus = 0x20B;
 constexpr std::uint32_t kCodeSection = 0x20;
 constexpr std::uint32_t kExecutable = 0x20000000;
@@ -25,7 +24,6 @@ constexpr unsigned kBaseRelocDirectory = 5;
 constexpr unsigned kExceptionDirectory = 3;
 constexpr unsigned kRelocDir64 = 10;
 
-constexpr std::uint16_t kElfX8664 = 62;
 constexpr std::uint16_t kElfExec = 2;
 constexpr std::uint32_t kPtLoad = 1;
 constexpr std::uint32_t kPtGnuEhFrame = 0x6474E550;
@@ -35,7 +33,6 @@ constexpr std::uint32_t kShtNobits = 8;
 constexpr std::uint32_t kShtRelr = 19;
 constexpr std::uint64_t kShfAlloc = 2;
 constexpr std::uint64_t kShfExecinstr = 4;
-constexpr std::uint32_t kRelative = 8;
 
 template<class T> bool reserve(std::vector<T> &out, std::uint64_t count, std::uint64_t units, TableBudget &budget)
 {
@@ -98,7 +95,11 @@ std::expected<Image, ImageError> parse_pe(ExeFile &file, TableBudget &budget)
 		return std::unexpected(ImageError::kUnknownFormat);
 	}
 	const std::uint64_t pe = file.le(0x3C, 4);
-	if (!file.fits(pe, 24) || file.le(pe, 4) != 0x00004550 || file.le(pe + 4, 2) != kMachineAmd64) {
+	if (!file.fits(pe, 24) || file.le(pe, 4) != 0x00004550) {
+		return std::unexpected(ImageError::kUnknownFormat);
+	}
+	const FormatTraits *traits = format_traits(Container::kPe, static_cast<std::uint32_t>(file.le(pe + 4, 2)));
+	if (traits == nullptr) {
 		return std::unexpected(ImageError::kUnknownFormat);
 	}
 	const std::uint64_t sections = file.le(pe + 6, 2);
@@ -112,7 +113,7 @@ std::expected<Image, ImageError> parse_pe(ExeFile &file, TableBudget &budget)
 		return std::unexpected(ImageError::kOutsideFile);
 	}
 	Image image;
-	image.format = ExeFormat::kPe;
+	image.format = traits->format;
 	image.base = file.le(opt + 24, 8);
 	const std::uint64_t size_of_image = file.le(opt + 56, 4);
 	image.image_size = size_of_image;
@@ -212,11 +213,12 @@ template<class Place> void for_each_relr(ExeFile &file, const Section &s, const 
 	}
 }
 
-// Calls place(r_offset) for each R_X86_64_RELATIVE entry of an SHT_RELA section.
-template<class Place> void for_each_relative(ExeFile &file, const Section &s, const Place &place)
+// Calls place(r_offset) for each RELATIVE entry of an SHT_RELA section.
+template<class Place>
+void for_each_relative(ExeFile &file, const Section &s, std::uint32_t relative, const Place &place)
 {
 	for (std::uint64_t o = s.offset; o + 24 <= s.offset + s.size; o += 24) {
-		if (static_cast<std::uint32_t>(file.le(o + 8, 8)) == kRelative) {
+		if (static_cast<std::uint32_t>(file.le(o + 8, 8)) == relative) {
 			place(file.le(o, 8));
 		}
 	}
@@ -249,12 +251,15 @@ SectionName section_name(ExeFile &file, Range names, std::uint64_t name)
 
 std::expected<Image, ImageError> parse_elf(ExeFile &file, TableBudget &budget)
 {
-	if (!file.fits(0, 64) || file.le(0, 4) != 0x464C457F || file.le(4, 1) != 2 || file.le(5, 1) != 1 ||
-	    file.le(18, 2) != kElfX8664) {
+	if (!file.fits(0, 64) || file.le(0, 4) != 0x464C457F || file.le(4, 1) != 2 || file.le(5, 1) != 1) {
+		return std::unexpected(ImageError::kUnknownFormat);
+	}
+	const FormatTraits *traits = format_traits(Container::kElf, static_cast<std::uint32_t>(file.le(18, 2)));
+	if (traits == nullptr) {
 		return std::unexpected(ImageError::kUnknownFormat);
 	}
 	Image image;
-	image.format = ExeFormat::kElf;
+	image.format = traits->format;
 	image.fixed_address = file.le(16, 2) == kElfExec;
 	const std::uint64_t phoff = file.le(32, 8);
 	const std::uint64_t shoff = file.le(40, 8);
@@ -338,7 +343,7 @@ std::expected<Image, ImageError> parse_elf(ExeFile &file, TableBudget &budget)
 		if (s.relr) {
 			for_each_relr(file, s, counted);
 		} else if (s.rela) {
-			for_each_relative(file, s, counted);
+			for_each_relative(file, s, traits->relative, counted);
 		}
 	}
 	if (!reserve(image.relocated, count, TableBudget::kEntry, budget)) {
@@ -348,7 +353,7 @@ std::expected<Image, ImageError> parse_elf(ExeFile &file, TableBudget &budget)
 		if (s.relr) {
 			for_each_relr(file, s, add);
 		} else if (s.rela) {
-			for_each_relative(file, s, add);
+			for_each_relative(file, s, traits->relative, add);
 		}
 	}
 	return image;
