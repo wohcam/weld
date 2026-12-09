@@ -205,7 +205,8 @@ struct Predicted {
 
 std::expected<void, Error> validate_options(const DiffOptions &options) noexcept
 {
-	if (options.profile != Profile::kFast && options.profile != Profile::kBalanced) {
+	if (options.profile != Profile::kFast && options.profile != Profile::kBalanced &&
+	    options.profile != Profile::kMax) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the profile is unknown"));
 	}
 	if (options.level < 1 || options.level > ZSTD_maxCLevel()) {
@@ -232,9 +233,20 @@ DiffOptions resolved(const DiffOptions &options)
 {
 	constexpr int kFastLevel = 3;
 	constexpr int kLevel = 19;
+	constexpr int kMaxLevel = 22;
 	DiffOptions out = options;
 	if (out.level == 0) {
-		out.level = options.profile == Profile::kFast ? kFastLevel : kLevel;
+		switch (options.profile) {
+		case Profile::kFast:
+			out.level = kFastLevel;
+			break;
+		case Profile::kMax:
+			out.level = kMaxLevel;
+			break;
+		case Profile::kBalanced:
+			out.level = kLevel;
+			break;
+		}
 	}
 	return out;
 }
@@ -510,7 +522,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 							std::span<const std::byte> new_data, const DiffOptions &options,
 							const DiffLayout &layout)
 {
-	constexpr int kCandidates = 2;
+	// The max profile goes on until a map repeats the one before it.
+	const int candidates = options.profile == Profile::kMax ? 8 : 2;
 	constexpr std::uint64_t kSkipBelow = 1000;
 	constexpr std::uint64_t kFastCompressRawRatio = 150;
 	constexpr std::uint64_t kSkipC0MinRaw = std::uint64_t{32} << 10;
@@ -619,7 +632,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	std::vector<PendingCandidate> pending;
 	std::vector<Block> prev_map;
 	bool have_prev_map = false;
-	for (int candidate = 0; candidate < kCandidates; ++candidate) {
+	for (int candidate = 0; candidate < candidates; ++candidate) {
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
@@ -628,7 +641,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			map = vote_map(*new_image, new_data, old_refs, entry_copies(copies, chunk_size), &workers);
 		}
 		release(copies);
-		if (candidate + 1 == kCandidates) {
+		if (candidate + 1 == candidates) {
 			release(old_refs);
 		}
 		if (have_prev_map && map == prev_map) {
@@ -661,7 +674,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		PreparedPatch cand_prep =
 			prepare_patch(predicted->old_prime_span(), new_data, copies, chunk_size, &workers);
 		predicted->release_old_prime();
-		if (candidate + 1 == kCandidates) {
+		if (candidate + 1 == candidates) {
 			release(copies);
 		}
 		const std::uint64_t cand_raw = prepared_size(cand_prep) + predicted->map_bytes.size();
@@ -685,7 +698,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		}
 
 		const bool defer_compress =
-			candidate + 1 == kCandidates ||
+			candidate + 1 == candidates ||
 			(workers.count() > 1 && (options.memory_budget == 0 || prepared_capacity(cand_prep) <= c0_raw));
 		if (defer_compress) {
 			pending.push_back({.prepared = std::move(cand_prep),

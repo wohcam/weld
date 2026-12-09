@@ -32,8 +32,9 @@ constexpr std::string_view kHelp = R"(Usage:
 Options:
   --force           replace an existing output file
   --fast            diff quickly through a hash index, for a larger patch
+  --max             diff slowly for the smallest patch, with LZMA2 unless --codec says otherwise
   --codec NAME      how diff compresses: zstd, lzma2, lz4 or raw (default zstd)
-  --level N         compression level for diff, 1 to 22 (default 3 with --fast, else 19)
+  --level N         compression level for diff, 1 to 22 (default 3 with --fast, 22 with --max, else 19)
   --window-log N    window or dictionary log for diff, 10 to 31 (default 23)
   --threads N       threads for diff and apply, 0 for every core (default 0)
   --memory MIB      MiB diff aims to stay within (a target, not a ceiling) and apply may use, 0 for default
@@ -51,6 +52,7 @@ struct Arguments {
 	std::vector<std::string> paths;
 	std::string old;
 	weld::DiffOptions diff;
+	bool codec_given = false;
 	weld::ApplyOptions apply;
 	weld::FileOptions file;
 };
@@ -129,6 +131,8 @@ int run(std::span<char *> argv)
 			arguments.diff.executable_aware = false;
 		} else if (argument == "--fast") {
 			arguments.diff.profile = weld::Profile::kFast;
+		} else if (argument == "--max") {
+			arguments.diff.profile = weld::Profile::kMax;
 		} else if (argument == "--level" || argument == "--window-log" || argument == "--threads") {
 			int *value = &arguments.diff.threads;
 			if (argument == "--level") {
@@ -156,6 +160,7 @@ int run(std::span<char *> argv)
 				return usage("--codec needs zstd, lzma2, lz4 or raw");
 			}
 			arguments.diff.codec = *codec;
+			arguments.codec_given = true;
 			++i;
 		} else if (argument == "--old") {
 			if (i + 1 == argv.size()) {
@@ -192,6 +197,9 @@ int run(std::span<char *> argv)
 	}
 	if (arguments.command == "info") {
 		return info(weld::inspect_file(arguments.paths[0]));
+	}
+	if (arguments.diff.profile == weld::Profile::kMax && !arguments.codec_given) {
+		arguments.diff.codec = weld::Codec::kLzma2;
 	}
 	arguments.apply.threads = arguments.diff.threads;
 	if (arguments.command == "verify") {

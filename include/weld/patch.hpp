@@ -28,9 +28,10 @@ WELD_EXPORT using Hash = std::array<std::byte, 32>;
 WELD_EXPORT enum class Codec : std::uint8_t { kRaw, kZstd, kLzma2, kLz4 };
 
 // How diff searches for what new shares with old. kFast finds copies through a hash index of old instead of a
-// suffix array and codes every file the general way, trading patch size for diff time. Patches of every profile
-// apply the same way.
-WELD_EXPORT enum class Profile : std::uint8_t { kFast, kBalanced };
+// suffix array and codes every file the general way, trading patch size for diff time. kMax goes on coding
+// executables against old as predicted until the prediction settles, trading diff time for patch size; with LZMA2,
+// which weld diff --max picks, its patches are the smallest. Patches of every profile apply the same way.
+WELD_EXPORT enum class Profile : std::uint8_t { kFast, kBalanced, kMax };
 
 // What an executable-aware patch reads old as.
 WELD_EXPORT enum class ExecutableFormat : std::uint8_t { kNone, kPe, kElf };
@@ -71,7 +72,7 @@ WELD_EXPORT struct ApplyOptions {
 
 WELD_EXPORT struct DiffOptions {
 	Profile profile = Profile::kBalanced;
-	// 1 to 22 for every codec, or 0 for the profile's: 3 for kFast, 19 otherwise. LZMA2 maps it onto xz's presets 0
+	// 1 to 22 for every codec, or 0 for the profile's: 3 for kFast, 19 for kBalanced, 22 for kMax. LZMA2 maps it onto xz's presets 0
 	// to 9, extreme from 19, and LZ4 runs fast below 3 and high-compression to 12 from it.
 	int level = 0;
 	// zstd's window and LZMA2's dictionary, as a power of two.

@@ -158,6 +158,16 @@ TEST(RoundTrip, FastProfileFindsCopiesAmidNoise)
 	EXPECT_EQ(*rebuilt, new_data);
 }
 
+TEST(RoundTrip, TheMaxProfileCodesOtherFilesAsTheBalancedOne)
+{
+	const Bytes old_data = random_bytes(200'000, 71, 16);
+	const Bytes new_data = weld_test::mutate(old_data, 72, 10);
+	const auto max = weld::diff(old_data, new_data, {.profile = weld::Profile::kMax, .level = 19});
+	ASSERT_TRUE(max.has_value());
+	EXPECT_EQ(*max, *weld::diff(old_data, new_data, {.level = 19}));
+	expect_round_trip(old_data, new_data, "max", 0, weld::Profile::kMax);
+}
+
 TEST(RoundTrip, ManyChunks)
 {
 	const Bytes old_data = random_bytes(3'000'000, 11, 16);
