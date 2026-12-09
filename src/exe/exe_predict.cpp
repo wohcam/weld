@@ -107,6 +107,16 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 				}
 				continue;
 			}
+			// A copy of a symbol table may pair two different symbols: an ELF symbol votes only when new's entry
+			// has its type, section and size, and a Mach-O one, which has no size, never does.
+			if (r->kind == Kind::kSymbol) {
+				if (container_of(new_image.format) != Container::kElf || at < 4 ||
+				    new_file.size() - at < 16 ||
+				    symbol_check(load_le(new_file, at - 4, 4), load_le(new_file, at + 8, 8)) !=
+					    r->pair) {
+					continue;
+				}
+			}
 			std::uint64_t value = load_le(new_file, at, r->width);
 			std::uint64_t anchor = r->bias;
 			if (r->bits != 0) {

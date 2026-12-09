@@ -64,7 +64,7 @@ constexpr bool is_instruction(Kind kind) noexcept
 // address of .eh_frame_hdr or of a Mach-O header, or the first function of an __unwind_info page. When bits is not 0,
 // only the field's low bits bits hold the value, the others staying as they are. An ARM64 instruction field holds the
 // instruction, its immediate coding the target as its kind says; pair is the distance in instructions from a low-12
-// field to its ADRP.
+// field to its ADRP, and for a symbol a check of its entry.
 struct Reference {
 	std::uint64_t location = 0;
 	std::uint64_t target = 0;
@@ -79,6 +79,13 @@ struct Reference {
 	std::uint8_t bits = 0;
 	std::int16_t pair = 0;
 };
+
+// A 16-bit check of a symbol entry: the 4 bytes before its value and, for ELF, its size.
+constexpr std::int16_t symbol_check(std::uint64_t before, std::uint64_t size) noexcept
+{
+	const std::uint64_t x = before ^ size;
+	return static_cast<std::int16_t>((x ^ (x >> 16U) ^ (x >> 32U) ^ (x >> 48U)) & 0xFFFFU);
+}
 
 // The most references the finder hands a sink at once.
 inline constexpr std::size_t kReferenceBatch = 1024;

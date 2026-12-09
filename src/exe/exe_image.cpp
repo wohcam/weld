@@ -29,8 +29,10 @@ constexpr std::uint16_t kElfExec = 2;
 constexpr std::uint32_t kPtLoad = 1;
 constexpr std::uint32_t kPtGnuEhFrame = 0x6474E550;
 constexpr std::uint32_t kShtProgbits = 1;
+constexpr std::uint32_t kShtSymtab = 2;
 constexpr std::uint32_t kShtRela = 4;
 constexpr std::uint32_t kShtNobits = 8;
+constexpr std::uint32_t kShtDynsym = 11;
 constexpr std::uint32_t kShtRelr = 19;
 constexpr std::uint64_t kShfAlloc = 2;
 constexpr std::uint64_t kShfExecinstr = 4;
@@ -320,6 +322,9 @@ std::expected<Image, ImageError> parse_elf(ExeFile &file, TableBudget &budget)
 		s.allocated = (flags & kShfAlloc) != 0;
 		s.rela = type == kShtRela && file.le(h + 56, 8) == 24;
 		s.relr = type == kShtRelr && file.le(h + 56, 8) == 8;
+		if ((type == kShtSymtab || type == kShtDynsym) && file.le(h + 56, 8) == 24 && s.size != 0) {
+			(type == kShtSymtab ? image.symbols : image.dynamic_symbols) = {s.offset, s.size};
+		}
 		if (s.name == SectionName::kEhFrame && s.size != 0) {
 			image.eh_frame = {s.offset, s.size};
 		}

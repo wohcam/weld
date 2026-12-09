@@ -383,8 +383,11 @@ ELF:
    augmentation length that follows `pc_begin` and `pc_range` lie inside the record and are not 0,
    the LSDA pointer there: pc-relative for LSDA encoding 0x1B, anchor 0 for 0x03.
 2. `abs64`: the 8 bytes at each relocated place, anchor 0.
-3. `rela`: `r_offset` and `r_addend` of every entry of the `SHT_RELA` sections, anchor 0.
-4. `ehhdr`: when `.eh_frame_hdr` has at least 12 bytes, version 1 and the encodings 0x1B, 0x03 and
+3. `symbol`: in the last `SHT_DYNSYM` (11) section with 24-byte entries, then in the last
+   `SHT_SYMTAB` (2) one, each entry's 8-byte value (at 8) when its section index (2 bytes at 6) is
+   from 1 to 0xFEFF and its type (the low 4 bits of byte 4) is not 6, anchor 0.
+4. `rela`: `r_offset` and `r_addend` of every entry of the `SHT_RELA` sections, anchor 0.
+5. `ehhdr`: when `.eh_frame_hdr` has at least 12 bytes, version 1 and the encodings 0x1B, 0x03 and
    0x3B: `eh_frame_ptr` (pc-relative, anchor its own address), then both 4-byte fields of each table
    entry, as many as its count and the section hold, signed, anchor the address that the offset of
    `.eh_frame_hdr` maps back to (no table fields when it maps back to none).
@@ -414,7 +417,7 @@ Mach-O:
 
 All formats:
 
-5. x86-64: `rel32`, `rip32` and `abs32`: each code section with bytes in the file is swept from its
+6. x86-64: `rel32`, `rip32` and `abs32`: each code section with bytes in the file is swept from its
    start. At each offset one instruction is decoded from at most 15 bytes, which stop at the
    section's end and at the next function start. The function starts are the address in the first
    field of every PE function entry and the address each `pc_begin` read above names, whether or
@@ -424,11 +427,7 @@ All formats:
    or RIP-relative disp32 is a pc-relative field whose anchor is the end of the instruction. In a
    file with fixed addresses, a 4-byte immediate and a disp32 that is not RIP-relative are fields
    with anchor 0.
-6. `data64`, in a file with fixed addresses: each 8 bytes that start at an offset that is a
-   multiple of 8 and lie inside an allocated section that is not code and whose name does not
-   start with `.eh_frame` or `.rela`, anchor 0.
-
-5. ARM64: each code section is read as 4-byte words `w` from its start, as many as fit in it; a
+6. ARM64: each code section is read as 4-byte words `w` from its start, as many as fit in it; a
    word's address is the section's address plus its distance from the section's start. Fields are
    whole words, kept only when the address they name, for a word at address `a`, is one of the
    targets (for PE, below SizeOfImage):
@@ -453,6 +452,9 @@ All formats:
      load empties `Rt` when bit 26 is clear; B.cond, CBZ, CBNZ, TBZ and TBNZ change nothing; any
      other word, `adr` included, empties register `w & 1F`. Each code section's sweep starts with no
      register holding a page.
+7. `data64`, in a file with fixed addresses: each 8 bytes that start at an offset that is a
+   multiple of 8 and lie inside an allocated section that is not code and whose name does not
+   start with `.eh_frame` or `.rela`, anchor 0.
 
 The x86-64 instruction decoder is weld's own, in `src/x86_decode.cpp`. Its tables are part of these
 rules: which bytes form an instruction, its length, and where its rel32, RIP-relative disp32,

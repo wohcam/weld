@@ -386,6 +386,24 @@ public:
 		if (file_.failed()) {
 			return;
 		}
+		// The values of the symbols defined in a section, other than thread-local ones.
+		for (const Range symbols : {image_.dynamic_symbols, image_.symbols}) {
+			each_strided(static_cast<std::size_t>(symbols.size / 24), symbols.offset, 24, 24,
+				     [&](auto &src, std::size_t from, std::size_t to, Batch &out, TakenSlice &taken) {
+					     for (std::size_t i = from; i < to; ++i) {
+						     const std::uint64_t entry =
+							     symbols.offset + (std::uint64_t{24} * i);
+						     const std::uint64_t index = src.le(entry + 6, 2);
+						     if (index != 0 && index < 0xFF00 &&
+							 (src.le(entry + 4, 1) & 0xFU) != 6) {
+							     symbol(src, out, taken, entry + 8, src.le(entry + 16, 8));
+						     }
+					     }
+				     });
+			if (file_.failed()) {
+				return;
+			}
+		}
 		for (const Section &s : image_.sections) {
 			if (!s.rela) {
 				continue;
@@ -764,7 +782,7 @@ public:
 				     for (std::size_t i = from; i < to; ++i) {
 					     const std::uint64_t entry = symbols.offset + (std::uint64_t{16} * i);
 					     if (src.le(entry + 5, 1) != 0) {
-						     absolute(src, out, taken, entry + 8, 8, Kind::kSymbol, 0);
+						     symbol(src, out, taken, entry + 8, 0);
 					     }
 				     }
 			     });
@@ -1277,6 +1295,22 @@ private:
 		}
 		const std::uint64_t scopes = (header & (std::uint64_t{1} << 21U)) != 0 ? 0 : epilogs;
 		return after + (4 * scopes) + (4 * codes);
+	}
+
+	// A symbol's 8-byte value, anchor 0, with a check of the 4 bytes before it and of its size.
+	template<class Src>
+	void symbol(Src &src, Batch &out, TakenSlice &taken, std::uint64_t location, std::uint64_t size)
+	{
+		const std::uint64_t value = src.le(location, 8);
+		if (is_target(image_, value)) {
+			keep(out, taken,
+			     {.location = location,
+			      .target = value,
+			      .value = value,
+			      .width = 8,
+			      .kind = Kind::kSymbol,
+			      .pair = symbol_check(src.le(location - 4, 4), size)});
+		}
 	}
 
 	static void keep(Batch &out, TakenSlice &taken, const Reference &r)

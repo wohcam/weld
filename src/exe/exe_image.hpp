@@ -92,10 +92,11 @@ struct Image {
 	// Sorted file offsets of 8-byte places the loader relocates: PE DIR64, ELF RELATIVE and SHT_RELR, and Mach-O
 	// rebase opcodes.
 	std::vector<std::uint64_t> relocated;
-	// Mach-O: the rebased pointers of the chains of fixups in chain order, the nlist_64 symbol table and
-	// __unwind_info.
-	std::vector<ChainedPlace> chained;
+	// The symbol table: Mach-O nlist_64 entries or ELF .symtab, and ELF .dynsym.
 	Range symbols;
+	Range dynamic_symbols;
+	// Mach-O: the rebased pointers of the chains of fixups in chain order, and __unwind_info.
+	std::vector<ChainedPlace> chained;
 	Range unwind_info;
 	// PE RUNTIME_FUNCTION entries, 12 bytes each.
 	Range pdata;
