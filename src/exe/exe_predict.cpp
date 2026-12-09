@@ -110,9 +110,10 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 			// A copy of a symbol table may pair two different symbols: an ELF symbol votes only when new's entry
 			// has its type, section and size, and a Mach-O one, which has no size, never does.
 			if (r->kind == Kind::kSymbol) {
+				const unsigned width = r->width;
 				if (container_of(new_image.format) != Container::kElf || at < 4 ||
-				    new_file.size() - at < 16 ||
-				    symbol_check(load_le(new_file, at - 4, 4), load_le(new_file, at + 8, 8)) !=
+				    new_file.size() - at < 2 * std::uint64_t{width} ||
+				    symbol_check(load_le(new_file, at - 4, 4), load_le(new_file, at + width, width)) !=
 					    r->pair) {
 					continue;
 				}
@@ -138,7 +139,7 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 				anchor = *address + r->pc_offset;
 			} else if (r->kind == Kind::kEhHdr || r->kind == Kind::kUnwind24) {
 				continue;
-			} else if (r->kind == Kind::kAbs64 && pe) {
+			} else if ((r->kind == Kind::kAbs64 || r->kind == Kind::kAbs32) && pe) {
 				anchor = std::uint64_t{0} - new_image.base;
 			}
 			const std::uint64_t target = r->negated ? anchor - value : value + anchor;
@@ -374,7 +375,7 @@ void sort_moved(std::vector<std::uint32_t> &values, std::vector<std::uint32_t> &
 }
 
 // Rebuilds a PE file's base relocation directory as the map predicts it: the relocated places, moved and sorted, as
-// DIR64 blocks from the directory's start. Each 4-byte word inside both the directory and the blocks that no kept
+// DIR64 blocks, or HIGHLOW blocks for PE32, from the directory's start. Each 4-byte word inside both the directory and the blocks that no kept
 // field touches takes the blocks' bytes, and those that change go through emit. Returns false when the budget or
 // capacity would be exceeded.
 template<class Emit>
@@ -413,6 +414,7 @@ bool rebuild_relocations(const Image &image, ExeFile &old, std::span<const Block
 	}
 	std::vector<std::uint32_t> spare;
 	sort_moved(moved, spare);
+	const std::uint32_t type = pointer_of(image.format) == 8 ? 0xA000U : 0x3000U;
 	bool clear = true;
 	for (std::uint64_t at = table.offset; at < table.offset + table.size && clear; at += 8) {
 		clear = !taken_any(taken, at,
@@ -460,8 +462,8 @@ bool rebuild_relocations(const Image &image, ExeFile &old, std::span<const Block
 			put(static_cast<std::uint32_t>(8 + (2 * entries)));
 		}
 		for (std::size_t k = i; k < j && words < room; k += 2) {
-			const std::uint32_t low = 0xA000U | (moved[k] & 0xFFFU);
-			put(k + 1 < j ? low | ((0xA000U | (moved[k + 1] & 0xFFFU)) << 16U) : low);
+			const std::uint32_t low = type | (moved[k] & 0xFFFU);
+			put(k + 1 < j ? low | ((type | (moved[k + 1] & 0xFFFU)) << 16U) : low);
 		}
 		i = j;
 	}

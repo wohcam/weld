@@ -47,7 +47,8 @@ struct Section {
 	SectionName name = SectionName::kOther;
 	bool code = false;
 	bool allocated = false;
-	// ELF SHT_RELA with 24-byte entries, and SHT_RELR with 8-byte entries.
+	// The ELF relocations the rules read: SHT_RELA with 24-byte entries in ELF64 and SHT_REL with 8-byte entries in
+	// ELF32, and SHT_RELR with entries of a pointer's size.
 	bool rela = false;
 	bool relr = false;
 };
@@ -89,8 +90,8 @@ struct Image {
 	// ELF ET_EXEC: code and data hold absolute addresses that no relocation records.
 	bool fixed_address = false;
 	std::vector<Section> sections;
-	// Sorted file offsets of 8-byte places the loader relocates: PE DIR64, ELF RELATIVE and SHT_RELR, and Mach-O
-	// rebase opcodes.
+	// Sorted file offsets of the places of a pointer's size that the loader relocates: PE DIR64 or HIGHLOW, ELF
+	// RELATIVE and SHT_RELR, and Mach-O rebase opcodes.
 	std::vector<std::uint64_t> relocated;
 	// The symbol table: Mach-O nlist_64 entries or ELF .symtab, and ELF .dynsym.
 	Range symbols;

@@ -31,6 +31,7 @@ enum class Kind : std::uint8_t {
 	kEhHdr,
 	kEhFrame,
 	kData64,
+	kData32,
 	// Mach-O: an nlist_64 symbol's value, a rebased pointer of a chain of fixups, and an __unwind_info compressed
 	// entry's function offset from its page's first function.
 	kSymbol,
@@ -48,10 +49,9 @@ enum class Kind : std::uint8_t {
 	kLoadLow12,
 };
 
-inline constexpr std::array<std::string_view, 20> kKindNames = {"rel32",  "rip32",   "abs32",    "abs64",   "pdata",
-								"unwind", "rela",    "ehhdr",    "ehframe", "data64",
-								"symbol", "chained", "unwind24", "b26",     "b19",
-								"b14",    "adr",     "adrp",     "add12",   "ldst12"};
+inline constexpr std::array<std::string_view, 21> kKindNames = {
+	"rel32",  "rip32",   "abs32",    "abs64", "pdata", "unwind", "rela", "ehhdr", "ehframe", "data64", "data32",
+	"symbol", "chained", "unwind24", "b26",   "b19",   "b14",    "adr",  "adrp",  "add12",   "ldst12"};
 
 // Whether a field is an ARM64 instruction, whose value is the whole instruction.
 constexpr bool is_instruction(Kind kind) noexcept

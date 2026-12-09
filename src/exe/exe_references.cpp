@@ -54,6 +54,15 @@ std::int64_t sign_extend32(std::uint64_t v) noexcept
 	return static_cast<std::int32_t>(static_cast<std::uint32_t>(v));
 }
 
+template<bool Mode32> Instruction decode_fast(const std::byte *code) noexcept
+{
+	if constexpr (Mode32) {
+		return decode_instruction32_15(code);
+	} else {
+		return decode_instruction_15(code);
+	}
+}
+
 // The taken-bytes bitmap for one piece covering [lo, hi). Interior bitmap bytes belong exclusively to this piece and
 // use plain loads/stores; only the boundary bytes that can share a byte with a neighbour piece use atomic operations.
 class TakenSlice {
@@ -386,17 +395,22 @@ public:
 		if (file_.failed()) {
 			return;
 		}
-		// The values of the symbols defined in a section, other than thread-local ones.
+		// The values of the symbols defined in a section, other than thread-local ones. An ELF32 entry holds the
+		// value, size, type and section index at 4, 8, 12 and 14, an ELF64 one at 8, 16, 4 and 6.
+		const unsigned pointer = pointer_of(image_.format);
+		const bool wide = pointer == 8;
+		const std::uint64_t symbol_size = wide ? 24 : 16;
 		for (const Range symbols : {image_.dynamic_symbols, image_.symbols}) {
-			each_strided(static_cast<std::size_t>(symbols.size / 24), symbols.offset, 24, 24,
+			each_strided(static_cast<std::size_t>(symbols.size / symbol_size), symbols.offset, symbol_size,
+				     symbol_size,
 				     [&](auto &src, std::size_t from, std::size_t to, Batch &out, TakenSlice &taken) {
 					     for (std::size_t i = from; i < to; ++i) {
-						     const std::uint64_t entry =
-							     symbols.offset + (std::uint64_t{24} * i);
-						     const std::uint64_t index = src.le(entry + 6, 2);
+						     const std::uint64_t entry = symbols.offset + (symbol_size * i);
+						     const std::uint64_t index = src.le(entry + (wide ? 6 : 14), 2);
 						     if (index != 0 && index < 0xFF00 &&
-							 (src.le(entry + 4, 1) & 0xFU) != 6) {
-							     symbol(src, out, taken, entry + 8, src.le(entry + 16, 8));
+							 (src.le(entry + (wide ? 4 : 12), 1) & 0xFU) != 6) {
+							     symbol(src, out, taken, entry + (wide ? 8 : 4), pointer,
+								    src.le(entry + (wide ? 16 : 8), pointer));
 						     }
 					     }
 				     });
@@ -404,16 +418,21 @@ public:
 				return;
 			}
 		}
+		// An ELF64 RELA entry's r_offset and r_addend, and an ELF32 REL entry's r_offset.
+		const std::uint64_t relocation_size = wide ? 24 : 8;
 		for (const Section &s : image_.sections) {
 			if (!s.rela) {
 				continue;
 			}
-			each_strided(static_cast<std::size_t>(s.size / 24), s.offset, 24, 24,
+			each_strided(static_cast<std::size_t>(s.size / relocation_size), s.offset, relocation_size,
+				     relocation_size,
 				     [&](auto &src, std::size_t from, std::size_t to, Batch &out, TakenSlice &taken) {
 					     for (std::size_t i = from; i < to; ++i) {
-						     const std::uint64_t r = s.offset + (std::uint64_t{24} * i);
-						     absolute(src, out, taken, r, 8, Kind::kRela, 0);
-						     absolute(src, out, taken, r + 16, 8, Kind::kRela, 0);
+						     const std::uint64_t r = s.offset + (relocation_size * i);
+						     absolute(src, out, taken, r, pointer, Kind::kRela, 0);
+						     if (wide) {
+							     absolute(src, out, taken, r + 16, 8, Kind::kRela, 0);
+						     }
 					     }
 				     });
 			if (file_.failed()) {
@@ -668,7 +687,7 @@ public:
 		return !file_.failed();
 	}
 
-	bool code()
+	template<bool Mode32> bool code()
 	{
 		std::vector<std::uint64_t> starts;
 		if (!function_starts(starts) || file_.failed()) {
@@ -688,7 +707,7 @@ public:
 			const Section *after = later != rest.end() ? &*later : nullptr;
 			for (std::uint64_t pos = s.offset; pos < s.offset + s.size;) {
 				const FileView view = file_.view(pos, s.offset + s.size - pos);
-				pos = sweep(view, s, starts, pos, after);
+				pos = sweep<Mode32>(view, s, starts, pos, after);
 				if (file_.failed()) {
 					return false;
 				}
@@ -782,7 +801,7 @@ public:
 				     for (std::size_t i = from; i < to; ++i) {
 					     const std::uint64_t entry = symbols.offset + (std::uint64_t{16} * i);
 					     if (src.le(entry + 5, 1) != 0) {
-						     symbol(src, out, taken, entry + 8, 0);
+						     symbol(src, out, taken, entry + 8, 8, 0);
 					     }
 				     }
 			     });
@@ -890,10 +909,11 @@ public:
 		out.flush();
 	}
 
-	// Aligned 8-byte words of data whose value is an address.
+	// Aligned words of data of a pointer's size whose value is an address.
 	void data_words()
 	{
-		constexpr unsigned kWidth = 8;
+		const unsigned width = pointer_of(image_.format);
+		const Kind kind = width == 8 ? Kind::kData64 : Kind::kData32;
 		std::uint64_t target_lo = image_.target_lo;
 		std::uint64_t target_span = image_.target_span;
 		if (target_span == 0 && !image_.address_ranges.empty()) {
@@ -915,24 +935,24 @@ public:
 			return;
 		}
 		for (const Section &s : image_.sections) {
-			if (!s.allocated || s.code || s.size < kWidth || s.name != SectionName::kOther) {
+			if (!s.allocated || s.code || s.size < width || s.name != SectionName::kOther) {
 				continue;
 			}
-			const std::uint64_t first = (s.offset + kWidth - 1) / kWidth * kWidth;
+			const std::uint64_t first = (s.offset + width - 1) / width * width;
 			const std::uint64_t end = s.offset + s.size;
-			const auto count = static_cast<std::size_t>(end >= first ? (end - first) / kWidth : 0);
-			each_strided(count, first, kWidth, kWidth,
+			const auto count = static_cast<std::size_t>(end >= first ? (end - first) / width : 0);
+			each_strided(count, first, width, width,
 				     [&](auto &src, std::size_t from, std::size_t to, Batch &out, TakenSlice &taken) {
 					     for (std::size_t i = from; i < to; ++i) {
-						     const std::uint64_t at = first + (std::uint64_t{kWidth} * i);
-						     const std::uint64_t value = src.le(at, kWidth);
+						     const std::uint64_t at = first + (std::uint64_t{width} * i);
+						     const std::uint64_t value = src.le(at, width);
 						     if (value - target_lo < target_span && is_target(image_, value)) {
 							     keep(out, taken,
 								  {.location = at,
 								   .target = value,
 								   .value = value,
-								   .width = kWidth,
-								   .kind = Kind::kData64});
+								   .width = static_cast<std::uint8_t>(width),
+								   .kind = kind});
 						     }
 					     }
 				     });
@@ -1174,6 +1194,8 @@ private:
 		if (places.empty()) {
 			return;
 		}
+		const unsigned width = pointer_of(image_.format);
+		const Kind kind = width == 8 ? Kind::kAbs64 : Kind::kAbs32;
 		if (file_.in_memory()) {
 			const FileView view = file_.view(0, size_);
 			const std::size_t n = places.size();
@@ -1186,7 +1208,7 @@ private:
 				if (cut <= cuts[pieces]) {
 					continue;
 				}
-				while (cut < n && places[cut] - places[cut - 1] < 8) {
+				while (cut < n && places[cut] - places[cut - 1] < width) {
 					++cut;
 				}
 				if (cut < n) {
@@ -1199,17 +1221,17 @@ private:
 				const std::uint64_t slice_hi = k + 1 < pieces ? places[cuts[k + 1]] : size_;
 				TakenSlice taken(taken_, workers_ != nullptr, slice_lo, slice_hi);
 				for (std::size_t i = cuts[k]; i < cuts[k + 1]; ++i) {
-					absolute(view, out, taken, places[i], 8, Kind::kAbs64, bias);
+					absolute(view, out, taken, places[i], width, kind, bias);
 				}
 			});
 			return;
 		}
 		each(
 			places.size(), [&](std::size_t i) { return places[i]; },
-			[&](std::size_t i) { return places[i] + 8; },
-			[&](std::size_t i, const FileView &) { return places[i] - places[i - 1] >= 8; },
+			[&](std::size_t i) { return places[i] + width; },
+			[&](std::size_t i, const FileView &) { return places[i] - places[i - 1] >= width; },
 			[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
-				absolute(src, out, taken, places[i], 8, Kind::kAbs64, bias);
+				absolute(src, out, taken, places[i], width, kind, bias);
 			});
 	}
 
@@ -1297,17 +1319,17 @@ private:
 		return after + (4 * scopes) + (4 * codes);
 	}
 
-	// A symbol's 8-byte value, anchor 0, with a check of the 4 bytes before it and of its size.
+	// A symbol's value of width bytes, anchor 0, with a check of the 4 bytes before it and of its size.
 	template<class Src>
-	void symbol(Src &src, Batch &out, TakenSlice &taken, std::uint64_t location, std::uint64_t size)
+	void symbol(Src &src, Batch &out, TakenSlice &taken, std::uint64_t location, unsigned width, std::uint64_t size)
 	{
-		const std::uint64_t value = src.le(location, 8);
+		const std::uint64_t value = src.le(location, width);
 		if (is_target(image_, value)) {
 			keep(out, taken,
 			     {.location = location,
 			      .target = value,
 			      .value = value,
-			      .width = 8,
+			      .width = static_cast<std::uint8_t>(width),
 			      .kind = Kind::kSymbol,
 			      .pair = symbol_check(src.le(location - 4, 4), size)});
 		}
@@ -1413,6 +1435,7 @@ private:
 	// returns where it stopped, while the next view is read: within kMaxRead bytes of this one's end, or the code
 	// section after, if any, when this one reaches the section's end. The sweep restarts at every function start, so
 	// the code between two of them is a piece of its own; a long run without one is cut at guesses.
+	template<bool Mode32>
 	std::uint64_t sweep(const FileView &view, const Section &s, std::span<const std::uint64_t> starts,
 			    std::uint64_t pos, const Section *after)
 	{
@@ -1441,8 +1464,8 @@ private:
 		cuts[pieces].at = stop;
 		if (guessed) {
 			const std::span<Cut> cut_span = std::span(cuts).first(pieces + 1);
-			if (!prove_guessed(view, starts, stop, cut_span)) {
-				meet(view, s, starts, cut_span);
+			if (!prove_guessed<Mode32>(view, starts, stop, cut_span)) {
+				meet<Mode32>(view, s, starts, cut_span);
 			}
 			if (file_.failed()) {
 				return stop;
@@ -1464,15 +1487,15 @@ private:
 				TakenSlice taken(taken_, workers_ != nullptr, cuts[k].from, until);
 				std::uint64_t end = 0;
 				if (fixed_address) {
-					end = walk(view, s, starts, cuts[k].from, until,
-						   [&](std::uint64_t at, const Instruction &insn) {
-							   instruction<true>(view, s, at, insn, out, taken);
-						   });
+					end = walk<Mode32>(view, s, starts, cuts[k].from, until,
+							   [&](std::uint64_t at, const Instruction &insn) {
+								   instruction<true>(view, s, at, insn, out, taken);
+							   });
 				} else {
-					end = walk(view, s, starts, cuts[k].from, until,
-						   [&](std::uint64_t at, const Instruction &insn) {
-							   instruction<false>(view, s, at, insn, out, taken);
-						   });
+					end = walk<Mode32>(view, s, starts, cuts[k].from, until,
+							   [&](std::uint64_t at, const Instruction &insn) {
+								   instruction<false>(view, s, at, insn, out, taken);
+							   });
 				}
 				if (next == pieces) {
 					reached = end;
@@ -1493,6 +1516,7 @@ private:
 	// entering [cut.at - kMeet, cut.at). If every alignment converges to the same offset >= cut.at, no serial
 	// sweep from earlier in the section can land elsewhere, so full-piece meet() is skipped for that cut.
 	// Returns true when every guessed cut was proven.
+	template<bool Mode32>
 	bool prove_guessed(const FileView &view, std::span<const std::uint64_t> starts, std::uint64_t stop,
 			   std::span<Cut> cuts)
 	{
@@ -1516,7 +1540,7 @@ private:
 			}
 			file_.guard_read([&] {
 				const auto step_from = [&](std::uint64_t p) noexcept {
-					const std::uint8_t len = decode_instruction_15(base + (p - view_begin)).length;
+					const std::uint8_t len = decode_fast<Mode32>(base + (p - view_begin)).length;
 					return p + (len != 0 ? len : std::uint8_t{1});
 				};
 				std::array<std::uint8_t, kMeet> seen{};
@@ -1563,6 +1587,7 @@ private:
 
 	// Sweeps each piece that begins at a guess, or is followed by one, far enough to find where the sweeps meet,
 	// then sets each cut's from, or clears valid when the sweep before it is unknown or does not meet the guess.
+	template<bool Mode32>
 	void meet(const FileView &view, const Section &s, std::span<const std::uint64_t> starts, std::span<Cut> cuts)
 	{
 		const std::size_t pieces = cuts.size() - 1;
@@ -1574,15 +1599,15 @@ private:
 			}
 			const std::uint64_t next = cuts[k + 1].at;
 			file_.guard_read([&] {
-				walk(view, s, starts, cut.from, tail ? next + kMeet : cut.at + kMeet,
-				     [&](std::uint64_t at, const Instruction &) {
-					     if (cut.guessed && at - cut.at < kMeet) {
-						     mark(cut.head, at - cut.at);
-					     }
-					     if (tail && at >= next && at - next < kMeet) {
-						     mark(cut.tail, at - next);
-					     }
-				     });
+				walk<Mode32>(view, s, starts, cut.from, tail ? next + kMeet : cut.at + kMeet,
+					     [&](std::uint64_t at, const Instruction &) {
+						     if (cut.guessed && at - cut.at < kMeet) {
+							     mark(cut.head, at - cut.at);
+						     }
+						     if (tail && at >= next && at - next < kMeet) {
+							     mark(cut.tail, at - next);
+						     }
+					     });
 			});
 		};
 		if (workers_ != nullptr) {
@@ -1614,7 +1639,7 @@ private:
 
 	// Calls each(offset, instruction) for the instructions of the sweep from pos while it is before until, and
 	// returns where it stopped: at until, or where the next instruction could run past the view.
-	template<class Each>
+	template<bool Mode32, class Each>
 	std::uint64_t walk(const FileView &view, const Section &s, std::span<const std::uint64_t> starts,
 			   std::uint64_t pos, std::uint64_t until, const Each &each) const
 	{
@@ -1631,7 +1656,7 @@ private:
 			const std::uint64_t limit = next != starts.end() ? std::min(end, *next) : end;
 			const std::uint64_t fast_end = std::min({until, limit, view_safe});
 			while (pos < fast_end) {
-				const Instruction insn = decode_instruction_15(base + (pos - view_begin));
+				const Instruction insn = decode_fast<Mode32>(base + (pos - view_begin));
 				if (insn.length == 0) {
 					++pos;
 					continue;
@@ -1653,7 +1678,8 @@ private:
 			if (!view.holds(pos, count)) {
 				break;
 			}
-			const Instruction insn = decode_instruction(view.bytes(pos, count));
+			const Instruction insn = Mode32 ? decode_instruction32(view.bytes(pos, count))
+							: decode_instruction(view.bytes(pos, count));
 			if (insn.length == 0) {
 				++pos;
 				continue;
@@ -1815,7 +1841,9 @@ private:
 				c.lsda = std::to_integer<std::uint8_t>(file_.at(p++));
 			} else if (letter == 'P') {
 				const auto enc = std::to_integer<std::uint8_t>(file_.at(p++));
-				p += (enc & 0x0FU) == 0x03 || (enc & 0x0FU) == 0x0B ? 4 : 8;
+				const unsigned form = enc & 0x0FU;
+				p += form == 0x03 || form == 0x0B || (form == 0 && pointer_of(image_.format) == 4) ? 4U
+														   : 8U;
 			} else {
 				break;
 			}
@@ -1867,7 +1895,12 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 	}
 	switch (isa_of(image.format)) {
 	case Isa::kX64:
-		if (!finder.code()) {
+		if (!finder.code<false>()) {
+			return false;
+		}
+		break;
+	case Isa::kX86:
+		if (!finder.code<true>()) {
 			return false;
 		}
 		break;

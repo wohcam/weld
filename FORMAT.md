@@ -59,7 +59,7 @@ chunk_entry = control_length runs_length others_length literals_length chunk_has
 | `control_size` | uleb | No chunk has more `control` bytes than this |
 | `group_size` | uleb | No group's four streams hold more bytes than this together |
 | `exe_rules` | uleb | 1: the rules the new file is produced with (appendix "Executable rules 1") |
-| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file; 5: a 64-bit Mach-O ARM64 file; 6: a 64-bit Mach-O x86-64 file |
+| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file; 5: a 64-bit Mach-O ARM64 file; 6: a 64-bit Mach-O x86-64 file; 7: a PE32 x86 image; 8: an ELF32 x86 file |
 | `map_size` | uleb | Bytes of `map` |
 | `map_blocks` | uleb | Blocks in `map`; at most `map_size / 2` |
 | `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size / 4` |
@@ -249,13 +249,14 @@ Universal file's big-endian slice count (4 bytes at 4) is followed by 20-byte sl
 whose entry and bytes lie inside the file, or with none the first such slice of cputype 0x01000007,
 as a Mach-O file whose offsets count from the slice's offset; addresses are the slice's own.
 
-**PE32+.** The 4 bytes at 0x3C give the offset of the PE header, whose 24 bytes lie inside the
-file, start with `50 45 00 00` and have Machine 0x8664 (x86-64, `exe_format` 1) or 0xAA64 (ARM64,
-`exe_format` 3). The optional header follows it:
-SizeOfOptionalHeader is at least 112, the optional header lies inside the file, its magic is 0x20B,
-and NumberOfRvaAndSizes is at most 16 with its directories inside the optional header. ImageBase is
-the 8 bytes at offset 24 of the optional header, SizeOfImage the 4 at 56, SizeOfHeaders the 4 at
-60. The *targets* are the addresses from SizeOfHeaders up to SizeOfImage. The 40-byte section
+**PE32+ and PE32.** The 4 bytes at 0x3C give the offset of the PE header, whose 24 bytes lie inside
+the file, start with `50 45 00 00` and have Machine 0x8664 (x86-64, `exe_format` 1), 0xAA64 (ARM64,
+`exe_format` 3) or 0x14C (x86, `exe_format` 7, a PE32 file). The optional header follows it:
+SizeOfOptionalHeader is at least 112 (96 for PE32), the optional header lies inside the file, its
+magic is 0x20B (0x10B for PE32), and NumberOfRvaAndSizes (the 4 bytes at 108, at 92 for PE32) is at
+most 16 with its directories, which follow it, inside the optional header. ImageBase is the 8
+bytes at offset 24 of the optional header (the 4 at 28 for PE32), SizeOfImage the 4 at 56,
+SizeOfHeaders the 4 at 60. The *targets* are the addresses from SizeOfHeaders up to SizeOfImage. The 40-byte section
 headers follow the optional header and lie inside the file; each section's raw data lies inside
 the file. A section's size is the smaller of SizeOfRawData and VirtualSize, or SizeOfRawData when
 VirtualSize is 0; it is *code* when its characteristics have both 0x20 and 0x20000000. If any of
@@ -269,15 +270,20 @@ A directory is used when its index is below NumberOfRvaAndSizes, its size is mor
 and last addresses map to offsets, and as many bytes as its size, from the first one's offset, lie
 inside the file; those bytes are the directory. The base relocation directory (index 5) holds
 blocks, read while 8 bytes of it remain: a 4-byte page address and a 4-byte block size, which ends
-the table when it is under 8 or runs past the directory. Each 2-byte entry of type 10 (`DIR64`)
-names the page address plus its low 12 bits; when that address maps to an offset with 8 bytes inside
-the file, the offset is a *relocated place*. The exception directory (index 3) holds function
-entries of 12 bytes for x86-64 and 8 for ARM64, as many as fit in it.
+the table when it is under 8 or runs past the directory. Each 2-byte entry of type 10 (`DIR64`), or
+of type 3 (`HIGHLOW`) in PE32, names the page address plus its low 12 bits; when that address maps
+to an offset with a pointer's bytes (8, or 4 in PE32) inside the file, the offset is a *relocated
+place*. The exception directory (index 3) holds function entries of 12 bytes for x86-64 and 8 for
+ARM64, as many as fit in it; x86 files have none.
 
-**ELF64.** The file starts with `7F 45 4C 46`, byte 4 is 2, byte 5 is 1, and the 2 bytes at 18 are
-62 (x86-64, `exe_format` 2) or 183 (ARM64, `exe_format` 4). A file of type 2 (`ET_EXEC`, at 16) has *fixed addresses*. When there are program
-headers, their entry size is at least 56 and they lie inside the file; when there are section
-headers, their entry size is at least 64 and they lie inside the file. Each `PT_LOAD` with a
+**ELF64 and ELF32.** The file starts with `7F 45 4C 46`, byte 5 is 1, and the 2 bytes at 18 are 62
+(x86-64, `exe_format` 2) or 183 (ARM64, `exe_format` 4) with byte 4 2 (ELF64), or 3 (x86,
+`exe_format` 8) with byte 4 1 (ELF32). The header, program headers, section headers, symbols and
+relocations are laid out as the ELF specification lays them out for the class; addresses, offsets
+and sizes in them have 8 bytes in ELF64 and 4 in ELF32, and a pointer has as many. A file of type 2
+(`ET_EXEC`, at 16) has *fixed addresses*. When there are program headers, their entry size is at
+least 56 (32 in ELF32) and they lie inside the file; when there are section headers, their entry
+size is at least 64 (40 in ELF32) and they lie inside the file. Each `PT_LOAD` with a
 memory size of more than 0 that does not wrap adds its addresses to the targets; the last
 `PT_GNU_EH_FRAME` gives a range of its offset and file size. Section names are read from section
 `e_shstrndx` when it lies inside the file. Every section but an `SHT_NOBITS` one, which has no
@@ -285,11 +291,13 @@ bytes in the file, lies inside the file, and no section's address plus its size 
 code when it is `SHT_PROGBITS` with `SHF_EXECINSTR`, and *allocated* with `SHF_ALLOC`. `.eh_frame`
 and `.eh_frame_hdr` are the last sections of those names with a size of more than 0; with no
 `.eh_frame_hdr` section, the `PT_GNU_EH_FRAME` range stands for it when it lies inside the file.
-The relocation tables are the `SHT_RELA` sections with 24-byte entries and the `SHT_RELR` sections
-with 8-byte entries. The relocated places come from the addresses every `SHT_RELR` entry
-relocates and the `r_offset` of every `SHT_RELA` entry of type `R_X86_64_RELATIVE` (8) for x86-64
-or `R_AARCH64_RELATIVE` (1027) for ARM64: each that maps to an offset with 8 bytes inside the file
-gives that offset.
+The relocation tables are the `SHT_RELA` sections with 24-byte entries in ELF64, the `SHT_REL` (9)
+sections with 8-byte entries in ELF32, and the `SHT_RELR` sections with entries of a pointer's
+size, whose bitmaps cover 63 pointers in ELF64 and 31 in ELF32. The relocated places come from the
+addresses every `SHT_RELR` entry relocates and the `r_offset` of every entry of type
+`R_X86_64_RELATIVE` (8) for x86-64, `R_AARCH64_RELATIVE` (1027) for ARM64 or `R_386_RELATIVE` (8,
+the low byte of `r_info`) for x86: each that maps to an offset with a pointer's bytes inside the
+file gives that offset.
 
 **Mach-O (64-bit).** The file's first 32 bytes lie inside it, and its cputype (4 bytes at 4) is
 0x0100000C (ARM64, `exe_format` 5) or 0x01000007 (x86-64, `exe_format` 6). The `ncmds` load
@@ -349,7 +357,8 @@ keep a field only when none of its bytes belongs to a field kept before it.
 
 PE:
 
-1. `abs64`: the 8 bytes at each relocated place, anchor minus ImageBase.
+1. `abs64`: the 8 bytes at each relocated place, anchor minus ImageBase; in PE32 `abs32`, the 4
+   bytes there.
 2. `pdata`: the three 4-byte fields of each x86-64 function entry, anchor 0. For ARM64, the
    entry's first 4-byte field, and its second when that field's low 2 bits are 0.
 3. `unwind`: the unwind information named by each function entry, sorted and once each, at an
@@ -373,7 +382,7 @@ ELF:
    at its first byte below 0x80) and one byte. When the string starts with `z`, a LEB128 length
    follows, then one item for each of the string's letters after `z`, in order: `R` and `L` are one
    byte each, the FDE and the LSDA pointer encodings; `P` is an encoding byte, then 4 bytes when its
-   low 4 bits are 3 or 0xB and 8 otherwise; any other letter, or the end of the record, ends the
+   low 4 bits are 3 or 0xB, or 0 in ELF32, and 8 otherwise; any other letter, or the end of the record, ends the
    reading. A CIE without `R` has FDE encoding 0, and one without `L` no LSDA encoding. An FDE is a
    record whose id is not 0 and at most the distance from the start of the section to the id; other
    records are passed over. An FDE's id is its CIE pointer, a negated pc-relative field whose anchor
@@ -382,11 +391,13 @@ ELF:
    its own address); and when the CIE's string starts with `z` and the 4 bytes after the LEB128
    augmentation length that follows `pc_begin` and `pc_range` lie inside the record and are not 0,
    the LSDA pointer there: pc-relative for LSDA encoding 0x1B, anchor 0 for 0x03.
-2. `abs64`: the 8 bytes at each relocated place, anchor 0.
-3. `symbol`: in the last `SHT_DYNSYM` (11) section with 24-byte entries, then in the last
-   `SHT_SYMTAB` (2) one, each entry's 8-byte value (at 8) when its section index (2 bytes at 6) is
-   from 1 to 0xFEFF and its type (the low 4 bits of byte 4) is not 6, anchor 0.
-4. `rela`: `r_offset` and `r_addend` of every entry of the `SHT_RELA` sections, anchor 0.
+2. `abs64`: the 8 bytes at each relocated place, anchor 0; in ELF32 `abs32`, the 4 bytes there.
+3. `symbol`: in the last `SHT_DYNSYM` (11) section with entries of 24 bytes (16 in ELF32), then in
+   the last `SHT_SYMTAB` (2) one, each entry's value (8 bytes at 8; 4 at 4 in ELF32) when its
+   section index (2 bytes at 6; at 14) is from 1 to 0xFEFF and its type (the low 4 bits of byte 4;
+   of byte 12) is not 6, anchor 0.
+4. `rela`: `r_offset` and `r_addend` of every entry of the relocation tables (`r_offset` only in
+   ELF32), anchor 0.
 5. `ehhdr`: when `.eh_frame_hdr` has at least 12 bytes, version 1 and the encodings 0x1B, 0x03 and
    0x3B: `eh_frame_ptr` (pc-relative, anchor its own address), then both 4-byte fields of each table
    entry, as many as its count and the section hold, signed, anchor the address that the offset of
@@ -427,6 +438,10 @@ All formats:
    or RIP-relative disp32 is a pc-relative field whose anchor is the end of the instruction. In a
    file with fixed addresses, a 4-byte immediate and a disp32 that is not RIP-relative are fields
    with anchor 0.
+6. x86: `rel32` and `abs32`, as x86-64 but with the decoder in 32-bit mode: there is no REX prefix
+   and no RIP-relative operand (ModRM mod 0 with r/m 5 is a disp32 that is not RIP-relative), the
+   67 prefix selects 16-bit addressing, a moffs has 4 bytes, and with the 66 prefix a near branch
+   has a 2-byte displacement, which is not a field.
 6. ARM64: each code section is read as 4-byte words `w` from its start, as many as fit in it; a
    word's address is the section's address plus its distance from the section's start. Fields are
    whole words, kept only when the address they name, for a word at address `a`, is one of the
@@ -452,13 +467,13 @@ All formats:
      load empties `Rt` when bit 26 is clear; B.cond, CBZ, CBNZ, TBZ and TBNZ change nothing; any
      other word, `adr` included, empties register `w & 1F`. Each code section's sweep starts with no
      register holding a page.
-7. `data64`, in a file with fixed addresses: each 8 bytes that start at an offset that is a
-   multiple of 8 and lie inside an allocated section that is not code and whose name does not
+7. `data64`, in a file with fixed addresses: each pointer's bytes (`data32` in ELF32) that start at
+   an offset that is a multiple of the pointer's size and lie inside an allocated section that is not code and whose name does not
    start with `.eh_frame` or `.rela`, anchor 0.
 
-The x86-64 instruction decoder is weld's own, in `src/x86_decode.cpp`. Its tables are part of these
-rules: which bytes form an instruction, its length, and where its rel32, RIP-relative disp32,
-4-byte immediate and other disp32 lie.
+The x86 instruction decoder is weld's own, in `src/exe/x86_decode.cpp`, with a table of one-byte
+opcodes for each mode. Its tables are part of these rules: which bytes form an instruction, its
+length, and where its rel32, RIP-relative disp32, 4-byte immediate and other disp32 lie.
 
 ### Predicted bytes
 
@@ -492,7 +507,7 @@ In a PE file whose base relocation directory is used, the rules rebuild that dir
 relocated place maps back to an address `a`, and the values `project(a)` modulo 2^32 are
 sorted, repeated ones kept. Values in a row with the same page, the value with its low 12 bits
 cleared, form a block: the page (4 bytes), the block's size in bytes (4 bytes, 8 plus 2 per
-entry), a 2-byte entry `A000` plus the low 12 bits for each value, and a 2-byte entry of 0 when
+entry), a 2-byte entry `A000` (`3000` in PE32) plus the low 12 bits for each value, and a 2-byte entry of 0 when
 there is an odd number of them. The blocks follow each other from the directory's first byte. A
 4-byte word that starts a multiple of 4 bytes after the directory's first byte takes the blocks'
 bytes when it lies inside the directory and the blocks, and none of its bytes belongs to a kept
@@ -502,7 +517,7 @@ field.
 
 `table_entries` counts what the rules hold while they read old: 5 units per section header, 2 per
 program header (2 for a PE file's target range, even when it is empty), 1 per possible relocated
-place, whether it maps or not (every `DIR64` entry of a PE file; every place an ELF `SHT_RELR`
+place, whether it maps or not (every `DIR64` entry of a PE file, `HIGHLOW` in PE32; every place an ELF `SHT_RELR`
 entry relocates and every RELATIVE entry), 2 per x86-64 PE function entry and 1 per ARM64 one, and
 for ELF 2 per
 CIE, 1 per FDE, and 1 per `pc_begin` read above whose own offset maps back to an address, counted

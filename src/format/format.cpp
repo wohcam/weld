@@ -426,7 +426,17 @@ PatchInfo patch_info(const Header &header) noexcept
 			info.executable_format = ExecutableFormat::kMachO;
 			break;
 		}
-		info.instruction_set = traits.isa == Isa::kX64 ? InstructionSet::kX64 : InstructionSet::kArm64;
+		switch (traits.isa) {
+		case Isa::kX64:
+			info.instruction_set = InstructionSet::kX64;
+			break;
+		case Isa::kArm64:
+			info.instruction_set = InstructionSet::kArm64;
+			break;
+		case Isa::kX86:
+			info.instruction_set = InstructionSet::kX86;
+			break;
+		}
 		info.map_blocks = header.exe.map_blocks;
 		info.changed_fields = header.exe.overlay_fields;
 		info.executable_rules = header.exe.rules;

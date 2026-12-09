@@ -4,12 +4,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #endif
 
 namespace weld::detail {
 namespace {
 
 using x86::kOneByte;
+using x86::kOneByte32;
 using x86::kTwoByte;
 
 constexpr std::size_t kMaxLength = 15;
@@ -50,6 +52,7 @@ struct Prefixes {
 	bool address_size = false;
 	bool rex_w = false;
 	bool rex = false;
+	bool mode32 = false;
 };
 
 // Reads ModRM, SIB and displacement. Returns false when the bytes run out.
@@ -63,6 +66,16 @@ bool modrm(Reader &r, const Prefixes &prefixes, Instruction &out) noexcept
 	const unsigned rm = b & 7U;
 	if (mod == 3) {
 		return true;
+	}
+	if (prefixes.mode32 && prefixes.address_size) {
+		if (mod == 0) {
+			return rm != 6 || r.skip(2);
+		}
+		return r.skip(mod == 1 ? 1 : 2);
+	}
+	if (prefixes.mode32 && mod == 0 && rm == 5) {
+		out.displacement32 = static_cast<std::uint8_t>(r.at());
+		return r.skip(4);
 	}
 	bool no_base = false;
 	if (rm == 4) {
@@ -159,8 +172,11 @@ bool two_byte(Reader &r, const Prefixes &prefixes, Instruction &out) noexcept
 	case 'D':
 		return modrm(r, prefixes, out) && immediate(r, 1, out);
 	case 'R':
-		out.field = static_cast<std::uint8_t>(r.at());
 		out.branch = true;
+		if (prefixes.mode32 && prefixes.operand_size) {
+			return immediate(r, 2, out);
+		}
+		out.field = static_cast<std::uint8_t>(r.at());
 		return r.skip(4);
 	case 'T':
 		return r.skip(1) && modrm(r, prefixes, out);
@@ -171,16 +187,15 @@ bool two_byte(Reader &r, const Prefixes &prefixes, Instruction &out) noexcept
 	}
 }
 
-} // namespace
-
-Instruction decode_instruction(std::span<const std::byte> code) noexcept
+Instruction decode(std::span<const std::byte> code, bool mode32) noexcept
 {
+	const std::string_view forms = mode32 ? kOneByte32 : kOneByte;
 	Reader r(code);
-	Prefixes prefixes;
+	Prefixes prefixes{.mode32 = mode32};
 	Instruction out;
 	while (r.has(1)) {
 		const std::uint8_t b = r.peek();
-		const char form = kOneByte[b];
+		const char form = forms[b];
 		if (form == 'p') {
 			prefixes.operand_size = prefixes.operand_size || b == 0x66;
 			prefixes.address_size = prefixes.address_size || b == 0x67;
@@ -204,7 +219,7 @@ Instruction decode_instruction(std::span<const std::byte> code) noexcept
 	const std::uint8_t op = r.peek();
 	const std::size_t z = prefixes.operand_size ? 2 : 4;
 	bool ok = false;
-	switch (kOneByte[op]) {
+	switch (forms[op]) {
 	case 'n':
 		r.take();
 		ok = true;
@@ -247,7 +262,7 @@ Instruction decode_instruction(std::span<const std::byte> code) noexcept
 		break;
 	case 'o':
 		r.take();
-		ok = immediate(r, prefixes.address_size ? 4 : 8, out);
+		ok = immediate(r, (prefixes.address_size ? 4U : 8U) >> (mode32 ? 1U : 0U), out);
 		break;
 	case 'r':
 		r.take();
@@ -256,9 +271,25 @@ Instruction decode_instruction(std::span<const std::byte> code) noexcept
 		break;
 	case 'R':
 		r.take();
-		out.field = static_cast<std::uint8_t>(r.at());
 		out.branch = true;
+		if (mode32 && prefixes.operand_size) {
+			ok = immediate(r, 2, out);
+			break;
+		}
+		out.field = static_cast<std::uint8_t>(r.at());
 		ok = r.skip(4);
+		break;
+	case 'F':
+		r.take();
+		ok = immediate(r, z + 2, out);
+		break;
+	case 'L':
+		if (r.has(2) && (r.peek(1) & 0xC0U) == 0xC0U) {
+			ok = !prefixes.operand_size && extended(r, prefixes, out);
+			break;
+		}
+		r.take();
+		ok = modrm(r, prefixes, out);
 		break;
 	case '6':
 	case '7': {
@@ -283,6 +314,18 @@ Instruction decode_instruction(std::span<const std::byte> code) noexcept
 	}
 	out.length = static_cast<std::uint8_t>(r.at());
 	return out;
+}
+
+} // namespace
+
+Instruction decode_instruction(std::span<const std::byte> code) noexcept
+{
+	return decode(code, false);
+}
+
+Instruction decode_instruction32(std::span<const std::byte> code) noexcept
+{
+	return decode(code, true);
 }
 
 } // namespace weld::detail

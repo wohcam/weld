@@ -1,4 +1,5 @@
-// Compares weld's x86-64 decoder with llvm-objdump's instruction boundaries and rel32 or RIP-relative fields.
+// Compares weld's x86-64 decoder, or its 32-bit mode for a file objdump names i386, with llvm-objdump's instruction
+// boundaries and rel32 or RIP-relative fields.
 // usage: llvm-objdump -d -z <file> | weld_decode_check [shown]
 // The code bytes come from the raw bytes objdump prints, so the file itself is not read. A prefix objdump prints on
 // its own line joins the instruction after it; bytes objdump cannot decode are left out.
@@ -23,10 +24,10 @@
 
 namespace {
 
-constexpr std::array<std::string_view, 19> kPrefixes = {"lock",    "rep",      "repe",     "repne",  "repz",
-							"repnz",   "data16",   "data32",   "addr32", "cs",
-							"ds",      "es",       "fs",       "gs",     "ss",
-							"notrack", "xacquire", "xrelease", "bnd"};
+constexpr std::array<std::string_view, 20> kPrefixes = {"lock",  "rep",     "repe",     "repne",    "repz",
+							"repnz", "data16",  "data32",   "addr16",   "addr32",
+							"cs",    "ds",      "es",       "fs",       "gs",
+							"ss",    "notrack", "xacquire", "xrelease", "bnd"};
 
 struct Line {
 	std::uint64_t address = 0;
@@ -104,6 +105,10 @@ public:
 
 	void add(std::string_view text)
 	{
+		if (text.contains("file format")) {
+			mode32_ = text.contains("i386");
+			return;
+		}
 		if (text.starts_with("Disassembly of section ")) {
 			flush();
 			section_ = text.substr(23, text.size() - 24);
@@ -189,7 +194,9 @@ private:
 	{
 		++totals_.instructions;
 		const std::span<const std::byte> insn = code.subspan(line.start, line.length);
-		const weld::detail::Instruction got = weld::detail::decode_instruction(code.subspan(line.start));
+		const weld::detail::Instruction got =
+			mode32_ ? weld::detail::decode_instruction32(code.subspan(line.start))
+				: weld::detail::decode_instruction(code.subspan(line.start));
 		const std::size_t field = expected_field(line, insn);
 		const bool bad_length = got.length != line.length;
 		const bool bad_field = !bad_length && got.field != field;
@@ -210,6 +217,7 @@ private:
 	}
 
 	std::size_t shown_;
+	bool mode32_ = false;
 	std::string section_;
 	std::vector<std::byte> bytes_;
 	std::vector<std::byte> raw_;

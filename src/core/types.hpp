@@ -32,22 +32,33 @@ using Release = void (*)(std::span<const std::byte> done) noexcept;
 // What holds an executable's code and tables.
 enum class Container : std::uint8_t { kPe, kElf, kMachO };
 // The instruction set of an executable's code.
-enum class Isa : std::uint8_t { kX64, kArm64 };
+enum class Isa : std::uint8_t { kX64, kArm64, kX86 };
 
 // The values are the patch header's exe_format.
-enum class ExeFormat : std::uint8_t { kPe = 1, kElf = 2, kPeArm64 = 3, kElfArm64 = 4, kMachOArm64 = 5, kMachO = 6 };
+enum class ExeFormat : std::uint8_t {
+	kPe = 1,
+	kElf = 2,
+	kPeArm64 = 3,
+	kElfArm64 = 4,
+	kMachOArm64 = 5,
+	kMachO = 6,
+	kPeX86 = 7,
+	kElfX86 = 8,
+};
 
 // Each exe_format names one container and one instruction set, which the file states as machine: PE Machine, ELF
-// e_machine or Mach-O cputype. relative is the type of an ELF RELATIVE relocation.
+// e_machine or Mach-O cputype. relative is the type of an ELF RELATIVE relocation, and pointer the bytes of an
+// address in the file's tables and data.
 struct FormatTraits {
 	ExeFormat format = ExeFormat::kPe;
 	Container container = Container::kPe;
 	Isa isa = Isa::kX64;
 	std::uint32_t machine = 0;
 	std::uint32_t relative = 0;
+	std::uint8_t pointer = 8;
 };
 
-inline constexpr std::array<FormatTraits, 6> kFormats = {{
+inline constexpr std::array<FormatTraits, 8> kFormats = {{
 	{.format = ExeFormat::kPe, .container = Container::kPe, .isa = Isa::kX64, .machine = 0x8664},
 	{.format = ExeFormat::kElf, .container = Container::kElf, .isa = Isa::kX64, .machine = 62, .relative = 8},
 	{.format = ExeFormat::kPeArm64, .container = Container::kPe, .isa = Isa::kArm64, .machine = 0xAA64},
@@ -58,6 +69,13 @@ inline constexpr std::array<FormatTraits, 6> kFormats = {{
 	 .relative = 1027},
 	{.format = ExeFormat::kMachOArm64, .container = Container::kMachO, .isa = Isa::kArm64, .machine = 0x0100000C},
 	{.format = ExeFormat::kMachO, .container = Container::kMachO, .isa = Isa::kX64, .machine = 0x01000007},
+	{.format = ExeFormat::kPeX86, .container = Container::kPe, .isa = Isa::kX86, .machine = 0x14C, .pointer = 4},
+	{.format = ExeFormat::kElfX86,
+	 .container = Container::kElf,
+	 .isa = Isa::kX86,
+	 .machine = 3,
+	 .relative = 8,
+	 .pointer = 4},
 }};
 
 // The format with this exe_format value, if any.
@@ -90,6 +108,11 @@ constexpr Container container_of(ExeFormat format) noexcept
 constexpr Isa isa_of(ExeFormat format) noexcept
 {
 	return format_traits(static_cast<std::uint64_t>(format))->isa;
+}
+
+constexpr unsigned pointer_of(ExeFormat format) noexcept
+{
+	return format_traits(static_cast<std::uint64_t>(format))->pointer;
 }
 
 // Runs read(context) and returns false instead of ending the process when read touches a page of mapped, a mapped

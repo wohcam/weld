@@ -92,6 +92,39 @@ constexpr Case kCases[] = {
 	{"empty", "", 0},
 };
 
+constexpr Case kCases32[] = {
+	{"inc", "40", 1},
+	{"push_es", "06", 1},
+	{"pusha", "60", 1},
+	{"into", "ce", 1},
+	{"salc", "d6", 1},
+	{"aam", "d4 0a", 2, 0, false, 1, 1},
+	{"arpl", "63 c0", 2},
+	{"group_82", "82 c0 01", 3, 0, false, 2, 1},
+	{"absolute", "8b 05 10 20 30 40", 6, 0, false, 0, 0, 2},
+	{"sib_no_base", "8b 04 25 28 00 00 00", 7, 0, false, 0, 0, 3},
+	{"disp32", "8b 80 10 00 00 00", 6, 0, false, 0, 0, 2},
+	{"call_rel32", "e8 0d fc ff ff", 5, 1, true},
+	{"call_rel16", "66 e8 00 01", 4, 0, true, 2, 2},
+	{"jcc_rel32", "0f 84 00 01 00 00", 6, 2, true},
+	{"jcc_rel16", "66 0f 84 00 01", 5, 0, true, 3, 2},
+	{"moffs", "a1 01 02 03 04", 5, 0, false, 1, 4},
+	{"moffs_address_size", "67 a1 01 02", 4, 0, false, 2, 2},
+	{"mov_imm32", "b8 01 02 03 04", 5, 0, false, 1, 4},
+	{"mov_imm16", "66 b8 01 02", 4, 0, false, 2, 2},
+	{"address16_disp16", "67 8b 06 34 12", 5},
+	{"address16_disp8", "67 8b 46 08", 4},
+	{"address16_mod2", "67 8b 80 34 12", 5},
+	{"les", "c4 06", 2},
+	{"vex2", "c5 f8 77", 3},
+	{"vex3_map3_imm", "c4 e3 7d 18 c1 01", 6, 0, false, 5, 1},
+	{"evex_absolute", "62 f1 7c 48 10 05 00 00 00 00", 10, 0, false, 0, 0, 6},
+	{"far_call", "9a 01 02 03 04 05 06", 7, 0, false, 1, 6},
+	{"far_jmp16", "66 ea 01 02 03 04", 6, 0, false, 2, 4},
+	{"truncated", "e8 00 00", 0},
+	{"empty", "", 0},
+};
+
 weld_test::Bytes from_hex(std::string_view hex)
 {
 	weld_test::Bytes bytes;
@@ -124,6 +157,18 @@ TEST(X86Decode, EveryCase)
 	}
 }
 
+TEST(X86Decode, EveryCaseIn32BitMode)
+{
+	for (const Case &c : kCases32) {
+		expect_case(weld::detail::decode_instruction32(from_hex(c.hex)), c);
+		const weld_test::Bytes bytes = from_hex(c.hex);
+		for (std::size_t size = 0; size < c.length; ++size) {
+			EXPECT_EQ(weld::detail::decode_instruction32(std::span(bytes).first(size)).length, 0)
+				<< c.name << " " << size;
+		}
+	}
+}
+
 TEST(X86Decode, BytesAfterTheInstructionDoNotMatter)
 {
 	for (const Case &c : kCases) {
@@ -147,17 +192,21 @@ TEST(X86Decode, EveryTruncationIsInvalid)
 	}
 }
 
+void expect_same(const weld::detail::Instruction &fast, const weld::detail::Instruction &ref)
+{
+	ASSERT_EQ(fast.length, ref.length);
+	ASSERT_EQ(fast.field, ref.field);
+	ASSERT_EQ(fast.branch, ref.branch);
+	ASSERT_EQ(fast.immediate, ref.immediate);
+	ASSERT_EQ(fast.immediate_size, ref.immediate_size);
+	ASSERT_EQ(fast.displacement32, ref.displacement32);
+}
+
 TEST(X86Decode, Fast15MatchesReferenceOracle)
 {
 	const auto check = [](const std::array<std::byte, 15> &buf) {
-		const weld::detail::Instruction ref = weld::detail::decode_instruction(buf);
-		const weld::detail::Instruction fast = weld::detail::decode_instruction_15(buf.data());
-		ASSERT_EQ(fast.length, ref.length);
-		ASSERT_EQ(fast.field, ref.field);
-		ASSERT_EQ(fast.branch, ref.branch);
-		ASSERT_EQ(fast.immediate, ref.immediate);
-		ASSERT_EQ(fast.immediate_size, ref.immediate_size);
-		ASSERT_EQ(fast.displacement32, ref.displacement32);
+		expect_same(weld::detail::decode_instruction_15(buf.data()), weld::detail::decode_instruction(buf));
+		expect_same(weld::detail::decode_instruction32_15(buf.data()), weld::detail::decode_instruction32(buf));
 	};
 
 	for (const Case &c : kCases) {

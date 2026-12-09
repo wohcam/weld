@@ -100,6 +100,21 @@ std::string_view format_name(weld::ExecutableFormat format)
 	return "none";
 }
 
+std::string_view instruction_set_name(weld::InstructionSet set)
+{
+	switch (set) {
+	case weld::InstructionSet::kX64:
+		return "x86-64";
+	case weld::InstructionSet::kArm64:
+		return "ARM64";
+	case weld::InstructionSet::kX86:
+		return "x86";
+	case weld::InstructionSet::kNone:
+		break;
+	}
+	return "none";
+}
+
 int info(const std::expected<weld::PatchInfo, weld::Error> &info)
 {
 	if (!info) {
@@ -116,7 +131,7 @@ int info(const std::expected<weld::PatchInfo, weld::Error> &info)
 	if (info->executable_aware) {
 		std::println("executable rules  {}", info->executable_rules);
 		std::println("old format        {} {}", format_name(info->executable_format),
-			     info->instruction_set == weld::InstructionSet::kX64 ? "x86-64" : "ARM64");
+			     instruction_set_name(info->instruction_set));
 		std::println("map blocks        {}", info->map_blocks);
 		std::println("changed fields    {}", info->changed_fields);
 	}
