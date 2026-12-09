@@ -31,8 +31,9 @@ constexpr std::string_view kHelp = R"(Usage:
 
 Options:
   --force           replace an existing output file
+  --fast            diff quickly through a hash index, for a larger patch
   --codec NAME      how diff compresses: zstd, lzma2, lz4 or raw (default zstd)
-  --level N         compression level for diff, 1 to 22 (default 19)
+  --level N         compression level for diff, 1 to 22 (default 3 with --fast, else 19)
   --window-log N    window or dictionary log for diff, 10 to 31 (default 23)
   --threads N       threads for diff and apply, 0 for every core (default 0)
   --memory MIB      memory budget or limit in MiB, 0 for default (default 0)
@@ -125,6 +126,8 @@ int run(std::span<char *> argv)
 			arguments.file.resume = true;
 		} else if (argument == "--no-exe") {
 			arguments.diff.executable_aware = false;
+		} else if (argument == "--fast") {
+			arguments.diff.profile = weld::Profile::kFast;
 		} else if (argument == "--level" || argument == "--window-log" || argument == "--threads") {
 			int *value = &arguments.diff.threads;
 			if (argument == "--level") {

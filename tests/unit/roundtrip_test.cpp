@@ -60,9 +60,10 @@ std::expected<Bytes, weld::Error> apply_through_reader(const Bytes &old_data, co
 	return rebuilt;
 }
 
-void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::string &what, int level = 19)
+void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::string &what, int level = 19,
+		       weld::Profile profile = weld::Profile::kBalanced)
 {
-	const auto patch = weld::diff(old_data, new_data, {.level = level});
+	const auto patch = weld::diff(old_data, new_data, {.profile = profile, .level = level});
 	ASSERT_TRUE(patch.has_value()) << what << ": " << patch.error().detail;
 	const auto info = weld::inspect(*patch);
 	ASSERT_TRUE(info.has_value()) << what << ": " << info.error().detail;
@@ -85,7 +86,7 @@ void expect_round_trip(const Bytes &old_data, const Bytes &new_data, const std::
 	}
 
 	// Small chunks and buffers, checked through them, so that the input crosses their boundaries many times.
-	const auto chunked = weld::detail::diff(old_data, new_data, {.level = level},
+	const auto chunked = weld::detail::diff(old_data, new_data, {.profile = profile, .level = level},
 						{.chunk_size = 1024, .check_buffers = weld::detail::kSmallBuffers});
 	ASSERT_TRUE(chunked.has_value()) << what << ": " << chunked.error().detail;
 	for (const weld::detail::BufferSizes &sizes :
@@ -121,6 +122,25 @@ TEST(RoundTrip, GeneratedPairs)
 		const Bytes new_data = weld_test::mutate(old_data, seed + 500, 1 + static_cast<int>(seed % 12));
 		expect_round_trip(old_data, new_data, "seed " + std::to_string(seed));
 	}
+}
+
+TEST(RoundTrip, FastProfile)
+{
+	constexpr weld::Profile kFast = weld::Profile::kFast;
+	const Bytes some = random_bytes(3000, 1);
+	expect_round_trip({}, {}, "fast, both empty", 0, kFast);
+	expect_round_trip({}, some, "fast, empty old", 0, kFast);
+	expect_round_trip(some, {}, "fast, empty new", 0, kFast);
+	expect_round_trip(some, some, "fast, identical", 0, kFast);
+	expect_round_trip({std::byte{1}}, {std::byte{2}}, "fast, one byte", 0, kFast);
+	for (std::uint32_t seed = 0; seed < 20; ++seed) {
+		const Bytes old_data = random_bytes(1 + ((seed * 7919) % 50000), seed, seed % 4 == 0 ? 3 : 256);
+		const Bytes new_data = weld_test::mutate(old_data, seed + 500, 1 + static_cast<int>(seed % 12));
+		expect_round_trip(old_data, new_data, "fast, seed " + std::to_string(seed), 0, kFast);
+	}
+	const Bytes old_data = random_bytes(3'000'000, 11, 16);
+	const Bytes new_data = weld_test::mutate(old_data, 12, 30);
+	expect_round_trip(old_data, new_data, "fast, three megabytes", 3, kFast);
 }
 
 TEST(RoundTrip, ManyChunks)
@@ -224,6 +244,25 @@ TEST(RoundTrip, SamePatchForAnyThreadCount)
 	const auto parallel = weld::diff(old_data, unrelated, {.level = 1, .threads = 0});
 	ASSERT_TRUE(serial.has_value() && parallel.has_value());
 	EXPECT_EQ(*serial, *parallel);
+}
+
+TEST(RoundTrip, FastProfileSamePatchForAnyThreadCount)
+{
+	const Bytes old_data = random_bytes(10'000'000, 51, 8);
+	const Bytes new_data = weld_test::mutate(old_data, 52, 40);
+	const weld::DiffOptions fast{.profile = weld::Profile::kFast};
+	weld::DiffOptions options = fast;
+	options.threads = 1;
+	const auto one = weld::diff(old_data, new_data, options);
+	options.threads = 2;
+	const auto two = weld::diff(old_data, new_data, options);
+	const auto all = weld::diff(old_data, new_data, fast);
+	ASSERT_TRUE(one.has_value() && two.has_value() && all.has_value());
+	EXPECT_EQ(*one, *two);
+	EXPECT_EQ(*one, *all);
+	const auto rebuilt = weld::apply(old_data, *all);
+	ASSERT_TRUE(rebuilt.has_value());
+	EXPECT_EQ(*rebuilt, new_data);
 }
 
 TEST(RoundTrip, SamePatchForAnyMemoryBudget)
@@ -385,12 +424,16 @@ TEST(RoundTrip, LevelAndWindowOptions)
 		ASSERT_TRUE(rebuilt.has_value()) << level;
 		EXPECT_EQ(*rebuilt, new_data);
 	}
-	EXPECT_EQ(weld::diff(old_data, new_data, {.level = 0}).error().code, weld::ErrorCode::kInvalidArgument);
+	EXPECT_EQ(*weld::diff(old_data, new_data, {.level = 0}), *weld::diff(old_data, new_data, {.level = 19}));
+	EXPECT_EQ(weld::diff(old_data, new_data, {.level = -1}).error().code, weld::ErrorCode::kInvalidArgument);
 	EXPECT_EQ(weld::diff(old_data, new_data, {.level = 23}).error().code, weld::ErrorCode::kInvalidArgument);
 	EXPECT_EQ(weld::diff(old_data, new_data, {.window_log = 9}).error().code, weld::ErrorCode::kInvalidArgument);
 	EXPECT_EQ(weld::diff(old_data, new_data, {.window_log = 32}).error().code, weld::ErrorCode::kInvalidArgument);
 	// NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): a codec that the library does not know.
 	EXPECT_EQ(weld::diff(old_data, new_data, {.codec = static_cast<weld::Codec>(4)}).error().code,
+		  weld::ErrorCode::kInvalidArgument);
+	// NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): a profile that the library does not know.
+	EXPECT_EQ(weld::diff(old_data, new_data, {.profile = static_cast<weld::Profile>(9)}).error().code,
 		  weld::ErrorCode::kInvalidArgument);
 }
 

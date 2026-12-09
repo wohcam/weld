@@ -27,6 +27,11 @@ WELD_EXPORT using Hash = std::array<std::byte, 32>;
 // How a patch holds its frames: as they are, or compressed by zstd, LZMA2 or LZ4.
 WELD_EXPORT enum class Codec : std::uint8_t { kRaw, kZstd, kLzma2, kLz4 };
 
+// How diff searches for what new shares with old. kFast finds copies through a hash index of old instead of a
+// suffix array and codes every file the general way, trading patch size for diff time. Patches of every profile
+// apply the same way.
+WELD_EXPORT enum class Profile : std::uint8_t { kFast, kBalanced };
+
 // What an executable-aware patch reads old as.
 WELD_EXPORT enum class ExecutableFormat : std::uint8_t { kNone, kPe, kElf };
 
@@ -65,9 +70,10 @@ WELD_EXPORT struct ApplyOptions {
 };
 
 WELD_EXPORT struct DiffOptions {
-	// 1 to 22 for every codec: LZMA2 maps it onto xz's presets 0 to 9, extreme from 19, and LZ4 runs fast below 3
-	// and high-compression to 12 from it.
-	int level = 19;
+	Profile profile = Profile::kBalanced;
+	// 1 to 22 for every codec, or 0 for the profile's: 3 for kFast, 19 otherwise. LZMA2 maps it onto xz's presets 0
+	// to 9, extreme from 19, and LZ4 runs fast below 3 and high-compression to 12 from it.
+	int level = 0;
 	// zstd's window and LZMA2's dictionary, as a power of two.
 	int window_log = 23;
 	// A frame that the codec does not shrink is stored as it is, as every frame is for kRaw.
@@ -78,8 +84,8 @@ WELD_EXPORT struct DiffOptions {
 	// workers to fit, down to one each, so a budget below what one thread needs is exceeded. The patch does not
 	// depend on the budget.
 	std::uint64_t memory_budget = 0;
-	// For a PE32+ or ELF64 x86-64 old and new, diff also codes new against old with its reference fields moved as
-	// new's moved, and keeps the smaller patch. Patches of other files are the same either way.
+	// For a PE32+ or ELF64 x86-64 old and new, the balanced profile also codes new against old with its reference
+	// fields moved as new's moved, and keeps the smaller patch. Patches of other files are the same either way.
 	bool executable_aware = true;
 	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};

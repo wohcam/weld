@@ -190,6 +190,9 @@ struct Predicted {
 
 std::expected<void, Error> validate_options(const DiffOptions &options) noexcept
 {
+	if (options.profile != Profile::kFast && options.profile != Profile::kBalanced) {
+		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the profile is unknown"));
+	}
 	if (options.level < 1 || options.level > ZSTD_maxCLevel()) {
 		return std::unexpected(
 			make_error(ErrorCode::kInvalidArgument, 0, "the compression level is out of range"));
@@ -207,6 +210,53 @@ std::expected<void, Error> validate_options(const DiffOptions &options) noexcept
 		return std::unexpected(cancelled());
 	}
 	return {};
+}
+
+// The options with level 0 replaced by the profile's level.
+DiffOptions resolved(const DiffOptions &options)
+{
+	constexpr int kFastLevel = 3;
+	constexpr int kLevel = 19;
+	DiffOptions out = options;
+	if (out.level == 0) {
+		out.level = options.profile == Profile::kFast ? kFastLevel : kLevel;
+	}
+	return out;
+}
+
+template<class Index>
+std::vector<Copy> search_hashed(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+				Workers &workers, const DiffOptions &options)
+{
+	std::optional<HashIndex<Index>> index;
+	{
+		index.emplace(old_data, workers);
+	}
+	const std::size_t blocks = (new_data.size() + kSearchBlock - 1) / kSearchBlock;
+	std::vector<std::vector<Copy>> found(blocks);
+	{
+		std::atomic<std::size_t> next{0};
+		workers.run(std::min<std::size_t>(blocks, workers.count()), [&](std::size_t) {
+			MatchScratch scratch(std::min(kSearchBlock, new_data.size()));
+			for (std::size_t block = next++; block < blocks && !options.stop.stop_requested();
+			     block = next++) {
+				const std::size_t begin = block * kSearchBlock;
+				found[block] = match<Index>(
+					old_data, *index,
+					new_data.subspan(begin, std::min(kSearchBlock, new_data.size() - begin)),
+					&scratch);
+				for (Copy &copy : found[block]) {
+					copy.new_pos += begin;
+				}
+			}
+		});
+	}
+	std::vector<Copy> copies;
+	for (const std::vector<Copy> &part : found) {
+		copies.insert(copies.end(), part.begin(), part.end());
+	}
+	link_collinear(copies, old_data, new_data);
+	return copies;
 }
 
 std::expected<void, Error> check_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
@@ -340,6 +390,53 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 									   .chunk_size = chunk_size,
 									   .group_content = layout.group_content},
 									  &exe, &workers);
+	if (!patch) {
+		return patch;
+	}
+	if (std::expected<void, Error> checked =
+		    check_patch(old_data, new_data, *patch, options, layout, requested_workers);
+	    !checked) {
+		return std::unexpected(std::move(checked.error()));
+	}
+	return patch;
+}
+
+// The fast profile's patch: copies found through a hash index of old, coded the general way.
+std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byte> old_data,
+							std::span<const std::byte> new_data, const DiffOptions &options,
+							const DiffLayout &layout)
+{
+	if (std::expected<void, Error> valid = validate_options(options); !valid) {
+		return std::unexpected(std::move(valid.error()));
+	}
+	const std::uint64_t chunk_size = layout.chunk_size != 0 ? layout.chunk_size : chunk_size_for(new_data.size());
+	const unsigned requested_workers = thread_count(options.threads);
+	Workers workers(old_data.size() <= kDeferWorkers && new_data.size() <= kDeferWorkers ? 1U : requested_workers);
+	std::vector<Copy> copies = old_data.size() < std::numeric_limits<std::uint32_t>::max()
+					   ? search_hashed<std::uint32_t>(old_data, new_data, workers, options)
+					   : search_hashed<std::uint64_t>(old_data, new_data, workers, options);
+	if (options.stop.stop_requested()) {
+		return std::unexpected(cancelled());
+	}
+	PreparedPatch prepared = prepare_patch(old_data, new_data, copies, chunk_size, &workers);
+	release(copies);
+	PatchHashes hashes;
+	{
+		hashes.old_hash = hash_of(old_data, &workers);
+		hashes.new_hash = hash_of(new_data, &workers);
+		hashes.chunks = hash_chunks(new_data, chunk_size, &workers);
+	}
+	std::expected<std::vector<std::byte>, Error> patch = finish_patch(std::move(prepared), old_data.size(),
+									  new_data.size(), hashes,
+									  {.level = options.level,
+									   .window_log = options.window_log,
+									   .codec = options.codec,
+									   .threads = workers.count(),
+									   .memory_budget = options.memory_budget,
+									   .held = old_data.size() + new_data.size(),
+									   .chunk_size = chunk_size,
+									   .group_content = layout.group_content},
+									  nullptr, &workers);
 	if (!patch) {
 		return patch;
 	}
@@ -687,7 +784,9 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 						  const DiffLayout &layout) noexcept
 {
 	try {
-		return best_patch(old_data, new_data, options, layout);
+		const DiffOptions chosen = resolved(options);
+		return chosen.profile == Profile::kFast ? fast_patch(old_data, new_data, chosen, layout)
+							: best_patch(old_data, new_data, chosen, layout);
 	} catch (const std::exception &) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}
@@ -699,7 +798,7 @@ std::expected<std::vector<std::byte>, Error> diff_executable(std::span<const std
 							     const DiffLayout &layout) noexcept
 {
 	try {
-		return executable_patch(old_data, new_data, map, options, layout);
+		return executable_patch(old_data, new_data, map, resolved(options), layout);
 	} catch (const std::exception &) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}
