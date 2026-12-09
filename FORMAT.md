@@ -59,7 +59,7 @@ chunk_entry = control_length runs_length others_length literals_length chunk_has
 | `control_size` | uleb | No chunk has more `control` bytes than this |
 | `group_size` | uleb | No group's four streams hold more bytes than this together |
 | `exe_rules` | uleb | 1: the rules the new file is produced with (appendix "Executable rules 1") |
-| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file |
+| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file; 5: a 64-bit Mach-O ARM64 file; 6: a 64-bit Mach-O x86-64 file |
 | `map_size` | uleb | Bytes of `map` |
 | `map_blocks` | uleb | Blocks in `map`; at most `map_size / 2` |
 | `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size / 4` |
@@ -242,7 +242,12 @@ addresses.
 
 ### Parsing
 
-Old is a PE file when its first two bytes are `4D 5A` (`MZ`), and an ELF file otherwise.
+Old is a PE file when its first two bytes are `4D 5A` (`MZ`), a Mach-O file when its first four
+bytes are `CF FA ED FE`, a Universal file when they are `CA FE BA BE`, and an ELF file otherwise. A
+Universal file's big-endian slice count (4 bytes at 4) is followed by 20-byte slice entries: cputype
+(4 bytes at 0), offset (at 8) and size (at 12). The rules read the first slice of cputype 0x0100000C
+whose entry and bytes lie inside the file, or with none the first such slice of cputype 0x01000007,
+as a Mach-O file whose offsets count from the slice's offset; addresses are the slice's own.
 
 **PE32+.** The 4 bytes at 0x3C give the offset of the PE header, whose 24 bytes lie inside the
 file, start with `50 45 00 00` and have Machine 0x8664 (x86-64, `exe_format` 1) or 0xAA64 (ARM64,
@@ -286,7 +291,50 @@ relocates and the `r_offset` of every `SHT_RELA` entry of type `R_X86_64_RELATIV
 or `R_AARCH64_RELATIVE` (1027) for ARM64: each that maps to an offset with 8 bytes inside the file
 gives that offset.
 
-For both formats the relocated places, which are offsets, are then sorted, and repeated ones
+**Mach-O (64-bit).** The file's first 32 bytes lie inside it, and its cputype (4 bytes at 4) is
+0x0100000C (ARM64, `exe_format` 5) or 0x01000007 (x86-64, `exe_format` 6). The `ncmds` load
+commands (count at 16) follow the header within its `sizeofcmds` bytes (at 20), which lie inside the
+file; each has a size (4 bytes at its 4) of at least 8 that stays within them. An `LC_SEGMENT_64`
+(0x19) command is at least 72 bytes and holds its `nsects` 80-byte section headers (count at 64).
+Each segment's file bytes (offset at 40, size at 48) lie inside the file and its address (at 24)
+plus memory size (at 32) does not wrap; a segment with a memory size of more than 0 and an initial
+protection (at 60) other than 0 adds its addresses to the targets, and the first segment with file
+offset 0 and a file size of more than 0 gives the *header address*. A section's address is at 32,
+its size at 40 and its file offset at 48 (4 bytes); a section whose type (low byte of its flags at
+64) is 1, 0xC or 0x12 has no bytes in the file, and every other one's bytes lie inside the file. No
+section's address plus size wraps. A section is code when its flags have 0x80000000 or 0x400; every
+section is allocated. `__eh_frame` and `__unwind_info` are the last sections of those names with
+bytes. `LC_SYMTAB` (0x2, at least 24 bytes) gives the symbol table, `nsyms` (at 12) 16-byte entries
+from `symoff` (at 8), when they lie inside the file. The last `LC_DYLD_INFO` or `LC_DYLD_INFO_ONLY`
+(0x22, 0x80000022, at least 48 bytes) gives the rebase opcodes (offset at 8, size at 12), and the
+last `LC_DYLD_CHAINED_FIXUPS` (0x80000034, at least 16 bytes) the chains of fixups (offset at 8,
+size at 12), each used when it lies inside the file.
+
+The rebase opcodes are read in order, an opcode byte's high 4 bits naming it and its low 4 bits
+`imm`, with uleb128 values of at most 64 bits that end inside the opcodes: 0x10 sets the type to
+`imm`; 0x20 picks the `imm`-th segment and sets the offset to a value; 0x30 adds a value to the
+offset; 0x40 adds `imm * 8`; 0x50 rebases `imm` times; 0x60 rebases a value's count of times; 0x70
+rebases, then adds a value; 0x80 reads a count and a skip, then that many times rebases and adds the
+skip. A rebase of type 1 at the segment's file offset plus the offset is a relocated place; every
+rebase then adds 8 to the offset. The walk ends at the end of the opcodes, at any other opcode, at a
+value that does not end inside them, at a segment that does not exist, at a rebase before a
+segment is picked or whose 8 bytes do not lie inside its segment's file bytes, and after as many
+rebases as the file has whole 8-byte words.
+
+The chains of fixups start with a 28-byte header inside them; the 4 bytes at 4 give the offset of
+the starts, whose first 4 bytes, inside the fixups, are a segment count; one 4-byte offset per
+segment follows, read for the segments that exist and while inside the fixups. An offset other than
+0 names, from the starts, a 22-byte record inside the fixups: the page size (2 bytes at 4), pointer
+format (2 at 6) and page count (2 at 20), then 2 bytes per page, which must all lie inside the
+fixups, else the segment is passed over. Formats 2 and 6 have 4-byte strides and 12-bit
+`next` fields at bit 51 and bind at bit 63; the ARM64e formats 1, 9 and 12 have 8-byte strides,
+11-bit `next` at bit 51 and bind at bit 62; other formats are passed over. A page start with bit
+15 set has no chain. A chain runs from its start while the position is below the page size: the
+pointer at the segment's file offset plus the page's start plus the position must have 8 bytes
+inside the segment's file bytes, else the chain ends; when its bind bit is clear it is a *chained place* of the
+segment's format; a `next` of 0 ends the chain, and otherwise the position moves on `next` strides.
+
+For every format the relocated places, which are offsets, are then sorted, and repeated ones
 dropped.
 
 ### Reference fields
@@ -341,7 +389,30 @@ ELF:
    entry, as many as its count and the section hold, signed, anchor the address that the offset of
    `.eh_frame_hdr` maps back to (no table fields when it maps back to none).
 
-Both formats:
+Mach-O:
+
+1. `abs64`: the 8 bytes at each relocated place, anchor 0.
+2. `chained`: the 8 bytes at each chained place, in the order of the chains, of which only the low
+   bits hold the value: 36 for formats 2 and 6, and for the ARM64e formats 32 when bit 63 is set
+   and 43 otherwise. The anchor is 0 for format 2 and for format 1 when bit 63 is clear, and the
+   header address otherwise.
+3. `symbol`: the 8-byte value (at 8) of each symbol table entry whose section number (byte 5) is not
+   0, anchor 0.
+4. `unwind`: when `__unwind_info` has at least 28 bytes and starts with version 1, its 4-byte fields
+   anchored at the header address, each where 4 bytes lie inside it (offsets inside it count from
+   its start): the `personalityArrayCount` (at 16) fields from `personalityArraySectionOffset` (at
+   12); the index, `indexCount` (at 24) 12-byte entries from `indexSectionOffset` (at 20), as many
+   of them as lie inside it, each giving its function offset (its first 4 bytes) as a field; for
+   each entry but the last with a second-level page offset (its next 4 bytes) other than 0 whose
+   8-byte page header lies inside: a page of kind 2 (its first 4 bytes) has, from the page plus 2
+   bytes at 4, as many 8-byte entries as 2 bytes at 6 say, whose first 4 bytes are fields; a page of
+   kind 3 has as many 4-byte entries there, each a field `unwind24` whose low 24 bits hold the value,
+   anchored at the header address plus the index entry's function offset; then the LSDA index, the
+   8-byte entries from the first index entry's LSDA offset (its last 4 bytes) up to the last one's,
+   each two fields.
+5. `ehframe`, from `__eh_frame`, as ELF rule 1.
+
+All formats:
 
 5. x86-64: `rel32`, `rip32` and `abs32`: each code section with bytes in the file is swept from its
    start. At each offset one instruction is decoded from at most 15 bytes, which stop at the
@@ -397,7 +468,9 @@ mapped back to an address, an instruction's fields included, and a pc-relative f
 maps back to none keeps its bytes; for `ehhdr` it is the address of `.eh_frame_hdr` above; anchors
 of 0 and minus ImageBase stay as they are. A 4-byte field takes the low 4 bytes of its predicted
 value when the value fits: from -2^31 to 2^31 - 1 for pc-relative and `ehhdr` fields, up to
-2^32 - 1 for the others; otherwise it keeps its bytes.
+2^32 - 1 for the others; otherwise it keeps its bytes. A field whose value lies in its low bits
+takes the predicted value there when it is from 0 to 2^bits - 1, its other bits staying as they
+are, and otherwise keeps its bytes; the anchor of an `unwind24` field is `project` of its function.
 
 An ARM64 field's predicted bytes are its word with the immediate recoded, where `T` is
 `project(target)` and `A` is `project` of the word's address (its offset mapped back to an address;
@@ -433,4 +506,5 @@ for ELF 2 per
 CIE, 1 per FDE, and 1 per `pc_begin` read above whose own offset maps back to an address, counted
 before repeated starts and starts that map to no offset are dropped. A PE file whose base
 relocation directory is used adds 1 per relocated place after repeated ones are dropped, for the
-rebuilt table.
+rebuilt table. A Mach-O file counts 5 per section header, 4 per segment, 1 per rebase of type 1 and 2
+per chained place, and for `__eh_frame` as ELF does.

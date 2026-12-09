@@ -44,12 +44,14 @@ struct Case {
 std::vector<Case> cases()
 {
 	using Kind = std::pair<const char *, const char *>;
-	const Kind kinds[] = {{"pe", ".exe"},       {"elf-pie", ".elf"},       {"elf-exec", ".elf"},
-			      {"arm64-pe", ".exe"}, {"arm64-elf-pie", ".elf"}, {"arm64-elf-exec", ".elf"}};
+	const Kind kinds[] = {{"pe", ".exe"},         {"elf-pie", ".elf"},       {"elf-exec", ".elf"},
+			      {"arm64-pe", ".exe"},   {"arm64-elf-pie", ".elf"}, {"arm64-elf-exec", ".elf"},
+			      {"macho", ".macho"},    {"arm64-macho", ".macho"}, {"arm64-macho-chained", ".macho"},
+			      {"universal", ".macho"}};
 	std::vector<Case> out;
 	for (const auto &[kind, suffix] : kinds) {
 		// The ARM64 programs are small enough that their general patch codes inserted functions as well.
-		const bool arm64 = std::string_view(kind).starts_with("arm64");
+		const bool arm64 = std::string_view(kind).starts_with("arm64") || std::string_view(kind) == "universal";
 		for (const char *edit : {"shifted", "inserted", "removed", "edited", "moved", "mixed"}) {
 			const std::string_view name = edit;
 			out.push_back(

@@ -109,6 +109,14 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 			}
 			std::uint64_t value = load_le(new_file, at, r->width);
 			std::uint64_t anchor = r->bias;
+			if (r->bits != 0) {
+				// A chained pointer's bind and authentication bits must be the same in new.
+				const unsigned control = r->bits == 36 ? 63 : 62;
+				if (r->kind == Kind::kChained && ((value ^ r->value) >> control) != 0) {
+					continue;
+				}
+				value &= (std::uint64_t{1} << r->bits) - 1;
+			}
 			if (r->pc_relative || r->kind == Kind::kEhHdr) {
 				value = sign_extend32(value);
 			}
@@ -118,7 +126,7 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 					continue;
 				}
 				anchor = *address + r->pc_offset;
-			} else if (r->kind == Kind::kEhHdr) {
+			} else if (r->kind == Kind::kEhHdr || r->kind == Kind::kUnwind24) {
 				continue;
 			} else if (r->kind == Kind::kAbs64 && pe) {
 				anchor = std::uint64_t{0} - new_image.base;
@@ -545,12 +553,18 @@ void rewrite_batch(const Image &old_image, std::span<const Block> map, const Map
 				continue;
 			}
 			anchor = project_near(map, *at, block) + r.pc_offset;
-		} else if (r.kind == Kind::kEhHdr) {
+		} else if (r.kind == Kind::kEhHdr || r.kind == Kind::kUnwind24) {
 			anchor = index.project(r.bias);
 		}
 		const std::uint64_t target = index.project(r.target);
 		std::uint64_t value = r.negated ? anchor - target : target - anchor;
-		if (r.width == 4) {
+		if (r.bits != 0) {
+			const std::uint64_t mask = (std::uint64_t{1} << r.bits) - 1;
+			if (value > mask) {
+				continue;
+			}
+			value |= r.value & ~mask;
+		} else if (r.width == 4) {
 			const bool is_signed = r.pc_relative || r.kind == Kind::kEhHdr;
 			const auto as_signed = static_cast<std::int64_t>(value);
 			const bool fits = is_signed ? as_signed >= std::numeric_limits<std::int32_t>::min() &&

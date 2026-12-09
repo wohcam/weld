@@ -1,5 +1,6 @@
-"""Builds the executables in exe/: one small C program as a PE32+ file, an ELF64 PIE and a fixed-address ELF64 file
-for x86-64 and for ARM64, each with edited versions, for the round-trip tests of executable-aware patches.
+"""Builds the executables in exe/: one small C program as a PE32+ file, an ELF64 PIE, a fixed-address ELF64 file and
+a Mach-O file for x86-64 and for ARM64, an ARM64 Mach-O file with chained fixups, and a Universal file of both
+Mach-O files, each with edited versions, for the round-trip tests of executable-aware patches.
 
 usage: make_exe_cases.py <clang>
 clang must have lld beside it (Visual Studio's or LLVM's). Run with Python 3.12 or newer.
@@ -11,6 +12,7 @@ moved sections (a read-only array added before the later sections), all of these
 program linked with a page-aligned code segment."""
 
 import random
+import struct
 import subprocess
 import sys
 import tempfile
@@ -81,8 +83,28 @@ def build(clang, source, kind, path, work):
         "elf-pie": [*elf, "-fPIE", "-Wl,-pie,--no-dynamic-linker,--eh-frame-hdr,-e,start"],
         "elf-pie-separate": [*elf, "-fPIE", "-Wl,-pie,--no-dynamic-linker,--eh-frame-hdr,-e,start,-z,separate-code"],
         "elf-exec": [*elf, "-fno-pie", "-no-pie", "-static", "-Wl,--eh-frame-hdr,-e,start"],
+        "macho": ["--target=arm64-apple-macos11" if arm64 else "--target=x86_64-apple-macos11", *common,
+                  "-Wl,-e,_start,-platform_version,macos,11.0,11.0"],
+        "macho-chained": ["--target=arm64-apple-macos11", *common,
+                          "-Wl,-e,_start,-platform_version,macos,11.0,11.0,-fixup_chains"],
     }[kind]
     subprocess.run([clang, *args, "-o", path, c], check=True)
+
+
+def universal(slices, path):
+    """A Universal file of Mach-O files given as (cputype, path), each slice aligned to 16 KiB."""
+    out = bytearray(struct.pack(">II", 0xCAFEBABE, len(slices)))
+    at = 1 << 14
+    entries, bodies = [], []
+    for cputype, part in slices:
+        body = part.read_bytes()
+        entries.append(struct.pack(">IIIII", cputype, 0, at, len(body), 14))
+        bodies.append((at, body))
+        at = (at + len(body) + (1 << 14) - 1) & ~((1 << 14) - 1)
+    out += b"".join(entries)
+    for offset, body in bodies:
+        out += bytes(offset - len(out)) + body
+    path.write_bytes(bytes(out))
 
 
 def main():
@@ -102,10 +124,14 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
         for kind, suffix in (("pe", ".exe"), ("elf-pie", ".elf"), ("elf-exec", ".elf"), ("arm64-pe", ".exe"),
-                             ("arm64-elf-pie", ".elf"), ("arm64-elf-exec", ".elf")):
+                             ("arm64-elf-pie", ".elf"), ("arm64-elf-exec", ".elf"), ("macho", ".macho"),
+                             ("arm64-macho", ".macho"), ("arm64-macho-chained", ".macho")):
             for name, edit in edits.items():
                 build(clang, program(**edit), kind, OUT / f"{kind}-{name}{suffix}", work)
         build(clang, program(ids=base), "elf-pie-separate", OUT / "elf-pie-separate-code.elf", work)
+        for name in edits:
+            universal([(0x01000007, OUT / f"macho-{name}.macho"), (0x0100000C, OUT / f"arm64-macho-{name}.macho")],
+                      OUT / f"universal-{name}.macho")
 
 
 if __name__ == "__main__":

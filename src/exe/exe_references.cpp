@@ -739,6 +739,139 @@ public:
 		return true;
 	}
 
+	// Mach-O: the rebased pointers, of the rebase opcodes and of the chains of fixups, the symbols' values and
+	// __unwind_info, whose offsets count from the header's address.
+	bool macho_tables()
+	{
+		relocated(0);
+		if (file_.failed()) {
+			return false;
+		}
+		const std::span<const ChainedPlace> places = image_.chained;
+		each(
+			places.size(), [&](std::size_t i) { return places[i].offset; },
+			[&](std::size_t i) { return places[i].offset + 8; },
+			[&](std::size_t i, const FileView &) { return places[i].offset - places[i - 1].offset >= 8; },
+			[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
+				chained(src, out, taken, places[i]);
+			});
+		if (file_.failed()) {
+			return false;
+		}
+		const Range symbols = image_.symbols;
+		each_strided(static_cast<std::size_t>(symbols.size / 16), symbols.offset, 16, 16,
+			     [&](auto &src, std::size_t from, std::size_t to, Batch &out, TakenSlice &taken) {
+				     for (std::size_t i = from; i < to; ++i) {
+					     const std::uint64_t entry = symbols.offset + (std::uint64_t{16} * i);
+					     if (src.le(entry + 5, 1) != 0) {
+						     absolute(src, out, taken, entry + 8, 8, Kind::kSymbol, 0);
+					     }
+				     }
+			     });
+		if (file_.failed()) {
+			return false;
+		}
+		unwind_info();
+		return !file_.failed();
+	}
+
+	// A pointer of a chain of fixups: its target in its low 36 bits (formats 2 and 6), or for the ARM64e formats 1, 9
+	// and 12 in its low 43 bits, or 32 when bit 63 marks it authenticated; formats 2 and 1 hold an address, the
+	// others the offset from the header.
+	template<class Src> void chained(Src &src, Batch &out, TakenSlice &taken, const ChainedPlace &place)
+	{
+		const std::uint64_t word = src.le(place.offset, 8);
+		const bool arm64e = place.format != 2 && place.format != 6;
+		const bool authenticated = arm64e && (word >> 63U) != 0;
+		unsigned bits = 36;
+		if (arm64e) {
+			bits = authenticated ? 32 : 43;
+		}
+		const std::uint64_t bias = place.format == 2 || (place.format == 1 && !authenticated) ? 0 : image_.base;
+		const std::uint64_t target = (word & ((std::uint64_t{1} << bits) - 1)) + bias;
+		if (is_target(image_, target)) {
+			keep(out, taken,
+			     {.location = place.offset,
+			      .target = target,
+			      .bias = bias,
+			      .value = word,
+			      .width = 8,
+			      .kind = Kind::kChained,
+			      .bits = static_cast<std::uint8_t>(bits)});
+		}
+	}
+
+	// The function offsets of __unwind_info version 1: the personalities, the first-level index entries, the LSDA
+	// index between the first and the last entry's, and the entries of each second-level page that an entry before
+	// the last names: regular ones (kind 2), and compressed ones (kind 3), whose low 24 bits count from the index
+	// entry's function.
+	void unwind_info()
+	{
+		const Range u = image_.unwind_info;
+		if (u.size < 28 || file_.le(u.offset, 4) != 1) {
+			return;
+		}
+		const std::uint64_t end = u.offset + u.size;
+		const auto inside = [&](std::uint64_t at, std::uint64_t count) {
+			return at >= u.offset && at <= end && count <= end - at;
+		};
+		Batch out(found_);
+		TakenSlice taken(taken_, false);
+		const std::uint64_t base = image_.base;
+		const auto field = [&](std::uint64_t at) {
+			if (inside(at, 4)) {
+				absolute(file_, out, taken, at, 4, Kind::kUnwind, base);
+			}
+		};
+		const std::uint64_t personalities = u.offset + file_.le(u.offset + 12, 4);
+		for (std::uint64_t i = 0; i < file_.le(u.offset + 16, 4) && inside(personalities + (4 * i), 4); ++i) {
+			field(personalities + (4 * i));
+		}
+		const std::uint64_t index = u.offset + file_.le(u.offset + 20, 4);
+		std::uint64_t entries = file_.le(u.offset + 24, 4);
+		while (entries != 0 && !inside(index + (12 * (entries - 1)), 12)) {
+			--entries;
+		}
+		for (std::uint64_t i = 0; i < entries; ++i) {
+			const std::uint64_t entry = index + (12 * i);
+			const std::uint64_t function = base + file_.le(entry, 4);
+			field(entry);
+			const std::uint64_t page = u.offset + file_.le(entry + 4, 4);
+			if (i + 1 == entries || file_.le(entry + 4, 4) == 0 || !inside(page, 8)) {
+				continue;
+			}
+			const std::uint64_t kind = file_.le(page, 4);
+			const std::uint64_t first = page + file_.le(page + 4, 2);
+			const std::uint64_t count = file_.le(page + 6, 2);
+			for (std::uint64_t k = 0; kind == 2 && k < count && inside(first + (8 * k), 8); ++k) {
+				field(first + (8 * k));
+			}
+			for (std::uint64_t k = 0; kind == 3 && k < count && inside(first + (4 * k), 4); ++k) {
+				const std::uint64_t at = first + (4 * k);
+				const std::uint64_t value = file_.le(at, 4);
+				const std::uint64_t target = function + (value & 0xFFFFFFU);
+				if (is_target(image_, target)) {
+					keep(out, taken,
+					     {.location = at,
+					      .target = target,
+					      .bias = function,
+					      .value = value,
+					      .kind = Kind::kUnwind24,
+					      .bits = 24});
+				}
+			}
+		}
+		if (entries != 0) {
+			const std::uint64_t lsda = u.offset + file_.le(index + 8, 4);
+			const std::uint64_t lsda_end = u.offset + file_.le(index + (12 * (entries - 1)) + 8, 4);
+			for (std::uint64_t at = lsda; at < lsda_end && inside(at, 8); at += 8) {
+				field(at);
+				field(at + 4);
+			}
+		}
+		out.flush();
+	}
+
 	// Aligned 8-byte words of data whose value is an address.
 	void data_words()
 	{
@@ -1683,6 +1816,11 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 	switch (container_of(image.format)) {
 	case Container::kPe:
 		if (!finder.pe_tables()) {
+			return false;
+		}
+		break;
+	case Container::kMachO:
+		if (!finder.macho_tables() || !finder.eh_frame()) {
 			return false;
 		}
 		break;

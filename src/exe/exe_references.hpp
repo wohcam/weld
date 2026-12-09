@@ -31,6 +31,11 @@ enum class Kind : std::uint8_t {
 	kEhHdr,
 	kEhFrame,
 	kData64,
+	// Mach-O: an nlist_64 symbol's value, a rebased pointer of a chain of fixups, and an __unwind_info compressed
+	// entry's function offset from its page's first function.
+	kSymbol,
+	kChained,
+	kUnwind24,
 	// ARM64 instructions, whose immediate holds the target: B and BL; B.cond, CBZ, CBNZ and LDR (literal); TBZ and
 	// TBNZ; ADR; ADRP; and the ADD (immediate) and the load or store (unsigned offset) that take the low 12 bits of
 	// the target from an ADRP.
@@ -43,10 +48,10 @@ enum class Kind : std::uint8_t {
 	kLoadLow12,
 };
 
-inline constexpr std::array<std::string_view, 17> kKindNames = {"rel32",  "rip32", "abs32", "abs64",   "pdata",
-								"unwind", "rela",  "ehhdr", "ehframe", "data64",
-								"b26",    "b19",   "b14",   "adr",     "adrp",
-								"add12",  "ldst12"};
+inline constexpr std::array<std::string_view, 20> kKindNames = {"rel32",  "rip32",   "abs32",    "abs64",   "pdata",
+								"unwind", "rela",    "ehhdr",    "ehframe", "data64",
+								"symbol", "chained", "unwind24", "b26",     "b19",
+								"b14",    "adr",     "adrp",     "add12",   "ldst12"};
 
 // Whether a field is an ARM64 instruction, whose value is the whole instruction.
 constexpr bool is_instruction(Kind kind) noexcept
@@ -55,9 +60,11 @@ constexpr bool is_instruction(Kind kind) noexcept
 }
 
 // A field whose value is sign * (target - anchor), little-endian, width bytes at location, modulo 2^64. The anchor
-// is the field's own address plus pc_offset when pc_relative is set, otherwise bias: 0, minus the PE ImageBase, or
-// the address of .eh_frame_hdr. An ARM64 instruction field holds the instruction, its immediate coding the target as
-// its kind says; pair is the distance in instructions from a low-12 field to its ADRP.
+// is the field's own address plus pc_offset when pc_relative is set, otherwise bias: 0, minus the PE ImageBase, the
+// address of .eh_frame_hdr or of a Mach-O header, or the first function of an __unwind_info page. When bits is not 0,
+// only the field's low bits bits hold the value, the others staying as they are. An ARM64 instruction field holds the
+// instruction, its immediate coding the target as its kind says; pair is the distance in instructions from a low-12
+// field to its ADRP.
 struct Reference {
 	std::uint64_t location = 0;
 	std::uint64_t target = 0;
@@ -69,6 +76,7 @@ struct Reference {
 	Kind kind = Kind::kRel32;
 	bool pc_relative = false;
 	bool negated = false;
+	std::uint8_t bits = 0;
 	std::int16_t pair = 0;
 };
 

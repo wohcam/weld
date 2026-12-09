@@ -85,6 +85,21 @@ std::string hex(std::span<const std::byte> hash)
 	return text;
 }
 
+std::string_view format_name(weld::ExecutableFormat format)
+{
+	switch (format) {
+	case weld::ExecutableFormat::kPe:
+		return "PE";
+	case weld::ExecutableFormat::kElf:
+		return "ELF";
+	case weld::ExecutableFormat::kMachO:
+		return "Mach-O";
+	case weld::ExecutableFormat::kNone:
+		break;
+	}
+	return "none";
+}
+
 int info(const std::expected<weld::PatchInfo, weld::Error> &info)
 {
 	if (!info) {
@@ -100,8 +115,7 @@ int info(const std::expected<weld::PatchInfo, weld::Error> &info)
 	std::println("executable-aware  {}", info->executable_aware ? "yes" : "no");
 	if (info->executable_aware) {
 		std::println("executable rules  {}", info->executable_rules);
-		std::println("old format        {} {}",
-			     info->executable_format == weld::ExecutableFormat::kPe ? "PE" : "ELF",
+		std::println("old format        {} {}", format_name(info->executable_format),
 			     info->instruction_set == weld::InstructionSet::kX64 ? "x86-64" : "ARM64");
 		std::println("map blocks        {}", info->map_blocks);
 		std::println("changed fields    {}", info->changed_fields);

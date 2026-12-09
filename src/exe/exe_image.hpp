@@ -57,6 +57,12 @@ struct Range {
 	std::uint64_t size = 0;
 };
 
+// A pointer that a Mach-O chain of fixups rebases, and the chain's pointer format.
+struct ChainedPlace {
+	std::uint64_t offset = 0;
+	std::uint16_t format = 0;
+};
+
 // The allocated sections with file bytes, sorted by their file offsets or their addresses, when there are at most
 // kIndexed of them and no two overlap; count is 0 otherwise. A lookup then finds the one section that holds a place
 // by halves, which is the first section in order that holds it.
@@ -67,11 +73,11 @@ struct SectionIndex {
 	std::size_t count = 0;
 };
 
-// What the reference finder needs of a PE32+ x86-64 or ELF64 x86-64 file. Every file offset and size in it lies
-// inside the file, so a reader may use them without checking again.
+// What the reference finder needs of an executable. Every file offset and size in it lies inside the file, so a
+// reader may use them without checking again.
 struct Image {
 	ExeFormat format = ExeFormat::kPe;
-	// PE ImageBase; 0 for ELF.
+	// PE ImageBase; for Mach-O the address of the segment that maps the start of the file; 0 for ELF.
 	std::uint64_t base = 0;
 	// Addresses a target may have: PE [SizeOfHeaders, SizeOfImage), ELF the PT_LOAD ranges.
 	std::vector<Range> address_ranges;
@@ -83,8 +89,14 @@ struct Image {
 	// ELF ET_EXEC: code and data hold absolute addresses that no relocation records.
 	bool fixed_address = false;
 	std::vector<Section> sections;
-	// Sorted file offsets of 8-byte places the loader relocates: PE DIR64, ELF R_X86_64_RELATIVE and SHT_RELR.
+	// Sorted file offsets of 8-byte places the loader relocates: PE DIR64, ELF RELATIVE and SHT_RELR, and Mach-O
+	// rebase opcodes.
 	std::vector<std::uint64_t> relocated;
+	// Mach-O: the rebased pointers of the chains of fixups in chain order, the nlist_64 symbol table and
+	// __unwind_info.
+	std::vector<ChainedPlace> chained;
+	Range symbols;
+	Range unwind_info;
 	// PE RUNTIME_FUNCTION entries, 12 bytes each.
 	Range pdata;
 	// The PE base relocation directory when it is used; size 0 otherwise.
@@ -96,7 +108,7 @@ struct Image {
 };
 
 enum class ImageError : std::uint8_t {
-	// Not a PE32+ x86-64 or ELF64 x86-64 file.
+	// Not an executable of a format weld reads.
 	kUnknownFormat,
 	// A header or section lies outside the file.
 	kOutsideFile,

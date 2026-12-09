@@ -3,6 +3,7 @@
 #if !WELD_IMPORT_STD
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -361,6 +362,341 @@ std::expected<Image, ImageError> parse_elf(ExeFile &file, TableBudget &budget)
 	return image;
 }
 
+constexpr std::uint32_t kMachMagic64 = 0xFEEDFACF;
+// CA FE BA BE read little-endian; a Universal file's header is big-endian.
+constexpr std::uint32_t kUniversalMagic = 0xBEBAFECA;
+constexpr std::uint32_t kLcSegment64 = 0x19;
+constexpr std::uint32_t kLcSymtab = 0x2;
+constexpr std::uint32_t kLcDyldInfo = 0x22;
+constexpr std::uint32_t kLcDyldInfoOnly = 0x80000022;
+constexpr std::uint32_t kLcDyldChainedFixups = 0x80000034;
+constexpr std::uint32_t kMachCode = 0x80000400;
+
+struct Segment {
+	std::uint64_t address = 0;
+	std::uint64_t offset = 0;
+	std::uint64_t size = 0;
+};
+
+// The uleb128 at at, which moves past it, when it ends before end and has at most 64 bits.
+std::optional<std::uint64_t> uleb_at(ExeFile &file, std::uint64_t &at, std::uint64_t end)
+{
+	std::uint64_t value = 0;
+	for (unsigned shift = 0; at < end && shift < 64; shift += 7) {
+		const std::uint64_t byte = file.le(at++, 1);
+		value |= (byte & 0x7FU) << shift;
+		if ((byte & 0x80U) == 0) {
+			return value;
+		}
+	}
+	return std::nullopt;
+}
+
+// Calls place(offset) for each pointer the rebase opcodes of info rebase, until an opcode ends them, one is unknown or
+// malformed, a pointer lies outside its segment's file bytes, or as many pointers as the file has 8-byte words.
+template<class Place>
+void for_each_rebase(ExeFile &file, Range info, std::span<const Segment> segments, const Place &place)
+{
+	const std::uint64_t end = info.offset + info.size;
+	std::uint64_t left = file.size() / 8;
+	std::uint64_t type = 0;
+	const Segment *segment = nullptr;
+	std::uint64_t at = 0;
+	const auto rebase = [&]() {
+		if (segment == nullptr || at > segment->size || segment->size - at < 8 || left == 0) {
+			return false;
+		}
+		if (type == 1) {
+			place(segment->offset + at);
+		}
+		--left;
+		at += 8;
+		return true;
+	};
+	for (std::uint64_t o = info.offset; o < end;) {
+		const std::uint64_t byte = file.le(o++, 1);
+		const std::uint64_t immediate = byte & 0xFU;
+		std::optional<std::uint64_t> a;
+		std::optional<std::uint64_t> b;
+		switch (byte & 0xF0U) {
+		case 0x10:
+			type = immediate;
+			continue;
+		case 0x20:
+			a = uleb_at(file, o, end);
+			if (!a || immediate >= segments.size()) {
+				return;
+			}
+			segment = &segments[static_cast<std::size_t>(immediate)];
+			at = *a;
+			continue;
+		case 0x30:
+			a = uleb_at(file, o, end);
+			if (!a) {
+				return;
+			}
+			at += *a;
+			continue;
+		case 0x40:
+			at += immediate * 8;
+			continue;
+		case 0x50:
+			for (std::uint64_t k = 0; k < immediate; ++k) {
+				if (!rebase()) {
+					return;
+				}
+			}
+			continue;
+		case 0x60:
+			a = uleb_at(file, o, end);
+			for (std::uint64_t k = 0; a && k < *a; ++k) {
+				if (!rebase()) {
+					return;
+				}
+			}
+			if (!a) {
+				return;
+			}
+			continue;
+		case 0x70:
+			a = uleb_at(file, o, end);
+			if (!a || !rebase()) {
+				return;
+			}
+			at += *a;
+			continue;
+		case 0x80:
+			a = uleb_at(file, o, end);
+			b = a ? uleb_at(file, o, end) : std::nullopt;
+			if (!b) {
+				return;
+			}
+			for (std::uint64_t k = 0; k < *a; ++k) {
+				if (!rebase()) {
+					return;
+				}
+				at += *b;
+			}
+			continue;
+		default:
+			return;
+		}
+	}
+}
+
+// Calls place(offset, format) for each pointer the chains of fixups in fixups rebase: of the 64-bit pointer formats 1,
+// 2, 6, 9 and 12, in pages with one chain start, each pointer lying inside its segment's file bytes.
+template<class Place>
+void for_each_chained(ExeFile &file, Range fixups, std::span<const Segment> segments, const Place &place)
+{
+	const std::uint64_t end = fixups.offset + fixups.size;
+	const auto inside = [&](std::uint64_t at, std::uint64_t count) {
+		return at >= fixups.offset && at <= end && count <= end - at;
+	};
+	if (!inside(fixups.offset, 28)) {
+		return;
+	}
+	const std::uint64_t starts = fixups.offset + file.le(fixups.offset + 4, 4);
+	if (!inside(starts, 4)) {
+		return;
+	}
+	const std::uint64_t count = std::min<std::uint64_t>(file.le(starts, 4), segments.size());
+	for (std::uint64_t i = 0; i < count && inside(starts + 4 + (4 * i), 4); ++i) {
+		const std::uint64_t info = file.le(starts + 4 + (4 * i), 4);
+		const std::uint64_t in = starts + info;
+		if (info == 0 || !inside(in, 22)) {
+			continue;
+		}
+		const Segment &segment = segments[static_cast<std::size_t>(i)];
+		const std::uint64_t page_size = file.le(in + 4, 2);
+		const auto format = static_cast<std::uint16_t>(file.le(in + 6, 2));
+		const std::uint64_t pages = file.le(in + 20, 2);
+		const bool arm64e = format == 1 || format == 9 || format == 12;
+		if ((!arm64e && format != 2 && format != 6) || page_size == 0 || !inside(in + 22, 2 * pages)) {
+			continue;
+		}
+		const std::uint64_t stride = arm64e ? 8 : 4;
+		for (std::uint64_t p = 0; p < pages; ++p) {
+			std::uint64_t at = file.le(in + 22 + (2 * p), 2);
+			if ((at & 0x8000U) != 0) {
+				continue;
+			}
+			while (at < page_size) {
+				const std::uint64_t within = (p * page_size) + at;
+				if (within > segment.size || segment.size - within < 8) {
+					break;
+				}
+				const std::uint64_t word = file.le(segment.offset + within, 8);
+				const bool bind = arm64e ? ((word >> 62U) & 1U) != 0 : (word >> 63U) != 0;
+				if (!bind) {
+					place(segment.offset + within, format);
+				}
+				const std::uint64_t next = (word >> 51U) & (arm64e ? 0x7FFU : 0xFFFU);
+				if (next == 0) {
+					break;
+				}
+				at += next * stride;
+			}
+		}
+	}
+}
+
+// A Mach-O file, or a slice of a Universal file, whose offsets count from slice.offset.
+std::expected<Image, ImageError> parse_macho(ExeFile &file, TableBudget &budget, Range slice)
+{
+	const std::uint64_t start = slice.offset;
+	const auto le = [&](std::uint64_t at, unsigned width) {
+		return file.le(start + at, width);
+	};
+	const auto fits = [&](std::uint64_t at, std::uint64_t count) {
+		return at <= slice.size && count <= slice.size - at;
+	};
+	if (!fits(0, 32) || le(0, 4) != kMachMagic64) {
+		return std::unexpected(ImageError::kUnknownFormat);
+	}
+	const FormatTraits *traits = format_traits(Container::kMachO, static_cast<std::uint32_t>(le(4, 4)));
+	if (traits == nullptr) {
+		return std::unexpected(ImageError::kUnknownFormat);
+	}
+	const std::uint64_t commands = le(16, 4);
+	const std::uint64_t end = 32 + le(20, 4);
+	if (!fits(32, end - 32)) {
+		return std::unexpected(ImageError::kOutsideFile);
+	}
+	// The load commands, each inside the commands' bytes, and the segments' and sections' counts.
+	std::uint64_t segment_count = 0;
+	std::uint64_t section_count = 0;
+	for (std::uint64_t i = 0, at = 32; i < commands; ++i) {
+		const std::uint64_t size = end - at >= 8 ? le(at + 4, 4) : 0;
+		if (size < 8 || size > end - at) {
+			return std::unexpected(ImageError::kOutsideFile);
+		}
+		if (le(at, 4) == kLcSegment64) {
+			const std::uint64_t sections = size >= 72 ? le(at + 64, 4) : 0;
+			if (size < 72 || sections > (size - 72) / 80) {
+				return std::unexpected(ImageError::kOutsideFile);
+			}
+			++segment_count;
+			section_count += sections;
+		}
+		at += size;
+	}
+	Image image;
+	image.format = traits->format;
+	std::vector<Segment> segments;
+	if (!reserve(segments, segment_count, TableBudget::kRange, budget) ||
+	    !reserve(image.address_ranges, segment_count, TableBudget::kRange, budget) ||
+	    !reserve(image.sections, section_count, TableBudget::kSection, budget)) {
+		return std::unexpected(ImageError::kBudget);
+	}
+	Range rebases;
+	Range fixups;
+	bool based = false;
+	for (std::uint64_t i = 0, at = 32; i < commands; ++i) {
+		const std::uint64_t cmd = le(at, 4);
+		const std::uint64_t size = le(at + 4, 4);
+		if (cmd == kLcSegment64) {
+			const Segment segment{.address = le(at + 24, 8),
+					      .offset = start + le(at + 40, 8),
+					      .size = le(at + 48, 8)};
+			const std::uint64_t memory = le(at + 32, 8);
+			if (!fits(segment.offset - start, segment.size) || segment.address > ~memory) {
+				return std::unexpected(ImageError::kOutsideFile);
+			}
+			segments.push_back(segment);
+			if (memory != 0 && le(at + 60, 4) != 0) {
+				image.address_ranges.push_back({segment.address, memory});
+			}
+			if (!based && segment.offset == start && segment.size != 0) {
+				image.base = segment.address;
+				based = true;
+			}
+			for (std::uint64_t k = 0; k < le(at + 64, 4); ++k) {
+				const std::uint64_t h = at + 72 + (80 * k);
+				const auto flags = static_cast<std::uint32_t>(le(h + 64, 4));
+				const std::uint32_t type = flags & 0xFFU;
+				Section s;
+				s.address = le(h + 32, 8);
+				s.memory_size = le(h + 40, 8);
+				s.offset = le(h + 48, 4);
+				s.size = type == 0x1 || type == 0xC || type == 0x12 ? 0 : s.memory_size;
+				if (!fits(s.offset, s.size) || s.address > ~s.memory_size) {
+					return std::unexpected(ImageError::kOutsideFile);
+				}
+				s.offset += start;
+				s.code = (flags & kMachCode) != 0;
+				s.allocated = true;
+				std::array<char, 16> name{};
+				for (std::size_t c = 0; c < name.size(); ++c) {
+					name.at(c) = std::to_integer<char>(file.at(start + h + c));
+				}
+				const std::string_view text(
+					name.data(),
+					static_cast<std::size_t>(std::ranges::find(name, '\0') - name.begin()));
+				if (text == "__eh_frame" && s.size != 0) {
+					s.name = SectionName::kEhFrame;
+					image.eh_frame = {s.offset, s.size};
+				} else if (text == "__unwind_info" && s.size != 0) {
+					image.unwind_info = {s.offset, s.size};
+				}
+				image.sections.push_back(s);
+			}
+		} else if (cmd == kLcSymtab && size >= 24) {
+			const Range symbols{le(at + 8, 4), le(at + 12, 4) * 16};
+			if (fits(symbols.offset, symbols.size)) {
+				image.symbols = {start + symbols.offset, symbols.size};
+			}
+		} else if ((cmd == kLcDyldInfo || cmd == kLcDyldInfoOnly) && size >= 48) {
+			rebases = {le(at + 8, 4), le(at + 12, 4)};
+		} else if (cmd == kLcDyldChainedFixups && size >= 16) {
+			fixups = {le(at + 8, 4), le(at + 12, 4)};
+		}
+		at += size;
+	}
+	index_sections(image);
+	if (fits(rebases.offset, rebases.size)) {
+		rebases.offset += start;
+		std::uint64_t count = 0;
+		for_each_rebase(file, rebases, segments, [&](std::uint64_t) { ++count; });
+		if (!reserve(image.relocated, count, TableBudget::kEntry, budget)) {
+			return std::unexpected(ImageError::kBudget);
+		}
+		for_each_rebase(file, rebases, segments, [&](std::uint64_t o) { image.relocated.push_back(o); });
+	}
+	if (fits(fixups.offset, fixups.size)) {
+		fixups.offset += start;
+		std::uint64_t count = 0;
+		for_each_chained(file, fixups, segments, [&](std::uint64_t, std::uint16_t) { ++count; });
+		if (!reserve(image.chained, count, TableBudget::kRange, budget)) {
+			return std::unexpected(ImageError::kBudget);
+		}
+		for_each_chained(file, fixups, segments, [&](std::uint64_t o, std::uint16_t format) {
+			image.chained.push_back({.offset = o, .format = format});
+		});
+	}
+	return image;
+}
+
+// A Universal file's slice the rules read: the first ARM64 one, else the first x86-64 one, inside the file.
+std::expected<Image, ImageError> parse_universal(ExeFile &file, TableBudget &budget)
+{
+	const auto big = [&](std::uint64_t at) {
+		return std::byteswap(static_cast<std::uint32_t>(file.le(at, 4)));
+	};
+	const std::uint64_t count = big(4);
+	for (const FormatTraits *wanted : {format_traits(static_cast<std::uint64_t>(ExeFormat::kMachOArm64)),
+					   format_traits(static_cast<std::uint64_t>(ExeFormat::kMachO))}) {
+		for (std::uint64_t i = 0; i < count && file.fits(8 + (20 * i), 20); ++i) {
+			const std::uint64_t entry = 8 + (20 * i);
+			const Range slice{big(entry + 8), big(entry + 12)};
+			if (big(entry) == wanted->machine && file.fits(slice.offset, slice.size)) {
+				return parse_macho(file, budget, slice);
+			}
+		}
+	}
+	return std::unexpected(ImageError::kUnknownFormat);
+}
+
 } // namespace
 
 FileView ExeFile::view(std::uint64_t offset, std::uint64_t most) noexcept
@@ -421,8 +757,16 @@ void ExeFile::load(std::uint64_t offset, std::size_t most) noexcept
 
 std::expected<Image, ImageError> parse_image(ExeFile &file, TableBudget &budget)
 {
-	std::expected<Image, ImageError> image = file.fits(0, 4) && file.le(0, 2) == 0x5A4D ? parse_pe(file, budget)
-											    : parse_elf(file, budget);
+	std::expected<Image, ImageError> image = std::unexpected(ImageError::kUnknownFormat);
+	if (file.fits(0, 4) && file.le(0, 2) == 0x5A4D) {
+		image = parse_pe(file, budget);
+	} else if (file.fits(0, 4) && file.le(0, 4) == kMachMagic64) {
+		image = parse_macho(file, budget, {0, file.size()});
+	} else if (file.fits(0, 8) && file.le(0, 4) == kUniversalMagic) {
+		image = parse_universal(file, budget);
+	} else {
+		image = parse_elf(file, budget);
+	}
 	if (image) {
 		if (!image->address_ranges.empty()) {
 			std::uint64_t lo = std::numeric_limits<std::uint64_t>::max();
