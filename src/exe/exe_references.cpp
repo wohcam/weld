@@ -18,6 +18,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -1322,6 +1323,22 @@ public:
 	bool dex_file()
 	{
 		std::vector<Range> items;
+		{
+			Batch out(found_);
+			TakenSlice taken(taken_, false);
+			for (std::uint64_t at = 0x34; at < 0x70; at += 8) {
+				dex_index(file_, out, taken, dex::Space::kOffset, at, 4);
+			}
+			for (std::uint64_t i = 0; i < image_.dex.map.count; ++i) {
+				dex_index(file_, out, taken, dex::Space::kOffset, image_.dex.map.offset + (12 * i) + 8,
+					  4);
+			}
+			out.flush();
+		}
+		dex_pools();
+		if (file_.failed()) {
+			return false;
+		}
 		{
 			Batch out(found_);
 			TakenSlice taken(taken_, false);
@@ -2679,6 +2696,53 @@ private:
 			 .bits = static_cast<std::uint8_t>(8 * n.bytes)});
 	}
 
+	// A column of a DEX table: its offset in an entry, its space and its bytes.
+	struct DexColumn {
+		std::uint64_t at = 0;
+		dex::Space space = dex::Space::kOffset;
+		unsigned bytes = 4;
+	};
+
+	// The pools and class definitions of a DEX file, a table at a time, each on the workers in pieces of whole entries.
+	void dex_pools()
+	{
+		using dex::Space;
+		const DexFile &d = image_.dex;
+		const auto table = [&](Table t, std::uint64_t stride, std::initializer_list<DexColumn> columns) {
+			each_strided(static_cast<std::size_t>(t.count), t.offset, stride, stride,
+				     [&](auto &src, std::size_t from, std::size_t to, Batch &out, TakenSlice &taken) {
+					     for (std::size_t i = from; i < to; ++i) {
+						     for (const DexColumn &c : columns) {
+							     dex_index(src, out, taken, c.space,
+								       t.offset + (stride * i) + c.at, c.bytes);
+						     }
+					     }
+				     });
+		};
+		table(d.strings, 4, {{.at = 0, .space = Space::kOffset}});
+		table(d.types, 4, {{.at = 0, .space = Space::kString}});
+		table(d.protos, 12,
+		      {{.at = 0, .space = Space::kString},
+		       {.at = 4, .space = Space::kType},
+		       {.at = 8, .space = Space::kOffset}});
+		table(d.fields, 8,
+		      {{.at = 0, .space = Space::kType, .bytes = 2},
+		       {.at = 2, .space = Space::kType, .bytes = 2},
+		       {.at = 4, .space = Space::kString}});
+		table(d.methods, 8,
+		      {{.at = 0, .space = Space::kType, .bytes = 2},
+		       {.at = 2, .space = Space::kProto, .bytes = 2},
+		       {.at = 4, .space = Space::kString}});
+		table(d.classes, 32,
+		      {{.at = 0, .space = Space::kType},
+		       {.at = 8, .space = Space::kType},
+		       {.at = 12, .space = Space::kOffset},
+		       {.at = 16, .space = Space::kString},
+		       {.at = 20, .space = Space::kOffset},
+		       {.at = 24, .space = Space::kOffset},
+		       {.at = 28, .space = Space::kOffset}});
+	}
+
 	// The tables of a DEX file other than its code, read on this thread. The reading of a section of the map ends
 	// where an item does not lie inside the file or stops making sense.
 	void dex_tables(Batch &out, TakenSlice &taken)
@@ -2688,46 +2752,6 @@ private:
 		const auto index = [&](Space space, std::uint64_t at, unsigned bytes) {
 			dex_index(file_, out, taken, space, at, bytes);
 		};
-		for (std::uint64_t at = 0x34; at < 0x70; at += 8) {
-			index(Space::kOffset, at, 4);
-		}
-		for (std::uint64_t i = 0; i < d.map.count; ++i) {
-			index(Space::kOffset, d.map.offset + (12 * i) + 8, 4);
-		}
-		for (std::uint64_t i = 0; i < d.strings.count; ++i) {
-			index(Space::kOffset, d.strings.offset + (4 * i), 4);
-		}
-		for (std::uint64_t i = 0; i < d.types.count; ++i) {
-			index(Space::kString, d.types.offset + (4 * i), 4);
-		}
-		for (std::uint64_t i = 0; i < d.protos.count; ++i) {
-			const std::uint64_t at = d.protos.offset + (12 * i);
-			index(Space::kString, at, 4);
-			index(Space::kType, at + 4, 4);
-			index(Space::kOffset, at + 8, 4);
-		}
-		for (std::uint64_t i = 0; i < d.fields.count; ++i) {
-			const std::uint64_t at = d.fields.offset + (8 * i);
-			index(Space::kType, at, 2);
-			index(Space::kType, at + 2, 2);
-			index(Space::kString, at + 4, 4);
-		}
-		for (std::uint64_t i = 0; i < d.methods.count; ++i) {
-			const std::uint64_t at = d.methods.offset + (8 * i);
-			index(Space::kType, at, 2);
-			index(Space::kProto, at + 2, 2);
-			index(Space::kString, at + 4, 4);
-		}
-		for (std::uint64_t i = 0; i < d.classes.count; ++i) {
-			const std::uint64_t at = d.classes.offset + (32 * i);
-			index(Space::kType, at, 4);
-			index(Space::kType, at + 8, 4);
-			index(Space::kOffset, at + 12, 4);
-			index(Space::kString, at + 16, 4);
-			index(Space::kOffset, at + 20, 4);
-			index(Space::kOffset, at + 24, 4);
-			index(Space::kOffset, at + 28, 4);
-		}
 		for (std::uint64_t i = 0; i < d.call_sites.count && fits(d.call_sites.offset + (4 * i), 4); ++i) {
 			index(Space::kOffset, d.call_sites.offset + (4 * i), 4);
 		}

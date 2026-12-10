@@ -146,8 +146,9 @@ constexpr std::int16_t symbol_check(std::uint64_t before, std::uint64_t size) no
 	return static_cast<std::int16_t>((x ^ (x >> 16U) ^ (x >> 32U) ^ (x >> 48U)) & 0xFFFFU);
 }
 
-// The most references the finder hands a sink at once.
-inline constexpr std::size_t kReferenceBatch = 1024;
+// The most references the finder hands a sink at once. Batches live on the stack, several in one frame where the
+// finder's passes are inlined; a sanitizer, which keeps every one apart, overflows a 1 MB stack with larger ones.
+inline constexpr std::size_t kReferenceBatch = 256;
 
 // Borrows a callable that takes a batch of references; nothing is allocated.
 class ReferenceSink {
