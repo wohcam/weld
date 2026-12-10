@@ -41,6 +41,11 @@ struct EncodeOptions {
 	bool raw_noise = false;
 };
 
+// content as one frame of options.codec, which is not kRaw; window_log gets the window the frame states.
+std::expected<std::vector<std::byte>, Error> compress_frame(std::span<const std::byte> content,
+							    const EncodeOptions &options, std::uint64_t held,
+							    std::uint64_t &window_log);
+
 // The chunks' sections before they are compressed: each kind of section of every chunk one after another, and each
 // chunk's sizes.
 struct PreparedPatch {

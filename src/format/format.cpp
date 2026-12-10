@@ -37,14 +37,14 @@ std::uint64_t saturating_times(std::uint64_t count, std::uint64_t size) noexcept
 									: count * size;
 }
 
+} // namespace
+
 void put_frame(std::vector<std::byte> &out, const Frame &frame)
 {
 	put_uleb(out, static_cast<std::uint64_t>(frame.codec));
 	put_uleb(out, frame.size);
 }
 
-// Reads a frame's codec and size. A codec the reader does not know makes the patch unsupported, and one the flags
-// do not state makes it invalid.
 std::expected<Frame, Error> get_frame(PatchInput &input, std::uint64_t flags) noexcept
 {
 	const auto next = [&] {
@@ -72,8 +72,6 @@ std::expected<Frame, Error> get_frame(PatchInput &input, std::uint64_t flags) no
 	}
 	return Frame{.codec = known, .size = *size};
 }
-
-} // namespace
 
 std::optional<std::byte> PatchInput::next() noexcept
 {
@@ -149,6 +147,9 @@ std::vector<std::byte> encode_header(const Header &header)
 	const auto stated = static_cast<std::ptrdiff_t>(header.hash_size());
 	out.insert(out.end(), header.old_hash.begin(), header.old_hash.begin() + stated);
 	out.insert(out.end(), header.new_hash.begin(), header.new_hash.begin() + stated);
+	if (header.transformed()) {
+		return out;
+	}
 	put_uleb(out, header.window_log);
 	put_uleb(out, header.chunk_size);
 	put_uleb(out, header.control_size);
@@ -345,15 +346,24 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 	if (!field(header.flags)) {
 		return std::unexpected(input_error(input, "the patch header has a bad flags field"));
 	}
-	if ((header.flags & ~(kExecutableAware | kCompactHashes | kCodecFlags | kExeElements)) != 0) {
+	if ((header.flags & ~(kExecutableAware | kCompactHashes | kCodecFlags | kExeElements | kTransformed)) != 0) {
 		return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(), "unknown patch flags"));
+	}
+	if (header.transformed() && (header.flags & (kExecutableAware | kExeElements)) != 0) {
+		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+						  "a transformed patch is executable-aware only inside"));
 	}
 	if ((header.flags & kExeElements) != 0 && !header.executable_aware()) {
 		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
 						  "the patch lists executables but is not executable-aware"));
 	}
-	if (!field(header.old_size) || !field(header.new_size) || !hash(header.old_hash) || !hash(header.new_hash) ||
-	    !field(header.window_log) || !field(header.chunk_size) || !field(header.control_size) ||
+	if (!field(header.old_size) || !field(header.new_size) || !hash(header.old_hash) || !hash(header.new_hash)) {
+		return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
+	}
+	if (header.transformed()) {
+		return header;
+	}
+	if (!field(header.window_log) || !field(header.chunk_size) || !field(header.control_size) ||
 	    !field(header.group_size)) {
 		return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
 	}

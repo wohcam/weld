@@ -64,6 +64,9 @@ inline constexpr std::uint64_t kExeRules = 1;
 // reading old as one executable.
 inline constexpr std::uint64_t kExeElements = 32;
 inline constexpr std::uint64_t kMaxElements = std::uint64_t{1} << 16;
+// flags bit 6: the header ends after the hashes; a transform, the recipes' frame and an inner patch from old with its
+// compressed streams inflated to new with them inflated follow.
+inline constexpr std::uint64_t kTransformed = 64;
 // A map block is two LEB128 values.
 inline constexpr std::uint64_t kMinMapBlock = 2;
 // What the applier holds per map block, per overlay field and per table unit.
@@ -166,6 +169,7 @@ struct Header {
 	ExeGroup exe;
 
 	bool executable_aware() const noexcept { return (flags & kExecutableAware) != 0; }
+	bool transformed() const noexcept { return (flags & kTransformed) != 0; }
 	std::uint64_t element_count() const noexcept
 	{
 		return !executable_aware() ? 0 : exe.listed != nullptr ? exe.listed->size() : 1;
@@ -230,6 +234,11 @@ private:
 
 // An error for a patch that ended early or could not be read.
 Error input_error(const PatchInput &input, std::string_view what) noexcept;
+
+void put_frame(std::vector<std::byte> &out, const Frame &frame);
+// Reads a frame's codec and size. A codec the reader does not know makes the patch unsupported, and one the flags do
+// not state makes it invalid.
+std::expected<Frame, Error> get_frame(PatchInput &input, std::uint64_t flags) noexcept;
 
 std::vector<std::byte> encode_header(const Header &header);
 std::expected<Header, Error> decode_header(PatchInput &input) noexcept;

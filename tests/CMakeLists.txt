@@ -1,6 +1,7 @@
 find_package(GTest CONFIG REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
 find_package(zstd CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
 include(GoogleTest)
 
 set(weld_test_properties "")

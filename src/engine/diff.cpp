@@ -14,6 +14,8 @@
 #include "match/blocks.hpp"
 #include "match/matcher.hpp"
 #include "match/suffix_array.hpp"
+#include "transform/deflate.hpp"
+#include "transform/transform.hpp"
 
 #include <weld/error.hpp>
 #include <weld/io.hpp>
@@ -30,6 +32,7 @@
 #include <expected>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1100,6 +1103,155 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	return finalize(std::move(*best));
 }
 
+// Between files that hold the DEFLATE streams of zip or gzip members, codes the streams of new whose bytes old does
+// not hold inflated, each with the recipe that deflates it again, against old with its other streams inflated. No
+// patch when new has no such stream that a recipe rebuilds.
+std::optional<std::expected<std::vector<std::byte>, Error>>
+transformed_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data, const DiffOptions &options)
+{
+	constexpr std::uint64_t kMaxPlain = std::uint64_t{1} << 30;
+	Workers workers(thread_count(options.threads));
+	std::vector<FoundStream> news = find_streams(new_data, kMaxPlain, &workers);
+	if (news.empty()) {
+		return std::nullopt;
+	}
+	std::vector<FoundStream> olds = find_streams(old_data, kMaxPlain, &workers);
+	using Key = std::pair<std::uint64_t, ChunkHash>;
+	const auto key = [](std::span<const std::byte> file, const FoundStream &f) {
+		const std::span<const std::byte> bytes =
+			file.subspan(static_cast<std::size_t>(f.offset), static_cast<std::size_t>(f.stream.size));
+		return Key{bytes.size(), chunk_hash(0, bytes)};
+	};
+	std::map<Key, std::size_t> old_keys;
+	for (std::size_t i = 0; i < olds.size(); ++i) {
+		old_keys.emplace(key(old_data, olds[i]), i);
+	}
+	std::vector<char> kept(olds.size(), 0);
+	std::vector<std::size_t> candidates;
+	for (std::size_t i = 0; i < news.size(); ++i) {
+		const auto it = old_keys.find(key(new_data, news[i]));
+		if (it != old_keys.end()) {
+			kept[it->second] = 1;
+		} else {
+			candidates.push_back(i);
+		}
+	}
+	if (candidates.empty()) {
+		return std::nullopt;
+	}
+	std::vector<std::optional<std::vector<std::byte>>> recipes(candidates.size());
+	const auto make = [&](std::size_t k) {
+		const FoundStream &f = news[candidates[k]];
+		std::optional<std::vector<std::byte>> recipe = deflate::best_recipe(f.stream);
+		if (!recipe) {
+			return;
+		}
+		const std::optional<std::vector<std::byte>> rebuilt = deflate::rebuild(f.stream.plain, *recipe);
+		const std::span<const std::byte> bytes =
+			new_data.subspan(static_cast<std::size_t>(f.offset), static_cast<std::size_t>(f.stream.size));
+		if (rebuilt && std::ranges::equal(*rebuilt, bytes)) {
+			recipes[k] = std::move(recipe);
+		}
+	};
+	if (workers.count() > 1 && candidates.size() > 1) {
+		workers.run(candidates.size(), make);
+	} else {
+		for (std::size_t k = 0; k < candidates.size(); ++k) {
+			make(k);
+		}
+	}
+	TransformPlan plan;
+	plan.window_log = static_cast<std::uint64_t>(options.window_log);
+	std::vector<std::byte> recipe_bytes;
+	std::vector<std::byte> new_plain;
+	std::uint64_t at = 0;
+	for (std::size_t k = 0; k < candidates.size(); ++k) {
+		const std::optional<std::vector<std::byte>> &recipe = recipes[k];
+		if (!recipe) {
+			continue;
+		}
+		const FoundStream &f = news[candidates[k]];
+		plan.news.push_back({.offset = f.offset,
+				     .compressed = f.stream.size,
+				     .plain = f.stream.plain.size(),
+				     .recipe = recipe->size()});
+		recipe_bytes.insert(recipe_bytes.end(), recipe->begin(), recipe->end());
+		new_plain.insert(new_plain.end(), new_data.begin() + static_cast<std::ptrdiff_t>(at),
+				 new_data.begin() + static_cast<std::ptrdiff_t>(f.offset));
+		new_plain.insert(new_plain.end(), f.stream.plain.begin(), f.stream.plain.end());
+		at = f.offset + f.stream.size;
+	}
+	if (plan.news.empty()) {
+		return std::nullopt;
+	}
+	new_plain.insert(new_plain.end(), new_data.begin() + static_cast<std::ptrdiff_t>(at), new_data.end());
+	std::vector<std::byte> old_plain;
+	at = 0;
+	for (std::size_t i = 0; i < olds.size(); ++i) {
+		if (kept[i] != 0) {
+			continue;
+		}
+		const FoundStream &f = olds[i];
+		plan.olds.push_back({.offset = f.offset, .compressed = f.stream.size, .plain = f.stream.plain.size()});
+		old_plain.insert(old_plain.end(), old_data.begin() + static_cast<std::ptrdiff_t>(at),
+				 old_data.begin() + static_cast<std::ptrdiff_t>(f.offset));
+		old_plain.insert(old_plain.end(), f.stream.plain.begin(), f.stream.plain.end());
+		at = f.offset + f.stream.size;
+	}
+	old_plain.insert(old_plain.end(), old_data.begin() + static_cast<std::ptrdiff_t>(at), old_data.end());
+	std::vector<FoundStream>{}.swap(olds);
+	std::vector<FoundStream>{}.swap(news);
+
+	DiffOptions inner_options = options;
+	inner_options.transform_streams = false;
+	std::expected<std::vector<std::byte>, Error> inner = best_patch(old_plain, new_plain, inner_options, {});
+	if (!inner) {
+		return inner;
+	}
+	Header header;
+	header.flags = kTransformed;
+	header.old_size = old_data.size();
+	header.new_size = new_data.size();
+	header.old_hash = hash_of(old_data, &workers);
+	header.new_hash = hash_of(new_data, &workers);
+	std::uint64_t window_log = 0;
+	std::expected<std::vector<std::byte>, Error> compressed =
+		options.codec == Codec::kRaw ? std::expected<std::vector<std::byte>, Error>(std::vector<std::byte>{})
+					     : compress_frame(recipe_bytes,
+							      {.level = options.level,
+							       .window_log = options.window_log,
+							       .codec = options.codec,
+							       .threads = workers.count(),
+							       .chunk_size = chunk_size_for(recipe_bytes.size()),
+							       .group_content = kGroupContent},
+							      0, window_log);
+	if (!compressed) {
+		return compressed;
+	}
+	std::span<const std::byte> frame = recipe_bytes;
+	plan.recipe_frame = {.codec = Codec::kRaw, .size = recipe_bytes.size()};
+	if (options.codec != Codec::kRaw && compressed->size() < recipe_bytes.size()) {
+		plan.recipe_frame = {.codec = options.codec, .size = compressed->size()};
+		header.flags |= codec_flag(options.codec);
+		frame = *compressed;
+		plan.window_log = std::max<std::uint64_t>(kMinWindowLog, window_log);
+	}
+	const auto assemble = [&] {
+		std::vector<std::byte> patch = encode_header(header);
+		encode_plan(plan, patch);
+		patch.insert(patch.end(), frame.begin(), frame.end());
+		patch.insert(patch.end(), inner->begin(), inner->end());
+		return patch;
+	};
+	header.flags |= kCompactHashes;
+	std::vector<std::byte> patch = assemble();
+	if (patch.size() >= kCompactPatch) {
+		header.flags &= ~kCompactHashes;
+		patch = assemble();
+	}
+	return patch;
+}
+
 } // namespace
 
 std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old_data,
@@ -1109,9 +1261,30 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 	try {
 		const DiffOptions chosen = resolved(options);
 		// A bounded diff searches as the balanced profile does: the fast index would hold several bytes per old byte.
-		return chosen.profile == Profile::kFast && !layout.bounded
-			       ? fast_patch(old_data, new_data, chosen, layout)
-			       : best_patch(old_data, new_data, chosen, layout);
+		if (chosen.profile == Profile::kFast && !layout.bounded) {
+			return fast_patch(old_data, new_data, chosen, layout);
+		}
+		std::expected<std::vector<std::byte>, Error> plain = best_patch(old_data, new_data, chosen, layout);
+		if (!plain || !chosen.transform_streams || layout.bounded) {
+			return plain;
+		}
+		std::optional<std::expected<std::vector<std::byte>, Error>> transformed =
+			transformed_patch(old_data, new_data, chosen);
+		if (!transformed || !*transformed) {
+			if (transformed && transformed->error().code == ErrorCode::kCancelled) {
+				return std::move(*transformed);
+			}
+			return plain;
+		}
+		if ((*transformed)->size() >= plain->size()) {
+			return plain;
+		}
+		if (std::expected<void, Error> checked = check_patch(old_data, new_data, **transformed, chosen, layout,
+								     thread_count(chosen.threads));
+		    !checked) {
+			return std::unexpected(std::move(checked.error()));
+		}
+		return std::move(*transformed);
 	} catch (const std::exception &) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}

@@ -62,6 +62,9 @@ WELD_EXPORT struct PatchInfo {
 	std::uint64_t changed_fields = 0;
 	// Wire prediction rules, or zero for a general patch.
 	std::uint64_t executable_rules = 0;
+	// Compressed streams of new that apply rebuilds from their inflated bytes, or 0. The chunks and executables are
+	// then those of the patch between old and new with their streams inflated.
+	std::uint64_t compressed_streams = 0;
 };
 
 WELD_EXPORT struct ApplyOptions {
@@ -96,6 +99,9 @@ WELD_EXPORT struct DiffOptions {
 	// executables it finds inside old and new, such as those of an archive that stores them uncompressed. Patches of
 	// files that hold no such executables are the same either way.
 	bool executable_aware = true;
+	// For new files that hold the DEFLATE streams of zip or gzip members, the balanced and max profiles also code those
+	// streams inflated, each with a recipe that rebuilds its bytes, and keep the smaller patch.
+	bool transform_streams = true;
 	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};
 };

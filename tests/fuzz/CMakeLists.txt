@@ -1,7 +1,8 @@
-foreach(target IN ITEMS fuzz_apply fuzz_arm64 fuzz_code fuzz_elf fuzz_elements fuzz_exe_roundtrip fuzz_inspect
-	fuzz_macho fuzz_pe fuzz_roundtrip fuzz_wasm fuzz_dex fuzz_cil)
+foreach(target IN ITEMS fuzz_apply fuzz_arm64 fuzz_code fuzz_deflate_transform fuzz_elf fuzz_elements
+	fuzz_exe_roundtrip fuzz_inspect fuzz_macho fuzz_pe fuzz_roundtrip fuzz_wasm fuzz_dex fuzz_cil)
 	add_executable(${target} ${target}.cpp)
-	target_link_libraries(${target} PRIVATE weld::weld zstd::libzstd)
+	target_link_libraries(${target} PRIVATE weld::weld zstd::libzstd ZLIB::ZLIB)
+	target_compile_definitions(${target} PRIVATE ZLIB_CONST)
 	target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src")
 	set_target_properties(${target} PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 	weld_target_defaults(${target})

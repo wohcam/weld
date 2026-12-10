@@ -40,6 +40,7 @@ Options:
   --memory MIB      MiB diff aims to stay within (a target, not a ceiling) and apply may use, 0 for default
                     (default 0)
   --no-exe          diff codes executables the general way only
+  --no-streams      diff codes the compressed streams of zip and gzip members as they are
   --no-map-old      apply reads old without a memory mapping (Linux only)
   --resume          apply keeps an unfinished new file as <new>.weld-partial and goes on from it
   --old PATH        verify also rebuilds the new file from this old file, keeping nothing
@@ -152,6 +153,9 @@ int info(const std::expected<weld::PatchInfo, weld::Error> &info)
 		std::println("map blocks        {}", info->map_blocks);
 		std::println("changed fields    {}", info->changed_fields);
 	}
+	if (info->compressed_streams != 0) {
+		std::println("rebuilt streams   {}", info->compressed_streams);
+	}
 	return 0;
 }
 
@@ -176,6 +180,8 @@ int run(std::span<char *> argv)
 			arguments.file.resume = true;
 		} else if (argument == "--no-exe") {
 			arguments.diff.executable_aware = false;
+		} else if (argument == "--no-streams") {
+			arguments.diff.transform_streams = false;
 		} else if (argument == "--fast") {
 			arguments.diff.profile = weld::Profile::kFast;
 		} else if (argument == "--max") {

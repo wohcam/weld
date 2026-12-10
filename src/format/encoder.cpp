@@ -353,6 +353,8 @@ bool looks_like_noise(std::span<const std::byte> content) noexcept
 	return true;
 }
 
+} // namespace
+
 std::expected<std::vector<std::byte>, Error> compress_frame(std::span<const std::byte> content,
 							    const EncodeOptions &options, std::uint64_t held,
 							    std::uint64_t &window_log)
@@ -370,8 +372,6 @@ std::expected<std::vector<std::byte>, Error> compress_frame(std::span<const std:
 	}
 	return std::vector<std::byte>(content.begin(), content.end());
 }
-
-} // namespace
 
 void split_zero_runs(std::span<const DifferencePair> pairs, std::vector<std::byte> &runs,
 		     std::vector<std::byte> &others)

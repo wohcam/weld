@@ -11,6 +11,7 @@
 #include "exe/exe_references.hpp"
 #include "format/codecs.hpp"
 #include "format/format.hpp"
+#include "transform/transform.hpp"
 
 #include <weld/error.hpp>
 #include <weld/io.hpp>
@@ -1492,6 +1493,68 @@ std::expected<void, Error> predict_old(FrameReader &body, PatchInput &input, con
 
 } // namespace
 
+namespace {
+
+// The rest of a patch input, read as a patch of its own.
+std::optional<std::size_t> read_rest(void *context, std::span<std::byte> buffer) noexcept
+{
+	PatchInput &input = *static_cast<PatchInput *>(context);
+	if (!input.fill()) {
+		return input.failed() ? std::nullopt : std::optional<std::size_t>(0);
+	}
+	const std::span<const std::byte> pending = input.pending();
+	const std::size_t count = std::min(pending.size(), buffer.size());
+	std::memcpy(buffer.data(), pending.data(), count);
+	input.consume(count);
+	return count;
+}
+
+// Reads the recipes' frame that follows a transform.
+std::expected<std::vector<std::byte>, Error> read_recipes(PatchInput &input, const TransformPlan &plan)
+{
+	std::vector<std::byte> recipes(static_cast<std::size_t>(plan.recipe_size));
+	std::vector<std::byte> workspace(
+		plan.recipe_frame.codec == Codec::kZstd
+			? static_cast<std::size_t>(decoder_memory(Codec::kZstd, plan.window_log))
+			: 0);
+	FrameDecoder frames(plan.window_log, workspace);
+	FrameReader body(input, frames);
+	if (std::expected<void, Error> started = body.start(plan.recipe_frame); !started) {
+		return std::unexpected(std::move(started.error()));
+	}
+	if (std::expected<void, Error> read = body.read(recipes); !read) {
+		return std::unexpected(std::move(read.error()));
+	}
+	if (std::expected<void, Error> ended = body.end("the recipes' frame holds more than the recipes"); !ended) {
+		return std::unexpected(std::move(ended.error()));
+	}
+	// A nested transform would only cost more memory.
+	if (input.ensure(6) && (input.pending()[5] & std::byte{kTransformed}) != std::byte{0}) {
+		return std::unexpected(
+			make_error(ErrorCode::kInvalidPatch, input.offset(), "a transformed patch holds another"));
+	}
+	return recipes;
+}
+
+// What a transformed patch states: its own sizes and hashes, the inner patch's chunks and executables, and the memory
+// of both.
+PatchInfo transformed_info(const Header &header, const TransformPlan &plan, PatchInfo inner) noexcept
+{
+	inner.old_size = header.old_size;
+	inner.new_size = header.new_size;
+	inner.old_hash = header.old_hash;
+	inner.new_hash = header.new_hash;
+	inner.hash_size = static_cast<std::uint32_t>(header.hash_size());
+	const std::uint64_t held = transform_memory(header, plan);
+	inner.memory = inner.memory > std::numeric_limits<std::uint64_t>::max() - held
+			       ? std::numeric_limits<std::uint64_t>::max()
+			       : inner.memory + held;
+	inner.compressed_streams = plan.news.size();
+	return inner;
+}
+
+} // namespace
+
 std::expected<PatchInfo, Error> inspect(PatchReader patch) noexcept
 {
 	std::array<std::byte, kHeaderBufferSize> buffer{};
@@ -1500,7 +1563,30 @@ std::expected<PatchInfo, Error> inspect(PatchReader patch) noexcept
 	if (!header) {
 		return std::unexpected(std::move(header.error()));
 	}
-	return patch_info(*header);
+	if (!header->transformed()) {
+		return patch_info(*header);
+	}
+	std::expected<TransformPlan, Error> plan = decode_plan(input, *header);
+	if (!plan) {
+		return std::unexpected(std::move(plan.error()));
+	}
+	for (std::uint64_t left = plan->recipe_frame.size; left > 0;) {
+		if (!input.fill()) {
+			return std::unexpected(input_error(input, "the patch ends inside the recipes' frame"));
+		}
+		const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(input.pending().size(), left));
+		input.consume(count);
+		left -= count;
+	}
+	std::expected<Header, Error> inner = decode_header(input);
+	if (!inner) {
+		return std::unexpected(std::move(inner.error()));
+	}
+	if (inner->transformed()) {
+		return std::unexpected(
+			make_error(ErrorCode::kInvalidPatch, input.offset(), "a transformed patch holds another"));
+	}
+	return transformed_info(*header, *plan, patch_info(*inner));
 }
 
 std::expected<PatchInfo, Error> verify(PatchReader patch, const ApplyOptions &options) noexcept
@@ -1512,6 +1598,33 @@ std::expected<PatchInfo, Error> verify(PatchReader patch, const ApplyOptions &op
 		return std::unexpected(std::move(header.error()));
 	}
 	const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit : default_apply_memory_limit();
+	if (header->transformed()) {
+		try {
+			std::expected<TransformPlan, Error> plan = decode_plan(input, *header);
+			if (!plan) {
+				return std::unexpected(std::move(plan.error()));
+			}
+			const std::uint64_t held = transform_memory(*header, *plan);
+			if (held > limit) {
+				return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
+								  "the patch needs more memory than allowed"));
+			}
+			if (std::expected<std::vector<std::byte>, Error> recipes = read_recipes(input, *plan);
+			    !recipes) {
+				return std::unexpected(std::move(recipes.error()));
+			}
+			ApplyOptions inner = options;
+			inner.memory_limit = limit - held;
+			std::expected<PatchInfo, Error> info =
+				verify(PatchReader{.context = &input, .read = read_rest}, inner);
+			if (!info) {
+				return info;
+			}
+			return transformed_info(*header, *plan, *info);
+		} catch (const std::exception &) {
+			return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+		}
+	}
 	if (memory_needed(*header) > limit) {
 		return std::unexpected(
 			make_error(ErrorCode::kLimits, input.offset(), "the patch needs more memory than allowed"));
@@ -1588,6 +1701,94 @@ std::expected<PatchInfo, Error> verify(PatchReader patch, const ApplyOptions &op
 
 namespace {
 
+// Applies a transformed patch, whose header input has read: inflates old's streams, applies the inner patch to that,
+// and deflates new's streams with their recipes. Everything is held in memory.
+std::expected<void, Error> apply_transformed(OldReader old_file, const std::span<const std::byte> *memory,
+					     PatchInput &input, const Header &header, Writer out,
+					     const ApplyOptions &options, const ApplyThreads &threads) noexcept
+{
+	try {
+		std::expected<TransformPlan, Error> plan = decode_plan(input, header);
+		if (!plan) {
+			return std::unexpected(std::move(plan.error()));
+		}
+		const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit
+								      : default_apply_memory_limit();
+		const std::uint64_t held = transform_memory(header, *plan);
+		if (held > limit) {
+			return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
+							  "the patch needs more memory than allowed"));
+		}
+		std::expected<std::vector<std::byte>, Error> recipes = read_recipes(input, *plan);
+		if (!recipes) {
+			return std::unexpected(std::move(recipes.error()));
+		}
+		std::vector<std::byte> old_copy;
+		std::span<const std::byte> old_data;
+		if (memory != nullptr) {
+			old_data = *memory;
+		} else {
+			old_copy.resize(static_cast<std::size_t>(header.old_size));
+			if (!old_file.read(old_file.context, 0, old_copy)) {
+				return std::unexpected(
+					make_error(ErrorCode::kIo, input.offset(), "reading the old file failed"));
+			}
+			old_data = old_copy;
+		}
+		Workers workers(std::max(1U, threads.finder));
+		if (options.verify_old && !header.matches(header.old_hash, hash_of(old_data, &workers))) {
+			return std::unexpected(make_error(ErrorCode::kOldMismatch, input.offset(),
+							  "the old file's hash does not match"));
+		}
+		std::vector<std::byte> old_plain(static_cast<std::size_t>(plan->old_plain_size));
+		if (!expand(old_data, *plan, old_plain, &workers)) {
+			return std::unexpected(
+				make_error(ErrorCode::kOldMismatch, input.offset(),
+					   "a stream of the old file does not inflate as the patch states"));
+		}
+		std::vector<std::byte>{}.swap(old_copy);
+		std::vector<std::byte> new_plain;
+		new_plain.reserve(static_cast<std::size_t>(plan->new_plain_size));
+		auto sink = [&](std::span<const std::byte> data) {
+			if (data.size() > new_plain.capacity() - new_plain.size()) {
+				return false;
+			}
+			new_plain.insert(new_plain.end(), data.begin(), data.end());
+			return true;
+		};
+		ApplyOptions inner = options;
+		inner.verify_old = false;
+		inner.memory_limit = limit - held;
+		const PatchReader rest{.context = &input, .read = read_rest};
+		if (std::expected<void, Error> applied = apply_in_memory(old_plain, rest, writer(sink), inner, threads);
+		    !applied) {
+			return applied;
+		}
+		if (new_plain.size() != plan->new_plain_size) {
+			return std::unexpected(
+				make_error(ErrorCode::kInvalidPatch, input.offset(),
+					   "the inner patch does not make new with its streams inflated"));
+		}
+		std::vector<std::byte>{}.swap(old_plain);
+		std::vector<std::byte> new_data(static_cast<std::size_t>(header.new_size));
+		if (!contract(new_plain, *plan, *recipes, new_data, &workers)) {
+			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+							  "a recipe does not rebuild its stream of the new file"));
+		}
+		if (!header.matches(header.new_hash, hash_of(new_data, &workers))) {
+			return std::unexpected(make_error(ErrorCode::kNewMismatch, input.offset(),
+							  "the new file's hash does not match"));
+		}
+		if (!out.write(out.context, new_data)) {
+			return std::unexpected(
+				make_error(ErrorCode::kIo, input.offset(), "writing the new file failed"));
+		}
+		return {};
+	} catch (const std::exception &) {
+		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+	}
+}
+
 std::expected<void, Error> run_apply(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard,
 				     PatchReader patch, Writer out, const ApplyOptions &options,
 				     const ApplyThreads &threads, const BufferSizes &sizes) noexcept
@@ -1608,6 +1809,9 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 		if (header->old_size != old_size) {
 			return std::unexpected(make_error(ErrorCode::kOldMismatch, input.offset(),
 							  "the old file's size does not match the patch"));
+		}
+		if (header->transformed()) {
+			return apply_transformed(old_file, memory, input, *header, out, options, threads);
 		}
 		const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit
 								      : default_apply_memory_limit();

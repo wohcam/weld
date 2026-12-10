@@ -32,7 +32,12 @@ add_library(weld STATIC
 	engine/apply.cpp
 	engine/diff.cpp
 	engine/file.cpp
-	engine/parallel_apply.cpp)
+	engine/parallel_apply.cpp
+	transform/deflate.cpp
+	transform/deflate_codes.cpp
+	transform/deflate_recipe.cpp
+	transform/deflate_trees.cpp
+	transform/transform.cpp)
 add_library(weld::weld ALIAS weld)
 target_include_directories(weld PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")

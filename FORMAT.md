@@ -51,7 +51,7 @@ chunk_entry = control_length runs_length others_length literals_length chunk_has
 |---|---|---|
 | `magic` | 4 bytes | `57 45 4C 44`, `WELD` in ASCII |
 | `version` | uleb | 1 |
-| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `group_size`. Bit 1 (value 2): the file hashes are 16 bytes instead of 32, and the chunks state no hash. Bits 2, 3 and 4 (values 4, 8 and 16): frames of codec 1, 2 and 3 may follow, so the applier holds a decoder for each. Bit 5 (value 32), only with bit 0: `exe` lists the executables inside old that the rules read, each an *element* with its own map, instead of reading old as one. All other bits are reserved |
+| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `group_size`. Bit 1 (value 2): the file hashes are 16 bytes instead of 32, and the chunks state no hash. Bits 2, 3 and 4 (values 4, 8 and 16): frames of codec 1, 2 and 3 may follow, so the applier holds a decoder for each. Bit 5 (value 32), only with bit 0: `exe` lists the executables inside old that the rules read, each an *element* with its own map, instead of reading old as one. Bit 6 (value 64), never with bits 0 and 5: the patch is *transformed* (section "Transformed patches"), and the header ends after `new_hash`. All other bits are reserved |
 | `old_size` | uleb | Size of the old file in bytes |
 | `new_size` | uleb | Size of the new file in bytes |
 | `old_hash` | 32 or 16 bytes | Hash of the old file |
@@ -182,6 +182,69 @@ The bytes a chunk writes must hash to its `chunk_hash` when there is one. After 
 bytes written are the new file: exactly `new_size` of them, and their hash must equal `new_hash`
 in the bytes the patch states.
 
+## Transformed patches
+
+A transformed patch codes compressed streams of the files as their plaintext. Its header ends after `new_hash`;
+then come:
+
+```
+transform  = stream_rules window_log old_count old_stream{old_count} new_count new_stream{new_count}
+             recipes_codec recipes_frame_size recipes_frame inner
+old_stream = gap compressed_size plain_size
+new_stream = gap compressed_size plain_size recipe_size
+```
+
+| Field | Encoding | Meaning |
+|---|---|---|
+| `stream_rules` | uleb | 1: the recipes are the ones below |
+| `window_log` | uleb | As in a header, for `recipes_frame` |
+| `old_count`, `new_count` | uleb | Streams of old and of new |
+| `gap` | uleb | Bytes of the file from the end of the stream before (from 0 for the first) to this stream's start |
+| `compressed_size` | uleb | The stream's bytes in the file, at least 1; the stream lies inside the file |
+| `plain_size` | uleb | Bytes the stream inflates to |
+| `recipe_size` | uleb | Bytes of the stream's recipe, at least 1 |
+| `recipes_codec`, `recipes_frame_size` | uleb, uleb | The codec and size of `recipes_frame`, as for a group's frame; its content is every recipe in order |
+| `inner` | patch | A patch whose flags bit 6 is clear, from old' to new' |
+
+Each stream is a raw DEFLATE stream ([RFC 1951](https://www.rfc-editor.org/rfc/rfc1951)). old' is old with each old
+stream replaced by what it inflates to, which must be exactly `plain_size` bytes from exactly `compressed_size`
+bytes. new' is new with each new stream replaced by what it inflates to; the inner patch rebuilds new' from old'. new
+is new' with each new stream's plaintext, `plain_size` bytes at its place in new', replaced by the stream its recipe
+rebuilds from it, which must be exactly `compressed_size` bytes; new must then hash to `new_hash`. An applier holds
+old, old', new', new and the recipes, besides what the inner patch needs, and refuses a patch whose sizes exceed its
+memory limit before it allocates them; `inspect` reports their sum with the inner patch's memory, the inner patch's
+chunks and executables, and the count of new streams.
+
+A recipe of rules 1 is `level token_fixes block_fixes tail`: a byte from 1 to 9, then a uleb count of fixes and each
+fix as `gap length distance?` (ulebs: `length` 0 for a literal, else 3 to 258 followed by the distance less 1), then a
+uleb count of block fixes and each as `gap kind value? header?` (a uleb, a byte, then a uleb when the kind's low 2
+bits are 1 or 2, then a uleb count and as many bytes when its high 2 bits are 2), and a byte of tail bits. The stream
+is what zlib 1.3.1's deflate makes of the plaintext at `level`, with 15 window bits, memory level 8 and the default
+strategy, in one call that finishes it, but for the fixes. Counting the tokens deflate emits from 0, a token fix
+replaces the token emitted `gap` tokens after the one the fix before replaced (after the start for the first) with
+its own token; deflate then goes on after that token with no literal pending, its hash chains holding the positions
+it would have inserted had it chosen that token itself. Counting blocks from 0, a block fix applies to the block
+`gap` blocks after the one the fix before applied to, and the other blocks end and are coded as deflate decides. The
+low 2 bits of `kind` say where the block ends: 0 as deflate decides; 1 after `value` tokens; 2 after `value` bytes of
+plaintext, a token that would cross that end being cut there, to a literal when under 3 bytes are left; 3 only at
+the end of the plaintext, as the last block. Its high 2 bits say how it is coded: 0 as deflate decides; 1 with the
+fixed codes; 2 with dynamic codes, the header given as its numbers in order (HLIT, HDIST, HCLEN, the HCLEN + 4 code
+length code lengths, then each code length symbol followed, for 16, 17 and 18, by the value of its extra bits); 3
+stored. The bits after the last block, up to a byte boundary, are the low bits of `tail`. A recipe that names no
+token or block of the stream, or a stream that does not come out of it, makes the patch invalid.
+
+A uleb count of checkpoints follows `tail`, each `step back flags match_length match_back base emissions blocks`
+(ulebs but `flags`, a byte), only at levels 4 to 9. A checkpoint is a point where deflate is about to look at its
+next position just after a block began, and holds deflate's state there: that position (`step` after the
+checkpoint before, or after 0), less `back` (0 or 1) where the block began; `flags` bit 0 when a literal is
+pending, bit 1 when the hash chains also hold that position, and bits 2 to 4 the stream's bit count modulo 8;
+the pending match's length and its distance back (`match_back`), the start of zlib's window (`base` times 32768),
+and the tokens emitted and blocks begun before it (each counted from the checkpoint before). Every position before
+it, or up to it with bit 1, is then in the hash chains, as deflate's slow levels insert them all, so the chains are
+those of the last 32768 of them inserted in order. An applier may rebuild the stream from its start or from any
+checkpoint up to the next, side by side, and join the pieces' bits; a stream that does not come out the same either
+way makes the patch invalid.
+
 ## Checks
 
 An applier treats each of these as an error and stops: a field that is not a valid uleb or sleb;
@@ -233,7 +296,9 @@ is at least a thousandth of new, it also writes two executable-aware patches and
 of the three, the earlier on a tie. Otherwise it looks inside old and new for executables of the
 formats the rules read, each as long as its headers say, pairs each of new with the one of old of its
 format that the general patch copies the most bytes from (one of new per one of old), and writes the
-executable-aware patches with an element per pair whose map is not empty. Each map comes from votes: in each copy of the patch before it,
+executable-aware patches with an element per pair whose map is not empty. When new holds the DEFLATE streams of zip
+or gzip members, it also writes a transformed patch whose new streams are those whose bytes old does not hold as a
+stream and whose recipe rebuilds them, and whose old streams are the others of old, and keeps it when it is smaller. Each map comes from votes: in each copy of the patch before it,
 a reference field of old and the bytes at the same place in new name an old and a new target; each
 old target moves to the new target named most often, targets in a row that move alike form a block,
 and a block named fewer than twice is left out. With `DiffOptions::profile` set to fast it finds
