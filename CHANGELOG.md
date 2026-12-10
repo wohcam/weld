@@ -120,6 +120,16 @@
   `exe_format` names a container and an instruction set together, and `PatchInfo::instruction_set`
   and `weld info` report the instruction set.
 - Fuzz targets for Mach-O files and for ARM64, Thumb-2 and RISC-V code and its prediction.
+- Executable-aware patches for WebAssembly modules, DEX files and .NET assemblies, whose references
+  are indexes into tables and heaps as much as addresses. A WebAssembly module gives the function,
+  type and global indexes and the memory addresses in its code, tables, data and names; a DEX file
+  the indexes of its string, type, proto, field and method pools and its file offsets, in its
+  tables, class data, annotations, debug info and code; a PE image with .NET metadata the tokens,
+  heap offsets and RVAs in its metadata tables and the tokens in its IL, and an image of IL alone
+  no longer has its IL read as x86 code. LEB128 numbers and short indexes keep their length, and the
+  map moves each index space as well as the addresses. `PatchInfo` reports `kWasm` and `kDex`
+  formats and the WebAssembly and Dalvik instruction sets. The header's count of changed fields may
+  now reach the old file's size. Fuzz targets for each.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with
   `std::expected` errors, a memory limit, old-file verification and cancellation.
 - `weld::diff_file`, `weld::apply_file` and `weld::inspect_file`, which write through a temporary
