@@ -51,8 +51,11 @@ enum class Kind : std::uint8_t {
 	kLeb,
 	kSleb,
 	kLebDelta,
-	// A little-endian index of bits / 8 bytes in a word of 4 bytes whose other bytes are not part of the field.
+	// A little-endian index of bits / 8 bytes in a word of 4 bytes whose other bytes are not part of the field; a .NET
+	// coded index, the index shifted left by pair bits above a tag that names its table; and a .NET RVA, anchor 0.
 	kIndex,
+	kCoded,
+	kRva,
 	// ARM64 instructions, whose immediate holds the target: B and BL; B.cond, CBZ, CBNZ and LDR (literal); TBZ and
 	// TBNZ; ADR; ADRP; and the ADD (immediate) and the load or store (unsigned offset) that take the low 12 bits of
 	// the target from an ADRP.
@@ -76,11 +79,11 @@ enum class Kind : std::uint8_t {
 	kRvLowS,
 };
 
-inline constexpr std::array<std::string_view, 37> kKindNames = {
+inline constexpr std::array<std::string_view, 39> kKindNames = {
 	"rel32",    "rip32",  "abs32",   "abs64",    "pdata",  "unwind",  "rela",   "ehhdr", "ehframe", "data64",
 	"data32",   "symbol", "chained", "unwind24", "prel31", "literal", "gotoff", "gotpc", "leb",     "sleb",
-	"lebdelta", "index",  "b26",     "b19",      "b14",    "adr",     "adrp",   "add12", "ldst12",  "t24",
-	"blx",      "t20",    "jal",     "bcc",      "auipc",  "lo12i",   "lo12s"};
+	"lebdelta", "index",  "coded",   "rva",      "b26",    "b19",     "b14",    "adr",   "adrp",    "add12",
+	"ldst12",   "t24",    "blx",     "t20",      "jal",    "bcc",     "auipc",  "lo12i", "lo12s"};
 
 // Whether a field is an instruction, whose value is the whole instruction: of ARM64, Thumb-2 or RISC-V.
 constexpr bool is_instruction(Kind kind) noexcept
@@ -108,13 +111,10 @@ constexpr bool is_leb(Kind kind) noexcept
 	return kind == Kind::kLeb || kind == Kind::kSleb || kind == Kind::kLebDelta;
 }
 
-// Index i of an index space s of a WebAssembly module or a DEX file is the target (s << kSpaceShift) + i.
-inline constexpr unsigned kSpaceShift = 40;
-
 // The bytes of old a field holds: for a LEB128 number or an index its own, which may be fewer than its word's.
 constexpr unsigned field_bytes(Kind kind, unsigned width, unsigned bits) noexcept
 {
-	return is_leb(kind) || kind == Kind::kIndex ? bits / 8 : width;
+	return is_leb(kind) || kind == Kind::kIndex || kind == Kind::kCoded ? bits / 8 : width;
 }
 
 // A field whose value is sign * (target - anchor), little-endian, width bytes at location, modulo 2^64. The anchor

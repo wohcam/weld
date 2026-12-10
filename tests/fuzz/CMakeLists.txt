@@ -1,5 +1,5 @@
 foreach(target IN ITEMS fuzz_apply fuzz_arm64 fuzz_code fuzz_elf fuzz_exe_roundtrip fuzz_inspect fuzz_macho fuzz_pe
-	fuzz_roundtrip fuzz_wasm fuzz_dex)
+	fuzz_roundtrip fuzz_wasm fuzz_dex fuzz_cil)
 	add_executable(${target} ${target}.cpp)
 	target_link_libraries(${target} PRIVATE weld::weld zstd::libzstd)
 	target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src")

@@ -2,6 +2,7 @@
 
 #include "core/parallel.hpp"
 #include "exe/arm64.hpp"
+#include "exe/cil.hpp"
 #include "exe/dex.hpp"
 #include "exe/exe_image.hpp"
 #include "exe/leb.hpp"
@@ -1338,6 +1339,46 @@ public:
 			[](std::size_t, const FileView &) { return true; },
 			[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
 				dex_code(src, items[i], out, taken);
+			});
+		return !file_.failed();
+	}
+
+	// The .NET metadata of a PE image: the RVAs and entry point token of its CLI header, the heap offsets, indexes and
+	// RVAs of its metadata tables, and the tokens of its methods' IL. Returns false when the list of method bodies
+	// needs more than the budget.
+	bool cil_metadata()
+	{
+		const CliMetadata &m = image_.cli;
+		const std::uint64_t tokens = cil::base(cil::Space::kToken);
+		std::vector<std::uint64_t> starts;
+		{
+			Batch out(found_);
+			TakenSlice taken(taken_, false);
+			const std::uint64_t header = m.header.offset;
+			for (const std::uint64_t at : std::array<std::uint64_t, 5>{8, 24, 32, 48, 64}) {
+				absolute(file_, out, taken, header + at, 4, Kind::kRva, 0);
+			}
+			cil_index(file_, out, taken, tokens, header + 20, 4);
+			for (unsigned t = 0; t < cil::kTables; ++t) {
+				if (!cil_rows(out, taken, t, starts)) {
+					return false;
+				}
+			}
+			out.flush();
+			if (file_.failed()) {
+				return false;
+			}
+		}
+		std::vector<Range> bodies;
+		if (!cil_bodies(starts, bodies)) {
+			return false;
+		}
+		each(
+			bodies.size(), [&](std::size_t i) { return bodies[i].offset; },
+			[&](std::size_t i) { return bodies[i].offset + bodies[i].size; },
+			[](std::size_t, const FileView &) { return true; },
+			[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
+				cil_body(src, bodies[i], out, taken);
 			});
 		return !file_.failed();
 	}
@@ -3076,6 +3117,238 @@ private:
 		}
 	}
 
+	// The little-endian number of bytes bytes at location, not 0, plus bias: an index field in a word of 4 bytes inside
+	// the file when that is a target.
+	template<class Src>
+	void cil_index(Src &src, Batch &out, TakenSlice &taken, std::uint64_t bias, std::uint64_t location,
+		       unsigned bytes)
+	{
+		if (!fits(location, 4)) {
+			return;
+		}
+		const std::uint64_t value = src.le(location, bytes);
+		if (value == 0 || !is_target(image_, bias + value) || !taken.claim(location, bytes)) {
+			return;
+		}
+		out.add({.location = location,
+			 .target = bias + value,
+			 .bias = bias,
+			 .value = src.le(location, 4),
+			 .width = 4,
+			 .kind = Kind::kIndex,
+			 .bits = static_cast<std::uint8_t>(8 * bytes)});
+	}
+
+	// The cells of metadata table t: heap offsets, indexes of tables and coded indexes, and RVAs, whose MethodDef ones
+	// are also the method bodies' offsets, listed in starts.
+	bool cil_rows(Batch &out, TakenSlice &taken, unsigned t, std::vector<std::uint64_t> &starts)
+	{
+		const CliMetadata &m = image_.cli;
+		const cil::TableSpec &spec = cil::kTableSpecs.at(t);
+		const std::uint64_t tokens = cil::base(cil::Space::kToken);
+		for (std::uint64_t r = 0; r < m.rows.at(t); ++r) {
+			std::uint64_t at = m.table.at(t) + (r * m.row_bytes.at(t));
+			for (unsigned c = 0; c < spec.count; ++c) {
+				const cil::ColumnSpec column = spec.columns.at(c);
+				switch (column.column) {
+				case cil::Column::kFixed1:
+					at += 1;
+					break;
+				case cil::Column::kFixed2:
+					at += 2;
+					break;
+				case cil::Column::kFixed4:
+					at += 4;
+					break;
+				case cil::Column::kRva:
+					absolute(file_, out, taken, at, 4, Kind::kRva, 0);
+					if (t == 0x06) {
+						const std::optional<std::uint64_t> body =
+							to_offset(image_, file_.le(at, 4));
+						if (body && file_.le(at, 4) != 0) {
+							if (!budget_.take(1, TableBudget::kEntry)) {
+								return false;
+							}
+							starts.push_back(*body);
+						}
+					}
+					at += 4;
+					break;
+				case cil::Column::kString:
+					cil_index(file_, out, taken, cil::base(cil::Space::kStrings), at,
+						  m.string_index);
+					at += m.string_index;
+					break;
+				case cil::Column::kGuid:
+					at += m.guid_index;
+					break;
+				case cil::Column::kBlob:
+					cil_index(file_, out, taken, cil::base(cil::Space::kBlob), at, m.blob_index);
+					at += m.blob_index;
+					break;
+				case cil::Column::kTable:
+					cil_index(file_, out, taken, tokens + (std::uint64_t{column.of} << 24U), at,
+						  m.table_index.at(column.of));
+					at += m.table_index.at(column.of);
+					break;
+				case cil::Column::kCoded:
+					cil_coded(out, taken, column.of, at);
+					at += m.coded_index.at(column.of);
+					break;
+				}
+			}
+		}
+		return true;
+	}
+
+	// A coded index of a family at location: its tag in its low bits names a table, the rest is a row of it, not 0.
+	void cil_coded(Batch &out, TakenSlice &taken, unsigned family, std::uint64_t location)
+	{
+		const cil::FamilySpec &spec = cil::kFamilySpecs.at(family);
+		const unsigned bytes = image_.cli.coded_index.at(family);
+		if (!fits(location, 4)) {
+			return;
+		}
+		const std::uint64_t value = file_.le(location, bytes);
+		const std::uint64_t tag = value & ((std::uint64_t{1} << spec.bits) - 1);
+		const std::uint64_t row = value >> spec.bits;
+		if (tag >= spec.count || spec.tables.at(tag) >= cil::kTables || row == 0) {
+			return;
+		}
+		const std::uint64_t bias = cil::base(cil::Space::kToken) + (std::uint64_t{spec.tables.at(tag)} << 24U);
+		if (!is_target(image_, bias + row) || !taken.claim(location, bytes)) {
+			return;
+		}
+		out.add({.location = location,
+			 .target = bias + row,
+			 .bias = bias,
+			 .value = file_.le(location, 4),
+			 .width = 4,
+			 .kind = Kind::kCoded,
+			 .bits = static_cast<std::uint8_t>(8 * bytes),
+			 .pair = static_cast<std::int16_t>(spec.bits)});
+	}
+
+	// The method bodies at starts, sorted: a tiny one is its header byte and code; a fat one its 12-byte header,
+	// code and, when its flags have 8, the sections after it, each from the next multiple of 4, while the one before
+	// has 0x80 in its kind. A body that does not lie inside the file, does not start as either, or starts inside the
+	// one before is left out.
+	bool cil_bodies(std::vector<std::uint64_t> &starts, std::vector<Range> &bodies)
+	{
+		std::ranges::sort(starts);
+		std::uint64_t kept = 0;
+		for (const std::uint64_t s : starts) {
+			if (s < kept || !fits(s, 1)) {
+				continue;
+			}
+			const auto first = std::to_integer<unsigned>(file_.at(s));
+			std::uint64_t end = 0;
+			if ((first & 3U) == 2) {
+				end = s + 1 + (first >> 2U);
+			} else if ((first & 3U) == 3 && fits(s, 12) && (file_.le(s, 2) >> 12U) == 3) {
+				end = s + 12 + file_.le(s + 4, 4);
+				for (bool more = (file_.le(s, 2) & 8U) != 0; more;) {
+					const std::uint64_t section = (end + 3) & ~std::uint64_t{3};
+					if (!fits(section, 4)) {
+						end = kNowhere;
+						break;
+					}
+					const auto kind = std::to_integer<unsigned>(file_.at(section));
+					const std::uint64_t data = (kind & 0x40U) != 0 ? file_.le(section + 1, 3)
+										       : file_.le(section + 1, 1);
+					end = section + std::max<std::uint64_t>(data, 4);
+					more = (kind & 0x80U) != 0;
+				}
+			} else {
+				continue;
+			}
+			if (end > size_) {
+				continue;
+			}
+			if (!budget_.take(1, TableBudget::kRange)) {
+				return false;
+			}
+			bodies.push_back({.offset = s, .size = end - s});
+			kept = end;
+		}
+		return true;
+	}
+
+	// The tokens of a method body: its local signature, its IL instructions' token operands, and its exception
+	// clauses' classes. The IL is read from its start up to an opcode it does not know or an operand past its end.
+	template<class Src> void cil_body(Src &src, Range body, Batch &out, TakenSlice &taken)
+	{
+		const std::uint64_t tokens = cil::base(cil::Space::kToken);
+		const auto first = std::to_integer<unsigned>(src.at(body.offset));
+		const bool fat = (first & 3U) == 3;
+		const std::uint64_t code = body.offset + (fat ? 12 : 1);
+		const std::uint64_t code_end = fat ? code + src.le(body.offset + 4, 4) : code + (first >> 2U);
+		if (fat) {
+			cil_index(src, out, taken, tokens, body.offset + 8, 4);
+		}
+		for (std::uint64_t q = code; q < code_end;) {
+			const auto op = std::to_integer<unsigned>(src.at(q++));
+			cil::Operand operand = cil::Operand::kBad;
+			if (op != 0xFE) {
+				operand = cil::operand(op);
+			} else if (q < code_end) {
+				operand = cil::operand_fe(std::to_integer<unsigned>(src.at(q++)));
+			}
+			std::uint64_t bytes = 0;
+			switch (operand) {
+			case cil::Operand::kNone:
+				break;
+			case cil::Operand::k1:
+				bytes = 1;
+				break;
+			case cil::Operand::k2:
+				bytes = 2;
+				break;
+			case cil::Operand::k4:
+			case cil::Operand::kToken:
+				bytes = 4;
+				break;
+			case cil::Operand::k8:
+				bytes = 8;
+				break;
+			case cil::Operand::kSwitch:
+				bytes = code_end - q >= 4 ? 4 + (4 * src.le(q, 4)) : 5;
+				break;
+			case cil::Operand::kBad:
+				return;
+			}
+			if (bytes > code_end - q) {
+				break;
+			}
+			if (operand == cil::Operand::kToken) {
+				cil_index(src, out, taken, tokens, q, 4);
+			}
+			q += bytes;
+		}
+		if (!fat || (src.le(body.offset, 2) & 8U) == 0) {
+			return;
+		}
+		const std::uint64_t end = body.offset + body.size;
+		for (std::uint64_t section = (code_end + 3) & ~std::uint64_t{3}; section < end;) {
+			const auto kind = std::to_integer<unsigned>(src.at(section));
+			const bool wide = (kind & 0x40U) != 0;
+			const std::uint64_t data = wide ? src.le(section + 1, 3) : src.le(section + 1, 1);
+			const std::uint64_t clause = wide ? 24 : 12;
+			const std::uint64_t stop = section + std::max<std::uint64_t>(data, 4);
+			if ((kind & 1U) != 0) {
+				for (std::uint64_t c = section + 4; c + clause <= stop; c += clause) {
+					if (src.le(c, wide ? 4 : 2) == 0) {
+						cil_index(src, out, taken, tokens, c + clause - 4, 4);
+					}
+				}
+			}
+			if ((kind & 0x80U) == 0) {
+				break;
+			}
+			section = (stop + 3) & ~std::uint64_t{3};
+		}
+	}
+
 	Cie cie(std::uint64_t o, std::uint64_t body, std::uint64_t next) noexcept
 	{
 		Cie c{.offset = o};
@@ -3137,8 +3410,12 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 	Finder finder(image, file, taken, budget, found, workers);
 	switch (container_of(image.format)) {
 	case Container::kPe:
-		if (!finder.pe_tables()) {
+		if (!finder.pe_tables() || (image.cli.present && !finder.cil_metadata())) {
 			return false;
+		}
+		// The code of an image of IL alone holds no native instructions to read.
+		if (image.cli.present && !image.cli.native) {
+			return true;
 		}
 		break;
 	case Container::kMachO:

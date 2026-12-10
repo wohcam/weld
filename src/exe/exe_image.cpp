@@ -1,5 +1,6 @@
 #include "exe/exe_image.hpp"
 
+#include "exe/cil.hpp"
 #include "exe/dex.hpp"
 #include "exe/exe_references.hpp"
 #include "exe/leb.hpp"
@@ -101,6 +102,150 @@ void index_sections(Image &image)
 {
 	image.by_offset = index_sections(image, [](const Section &s) { return s.offset; });
 	image.by_address = index_sections(image, [](const Section &s) { return s.address; });
+}
+
+constexpr unsigned kCliDirectory = 14;
+constexpr std::uint32_t kMetadataSignature = 0x424A5342;
+constexpr std::uint64_t kCliHeader = 72;
+
+// The .NET metadata of a PE image whose CLI header, metadata root, streams and tables lie inside the file and its
+// sections, the tables being of the kinds 0 to 0x2C. Leaves image.cli as it is otherwise.
+template<class Offset> void parse_cli(ExeFile &file, Image &image, Range cli, const Offset &offset_of)
+{
+	CliMetadata m;
+	if (cli.size < kCliHeader) {
+		return;
+	}
+	m.header = {.offset = cli.offset, .size = kCliHeader};
+	const std::optional<Range> root = offset_of(file.le(cli.offset + 8, 4), file.le(cli.offset + 12, 4));
+	if (!root || root->size < 20 || file.le(root->offset, 4) != kMetadataSignature) {
+		return;
+	}
+	const std::uint64_t version = file.le(root->offset + 12, 4);
+	if (version > root->size - 20) {
+		return;
+	}
+	const std::uint64_t end = root->offset + root->size;
+	std::uint64_t p = root->offset + 16 + version + 2;
+	const std::uint64_t streams = file.le(p, 2);
+	p += 2;
+	std::optional<Range> tables;
+	for (std::uint64_t i = 0; i < streams; ++i) {
+		if (end - p < 9) {
+			return;
+		}
+		const Range stream{.offset = root->offset + file.le(p, 4), .size = file.le(p + 4, 4)};
+		// A name has at most 31 bytes before its 0 byte; only names of at most 8 are compared.
+		std::array<char, 9> name{};
+		std::uint64_t length = 0;
+		while (length < 32 && p + 8 + length < end && file.at(p + 8 + length) != std::byte{0}) {
+			if (length < name.size()) {
+				name.at(static_cast<std::size_t>(length)) = static_cast<char>(file.at(p + 8 + length));
+			}
+			++length;
+		}
+		if (length == 32) {
+			return;
+		}
+		p += 8 + ((length + 4) & ~std::uint64_t{3});
+		if (stream.offset > end || stream.size > end - stream.offset || p > end) {
+			return;
+		}
+		const std::string_view seen(name.data(), static_cast<std::size_t>(std::min<std::uint64_t>(length, 9)));
+		if (seen == "#~" || seen == "#-") {
+			tables = stream;
+		} else if (seen == "#Strings") {
+			m.strings = stream.size;
+		} else if (seen == "#US") {
+			m.user_strings = stream.size;
+		} else if (seen == "#Blob") {
+			m.blobs = stream.size;
+		}
+	}
+	if (!tables || tables->size < 24) {
+		return;
+	}
+	const std::uint64_t heaps = file.le(tables->offset + 6, 1);
+	const std::uint64_t valid = file.le(tables->offset + 8, 8);
+	if ((valid >> cil::kTables) != 0) {
+		return;
+	}
+	m.string_index = (heaps & 1U) != 0 ? 4 : 2;
+	m.guid_index = (heaps & 2U) != 0 ? 4 : 2;
+	m.blob_index = (heaps & 4U) != 0 ? 4 : 2;
+	p = tables->offset + 24;
+	const std::uint64_t tables_end = tables->offset + tables->size;
+	for (unsigned t = 0; t < cil::kTables; ++t) {
+		if (((valid >> t) & 1U) != 0) {
+			if (tables_end - p < 4) {
+				return;
+			}
+			m.rows.at(t) = file.le(p, 4);
+			p += 4;
+			if (m.rows.at(t) >= (std::uint64_t{1} << 24)) {
+				return;
+			}
+		}
+	}
+	if ((heaps & 0x40U) != 0) {
+		p += 4;
+	}
+	for (unsigned t = 0; t < cil::kTables; ++t) {
+		m.table_index.at(t) = m.rows.at(t) < 0x10000 ? 2 : 4;
+	}
+	for (unsigned f = 0; f < cil::kFamilies; ++f) {
+		const cil::FamilySpec &family = cil::kFamilySpecs.at(f);
+		std::uint64_t most = 0;
+		for (unsigned k = 0; k < family.count; ++k) {
+			const std::uint8_t t = family.tables.at(k);
+			most = std::max(most, t < cil::kTables ? m.rows.at(t) : 0);
+		}
+		m.coded_index.at(f) = most < (std::uint64_t{1} << (16U - family.bits)) ? 2 : 4;
+	}
+	for (unsigned t = 0; t < cil::kTables; ++t) {
+		const cil::TableSpec &spec = cil::kTableSpecs.at(t);
+		unsigned bytes = 0;
+		for (unsigned c = 0; c < spec.count; ++c) {
+			const cil::ColumnSpec column = spec.columns.at(c);
+			switch (column.column) {
+			case cil::Column::kFixed1:
+				bytes += 1;
+				break;
+			case cil::Column::kFixed2:
+				bytes += 2;
+				break;
+			case cil::Column::kFixed4:
+			case cil::Column::kRva:
+				bytes += 4;
+				break;
+			case cil::Column::kString:
+				bytes += m.string_index;
+				break;
+			case cil::Column::kGuid:
+				bytes += m.guid_index;
+				break;
+			case cil::Column::kBlob:
+				bytes += m.blob_index;
+				break;
+			case cil::Column::kTable:
+				bytes += m.table_index.at(column.of);
+				break;
+			case cil::Column::kCoded:
+				bytes += m.coded_index.at(column.of);
+				break;
+			}
+		}
+		m.row_bytes.at(t) = static_cast<std::uint8_t>(bytes);
+		m.table.at(t) = p;
+		if (p > tables_end || m.rows.at(t) * bytes > tables_end - p) {
+			return;
+		}
+		p += m.rows.at(t) * bytes;
+	}
+	const std::uint64_t flags = file.le(cli.offset + 16, 4);
+	m.native = (flags & 1U) == 0 || file.le(cli.offset + 68, 4) != 0;
+	m.present = true;
+	image.cli = m;
 }
 
 std::expected<Image, ImageError> parse_pe(ExeFile &file, TableBudget &budget)
@@ -211,6 +356,33 @@ std::expected<Image, ImageError> parse_pe(ExeFile &file, TableBudget &budget)
 	if (pdata) {
 		const std::uint64_t entry = traits->isa == Isa::kArm64 ? 8 : 12;
 		image.pdata = {pdata->offset, pdata->size / entry * entry};
+	}
+	if (const std::optional<Range> cli = directory(kCliDirectory)) {
+		parse_cli(file, image, *cli, [&](std::uint64_t rva, std::uint64_t size) -> std::optional<Range> {
+			const std::optional<std::uint64_t> at = to_offset(image, rva);
+			if (size == 0 || !at || !to_offset(image, rva + size - 1) || !file.fits(*at, size)) {
+				return std::nullopt;
+			}
+			return Range{*at, size};
+		});
+	}
+	if (image.cli.present) {
+		const CliMetadata &m = image.cli;
+		std::vector<Range> spaces;
+		for (unsigned t = 0; t < cil::kTables; ++t) {
+			if (m.rows.at(t) != 0) {
+				spaces.push_back({cil::base(cil::Space::kToken) + (std::uint64_t{t} << 24U) + 1,
+						  m.rows.at(t) + 1});
+			}
+		}
+		spaces.push_back({cil::base(cil::Space::kToken) + (std::uint64_t{cil::kUserStrings} << 24U) + 1,
+				  std::min<std::uint64_t>(m.user_strings, std::uint64_t{1} << 24U)});
+		spaces.push_back({cil::base(cil::Space::kStrings) + 1, m.strings});
+		spaces.push_back({cil::base(cil::Space::kBlob) + 1, m.blobs});
+		if (!budget.take(spaces.size(), TableBudget::kRange)) {
+			return std::unexpected(ImageError::kBudget);
+		}
+		image.address_ranges.insert(image.address_ranges.end(), spaces.begin(), spaces.end());
 	}
 	return image;
 }

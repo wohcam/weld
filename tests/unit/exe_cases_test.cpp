@@ -63,7 +63,9 @@ std::vector<Case> cases()
 			      {"riscv64-elf-exec", ".elf"},
 			      {"wasm", ".wasm"},
 			      {"wasm-padded", ".wasm"},
-			      {"dex", ".dex"}};
+			      {"dex", ".dex"},
+			      {"cil", ".dll"},
+			      {"cil-x64", ".dll"}};
 	std::vector<Case> out;
 	for (const auto &[kind, suffix] : kinds) {
 		// The ARM64 programs, the x86 PE file and the fixed-address ARM file are small enough that their general

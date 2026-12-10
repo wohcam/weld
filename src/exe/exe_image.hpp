@@ -4,6 +4,7 @@
 #include <weld/io.hpp>
 
 #include "core/types.hpp" // IWYU pragma: export
+#include "exe/cil.hpp"
 
 #if WELD_IMPORT_STD
 import std;
@@ -119,6 +120,26 @@ struct DexFile {
 	Table annotation_directories;
 };
 
+// The .NET metadata of a PE image that the rules read: its CLI header, the rows of each metadata table, the bytes of
+// the indexes in them, and the sizes of the heaps that tokens and indexes name. present is false without them.
+struct CliMetadata {
+	bool present = false;
+	// Whether the image has native code besides its IL.
+	bool native = false;
+	Range header;
+	std::array<std::uint64_t, cil::kTables> table{};
+	std::array<std::uint64_t, cil::kTables> rows{};
+	std::array<std::uint8_t, cil::kTables> row_bytes{};
+	std::array<std::uint8_t, cil::kTables> table_index{};
+	std::array<std::uint8_t, cil::kFamilies> coded_index{};
+	std::uint8_t string_index = 2;
+	std::uint8_t guid_index = 2;
+	std::uint8_t blob_index = 2;
+	std::uint64_t strings = 0;
+	std::uint64_t user_strings = 0;
+	std::uint64_t blobs = 0;
+};
+
 // What the reference finder needs of an executable. Every file offset and size in it lies inside the file, so a
 // reader may use them without checking again.
 struct Image {
@@ -156,6 +177,7 @@ struct Image {
 	Range eh_frame_hdr;
 	WasmModule wasm;
 	DexFile dex;
+	CliMetadata cli;
 	SectionIndex by_offset;
 	SectionIndex by_address;
 };

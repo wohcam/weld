@@ -277,6 +277,28 @@ to an offset with a pointer's bytes (8, or 4 in PE32) inside the file, the offse
 place*. The exception directory (index 3) holds function entries of 12 bytes for x86-64 and 8 for
 ARM64, as many as fit in it; x86 files have none.
 
+A PE file has *.NET metadata* when its CLI directory (index 14) is used and has at least 72 bytes
+(the CLI header), and these hold; otherwise it has none. The metadata (4-byte address at 8 of the
+CLI header, size at 12) maps to an offset as a directory does and has at least 20 bytes, starting
+with `42 53 4A 42`; its version length `v` (4 bytes at 12) is at most its size less 20, and the
+2-byte stream count is at `18 + v`. The stream headers follow it, each 8 bytes (an offset from the
+metadata's start and a size, whose stream lies inside the metadata) and a name of at most 31 bytes
+and a 0 byte, rounded up to a multiple of 4, every header lying inside the metadata: `#~` or `#-`
+holds the tables, and `#Strings`, `#US` and `#Blob` give the heaps' sizes (0 without them). The
+tables stream has at least 24 bytes; its heap sizes byte is at 6 and its 8-byte mask of present
+tables at 8, which names no table above 0x2C. A 4-byte row count, below 2^24, follows from 24 for
+each present table in order, then 4 bytes more when the heap sizes have 0x40, then the tables' rows
+in order, which lie inside the stream. Rows have the columns ECMA-335 partition II, chapter 22,
+gives each table, in `src/exe/cil.hpp`: fixed-size numbers; offsets into `#Strings`, `#GUID` and
+`#Blob` of 4 bytes when the heap sizes have 1, 2 and 4 (2 otherwise); indexes of a table of 2 bytes
+while it has fewer than 65536 rows (4 otherwise); and coded indexes, a row shifted left by the
+family's tag bits plus a tag naming the row's table (II.24.2.6), of 2 bytes while every table of
+the family has fewer than `2^(16 - tag bits)` rows. The image has *native code* unless the CLI
+header's flags (4 bytes at 16) have bit 0 and its native header size (4 bytes at 68) is 0. A token
+`t` of a table with `r` rows, row `t & FFFFFF` from 1 to `r + 1`, and of the `#US` heap (`t >> 24`
+is 0x70), offset `t & FFFFFF` from 1 to the heap's size, is the target `2^40 + t`; an offset `o`
+from 1 to the `#Strings` or `#Blob` heap's size is the target `2 * 2^40 + o` or `3 * 2^40 + o`.
+
 **ELF64 and ELF32.** The file starts with `7F 45 4C 46`, byte 5 is 1, and the 2 bytes at 18 are 62
 (x86-64, `exe_format` 2), 183 (ARM64, `exe_format` 4) or 243 (RISC-V, `exe_format` 10) with byte 4
 2 (ELF64), or 3 (x86, `exe_format` 8) or 40 (ARM, `exe_format` 9) with byte 4 1 (ELF32). The header, program headers, section headers, symbols and
@@ -421,6 +443,25 @@ PE:
    bits 0 to 15 and 16 to 23. When bit 20 of `h` is set, two 4-byte fields follow the header, one
    4-byte word per epilog unless bit 21 of `h` is set, and 4 bytes per code word. Anchor 0.
 
+4. In a file with .NET metadata, `index`, `coded` and `rva` fields of 4-byte words inside the file,
+   whose own bytes are those of their numbers: the CLI header's 4-byte addresses at 8, 24, 32, 48
+   and 64 (`rva`, anchor 0, when they are targets) and its entry point token at 20; then each
+   table's rows in order, each column in order: an `rva` (4 bytes, anchor 0); a `#Strings` or
+   `#Blob` offset; an index of a table, as the token of its row; and a coded index, whose tag must
+   name a table of its family, as its row's token (`coded`). An offset, index or row of 0 is not a
+   field, and none is one unless it is a target. Then the method bodies: the offsets the MethodDef
+   rows' addresses map to, other than 0, sorted, each a tiny body (first byte `b` with `b & 3` 2:
+   that byte and `b >> 2` bytes of IL) or a fat one (first 2 bytes `f` with `f & 3` 3 and
+   `f >> 12` 3, 12 bytes inside the file: a header with the IL's size at 4 and a token at 8, then
+   the IL, then, when `f` has 8, sections from each multiple of 4 after the IL or the section before,
+   each a kind byte and a size of 1 byte, or 3 when the kind has 0x40, counted as at least 4, read
+   while the section before has 0x80); a body that does not lie inside the file or starts inside the one kept
+   before it is left out. A body's fields: a fat body's token; the token operand of each IL
+   instruction, read from the IL's start while operands fit in it, as ECMA-335 partition III
+   gives one- and two-byte (`FE`) opcodes their operands, in `src/exe/cil.hpp`, until an opcode it
+   does not give; and in each section of a fat body whose kind has bit 0, each exception clause
+   (24 bytes when the kind has 0x40, else 12) whose flags (its first 4 bytes, or 2) are 0, its
+   class token in its last 4 bytes.
 ELF:
 
 1. `ehframe`: the records of `.eh_frame`, read while 8 bytes remain: a 4-byte length, where 0,
@@ -585,7 +626,7 @@ and its target the anchor plus its value. Ulebs and slebs here have at most 5 by
     a method handle for 0xFE; a proto for 0xFF; and 0xFA and 0xFB also have a proto at their fourth
     unit.
 
-All formats but WebAssembly and DEX:
+All formats but WebAssembly and DEX, and PE files with .NET metadata without native code:
 
 7. x86-64: `rel32`, `rip32` and `abs32`: each code section with bytes in the file is swept from its
    start. At each offset one instruction is decoded from at most 15 bytes, which stop at the
@@ -703,8 +744,10 @@ A WebAssembly or DEX `leb` or `sleb` field takes `project(target)` less its spac
 for uleb128p1) as a number of its own `n` bytes, every byte but the last with bit 7 set, when it
 fits them: below `2^(7n)` for `leb`, from `-2^(7n - 1)` to `2^(7n - 1) - 1` for `sleb`; a `lebdelta`
 field takes `project(target) - project(anchor)` that way; an `index` field takes `project(target)`
-less its space's base in its own `b` bytes when it is below `2^(8b)`. Otherwise a field keeps its
-bytes.
+less its space's base in its own `b` bytes when it is below `2^(8b)`; a `coded` field takes its
+row, `project(target)` less the base of its table's tokens, when that is from 1 to `2^24 - 1`,
+shifted left by its family's tag bits with its tag in them, when that fits its own bytes. Otherwise
+a field keeps its bytes.
 
 An ARM `prel31` field takes its predicted value, a signed difference, in its low 31 bits when it
 is from -2^30 to 2^30 - 1, bit 31 staying as it is; a `literal` field's anchor is `project` of the
@@ -757,4 +800,6 @@ relocation directory is used adds 1 per relocated place after repeated ones are 
 rebuilt table. A Mach-O file counts 5 per section header, 4 per segment, 1 per rebase of type 1 and 2
 per chained place, and for `__eh_frame` as ELF does. A WebAssembly module counts 2 per function
 body of the code section and 3 per placed data segment of at least one byte, and a DEX file 2 per
-code item.
+code item. A PE file with .NET metadata adds 2 per table with rows and 6 more for its heaps and
+`#US` tokens, 1 per MethodDef row whose address is not 0 and maps to an offset, and 2 per method
+body kept.

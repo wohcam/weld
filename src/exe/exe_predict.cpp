@@ -4,6 +4,7 @@
 #include "core/types.hpp"
 #include "core/varint.hpp"
 #include "exe/arm64.hpp"
+#include "exe/cil.hpp"
 #include "exe/dex.hpp"
 #include "exe/exe_image.hpp"
 #include "exe/exe_references.hpp"
@@ -178,6 +179,15 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 				}
 				continue;
 			}
+			if (r->kind == Kind::kCoded) {
+				const std::uint64_t tags = (std::uint64_t{1} << r->pair) - 1;
+				const std::uint64_t value = load_le(new_file, at, r->bits / 8U);
+				const std::uint64_t target = r->bias + (value >> r->pair);
+				if ((value & tags) == (r->value & tags) && is_target(new_image, target)) {
+					votes.push_back({.old_target = r->target, .new_target = target});
+				}
+				continue;
+			}
 			if (is_instruction(r->kind)) {
 				const std::optional<std::uint64_t> target =
 					new_instruction_target(new_image, new_file, *r, c, at, section);
@@ -246,6 +256,17 @@ std::vector<std::uint64_t> space_starts(const Image &image)
 	if (container_of(image.format) == Container::kWasm) {
 		return {wasm::base(wasm::Space::kFunction), wasm::base(wasm::Space::kType),
 			wasm::base(wasm::Space::kGlobal)};
+	}
+	if (image.cli.present) {
+		std::vector<std::uint64_t> starts;
+		starts.reserve(cil::kTables + 3);
+		for (unsigned t = 0; t < cil::kTables; ++t) {
+			starts.push_back(cil::base(cil::Space::kToken) + (std::uint64_t{t} << 24U));
+		}
+		starts.push_back(cil::base(cil::Space::kToken) + (std::uint64_t{cil::kUserStrings} << 24U));
+		starts.push_back(cil::base(cil::Space::kStrings));
+		starts.push_back(cil::base(cil::Space::kBlob));
+		return starts;
 	}
 	if (container_of(image.format) == Container::kDex) {
 		return {dex::base(dex::Space::kString),      dex::base(dex::Space::kType),
@@ -672,6 +693,20 @@ void rewrite_batch(const Image &old_image, std::span<const Block> map, const Map
 			if (value != r.value) {
 				changed[count++] = {.place = (r.location << 1U) | (r.width == 8 ? 1U : 0U),
 						    .value = value};
+			}
+			continue;
+		}
+		if (r.kind == Kind::kCoded) {
+			const std::uint64_t row = index.project(r.target) - r.bias;
+			const std::uint64_t tags = (std::uint64_t{1} << r.pair) - 1;
+			const std::uint64_t mask = (std::uint64_t{1} << r.bits) - 1;
+			const std::uint64_t coded = (row << r.pair) | (r.value & tags);
+			if (row == 0 || (row >> 24U) != 0 || coded > mask) {
+				continue;
+			}
+			const std::uint64_t value = (r.value & ~mask) | coded;
+			if (value != r.value) {
+				changed[count++] = {.place = r.location << 1U, .value = value};
 			}
 			continue;
 		}

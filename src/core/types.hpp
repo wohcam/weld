@@ -137,6 +137,10 @@ constexpr unsigned pointer_of(ExeFormat format) noexcept
 // file, that cannot be read.
 using ReadGuard = bool (*)(std::span<const std::byte> mapped, void (*read)(void *context), void *context) noexcept;
 
+// Index i of an index space s of a WebAssembly module, a DEX file or .NET metadata is the target (s << kSpaceShift) + i;
+// space 0 holds addresses.
+inline constexpr unsigned kSpaceShift = 40;
+
 // Bytes of the bitmap for_each_reference marks the taken bytes of a file of this size in.
 constexpr std::uint64_t taken_bytes(std::uint64_t file_size) noexcept
 {
