@@ -130,6 +130,21 @@
   map moves each index space as well as the addresses. `PatchInfo` reports `kWasm` and `kDex`
   formats and the WebAssembly and Dalvik instruction sets. The header's count of changed fields may
   now reach the old file's size. Fuzz targets for each.
+- Executable-aware patches for executables inside other files, such as the members of a tar, of a
+  zip that stores them, or of any concatenation. `diff` finds the executables of each format it
+  reads by their headers, pairs each of the new file with the one of the old file that the general
+  patch copies the most bytes from, and codes each pair with an address map of its own. The format
+  gains flags bit 5 and its list of executables; a patch of one executable does not change.
+  `PatchInfo::executable_elements` and `weld info` report the count. A fuzz target for finding them.
+- Patches of zip and gzip archives (APKs, JARs, NuGet packages, wheels, `.tar.gz`) that code the
+  changed DEFLATE streams inflated against the old file with its streams inflated, and rebuild each
+  stream bit for bit from a recipe: the level of zlib's deflate that made it and where the stream
+  departs from it, nothing for a stream zlib made. weld uses its own DEFLATE decoder and
+  re-encoder and rebuilds long streams in pieces side by side. Executables inside the
+  streams get their own executable-aware coding. The format gains flags bit 6, the transform and the
+  recipes' frame around an inner patch. `DiffOptions::transform_streams` and `diff --no-streams` turn
+  it off, and `PatchInfo::compressed_streams` and `weld info` report the count. A fuzz target for the
+  DEFLATE model and for round trips through gzip members.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with
   `std::expected` errors, a memory limit, old-file verification and cancellation.
 - `weld::diff_file`, `weld::apply_file` and `weld::inspect_file`, which write through a temporary
