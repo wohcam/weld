@@ -428,6 +428,9 @@ PatchInfo patch_info(const Header &header) noexcept
 		case Container::kWasm:
 			info.executable_format = ExecutableFormat::kWasm;
 			break;
+		case Container::kDex:
+			info.executable_format = ExecutableFormat::kDex;
+			break;
 		}
 		switch (traits.isa) {
 		case Isa::kX64:
@@ -447,6 +450,9 @@ PatchInfo patch_info(const Header &header) noexcept
 			break;
 		case Isa::kWasm:
 			info.instruction_set = InstructionSet::kWasm;
+			break;
+		case Isa::kDalvik:
+			info.instruction_set = InstructionSet::kDalvik;
 			break;
 		}
 		info.map_blocks = header.exe.map_blocks;

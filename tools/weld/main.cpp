@@ -96,6 +96,8 @@ std::string_view format_name(weld::ExecutableFormat format)
 		return "Mach-O";
 	case weld::ExecutableFormat::kWasm:
 		return "WebAssembly";
+	case weld::ExecutableFormat::kDex:
+		return "DEX";
 	case weld::ExecutableFormat::kNone:
 		break;
 	}
@@ -117,6 +119,8 @@ std::string_view instruction_set_name(weld::InstructionSet set)
 		return "RISC-V 64";
 	case weld::InstructionSet::kWasm:
 		return "WebAssembly";
+	case weld::InstructionSet::kDalvik:
+		return "Dalvik";
 	case weld::InstructionSet::kNone:
 		break;
 	}

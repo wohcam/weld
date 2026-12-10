@@ -90,6 +90,35 @@ struct WasmModule {
 	std::uint64_t global_count = 0;
 };
 
+// Entries of a table that starts at offset.
+struct Table {
+	std::uint64_t offset = 0;
+	std::uint64_t count = 0;
+};
+
+// The tables of a DEX file that the rules read: the pools and class definitions its header names, which lie inside the
+// file, and the items its map lists, which follow each other from the offset the map gives.
+struct DexFile {
+	Table strings;
+	Table types;
+	Table protos;
+	Table fields;
+	Table methods;
+	Table classes;
+	Table map;
+	Table call_sites;
+	Table method_handles;
+	Table type_lists;
+	Table annotation_set_refs;
+	Table annotation_sets;
+	Table class_data;
+	Table code;
+	Table debug_info;
+	Table annotations;
+	Table encoded_arrays;
+	Table annotation_directories;
+};
+
 // What the reference finder needs of an executable. Every file offset and size in it lies inside the file, so a
 // reader may use them without checking again.
 struct Image {
@@ -126,6 +155,7 @@ struct Image {
 	Range eh_frame;
 	Range eh_frame_hdr;
 	WasmModule wasm;
+	DexFile dex;
 	SectionIndex by_offset;
 	SectionIndex by_address;
 };

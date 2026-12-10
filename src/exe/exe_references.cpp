@@ -2,6 +2,7 @@
 
 #include "core/parallel.hpp"
 #include "exe/arm64.hpp"
+#include "exe/dex.hpp"
 #include "exe/exe_image.hpp"
 #include "exe/leb.hpp"
 #include "exe/riscv.hpp"
@@ -1315,6 +1316,32 @@ public:
 		return !file_.failed();
 	}
 
+	// A DEX file: the indexes and offsets in its header, pools, class definitions and the items its map lists, and the
+	// indexes in its code. Returns false when the list of code items needs more than the budget.
+	bool dex_file()
+	{
+		std::vector<Range> items;
+		{
+			Batch out(found_);
+			TakenSlice taken(taken_, false);
+			dex_tables(out, taken);
+			const bool listed = dex_code_items(items);
+			out.flush();
+			if (!listed || file_.failed()) {
+				return false;
+			}
+		}
+		// An item's last fields are words that may reach up to 3 bytes past its end.
+		each(
+			items.size(), [&](std::size_t i) { return items[i].offset; },
+			[&](std::size_t i) { return std::min(size_, items[i].offset + items[i].size + 3); },
+			[](std::size_t, const FileView &) { return true; },
+			[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
+				dex_code(src, items[i], out, taken);
+			});
+		return !file_.failed();
+	}
+
 private:
 	// The bytes of an active data segment of memory 0 and the memory address it places them at.
 	struct Segment {
@@ -2562,6 +2589,493 @@ private:
 		}
 	}
 
+	// The little-endian index of bytes bytes, 1 to 4, at location: a field of space in a word of 4 bytes that lies
+	// inside the file, when the index is a target and, for an offset, not 0.
+	template<class Src>
+	void dex_index(Src &src, Batch &out, TakenSlice &taken, dex::Space space, std::uint64_t location,
+		       unsigned bytes)
+	{
+		if (!fits(location, 4)) {
+			return;
+		}
+		const std::uint64_t value = src.le(location, bytes);
+		const std::uint64_t bias = dex::base(space);
+		if ((space == dex::Space::kOffset && value == 0) || !is_target(image_, bias + value) ||
+		    !taken.claim(location, bytes)) {
+			return;
+		}
+		out.add({.location = location,
+			 .target = bias + value,
+			 .bias = bias,
+			 .value = src.le(location, 4),
+			 .width = 4,
+			 .kind = Kind::kIndex,
+			 .bits = static_cast<std::uint8_t>(8 * bytes)});
+	}
+
+	// A uleb128 number n at location, of at most 4 bytes: a field of space when its value less adjust is a target and
+	// not an offset of 0, in a word of 4 bytes inside the file. With delta, the value is the distance from the index
+	// before, the target before, which anchors it.
+	void dex_leb(Batch &out, TakenSlice &taken, dex::Space space, std::uint64_t location, const leb::Number &n,
+		     std::uint64_t adjust = 0, std::optional<std::uint64_t> before = std::nullopt)
+	{
+		if (n.bytes > 4 || n.value < adjust || (space == dex::Space::kOffset && n.value == 0) ||
+		    !fits(location, 4)) {
+			return;
+		}
+		const std::uint64_t bias = before.value_or(dex::base(space) - adjust);
+		const std::uint64_t target = bias + n.value;
+		if ((target >> kSpaceShift) != static_cast<std::uint8_t>(space) || !is_target(image_, target) ||
+		    !taken.claim(location, n.bytes)) {
+			return;
+		}
+		out.add({.location = location,
+			 .target = target,
+			 .bias = bias,
+			 .value = file_.le(location, 4),
+			 .width = 4,
+			 .kind = before ? Kind::kLebDelta : Kind::kLeb,
+			 .bits = static_cast<std::uint8_t>(8 * n.bytes)});
+	}
+
+	// The tables of a DEX file other than its code, read on this thread. The reading of a section of the map ends
+	// where an item does not lie inside the file or stops making sense.
+	void dex_tables(Batch &out, TakenSlice &taken)
+	{
+		using dex::Space;
+		const DexFile &d = image_.dex;
+		const auto index = [&](Space space, std::uint64_t at, unsigned bytes) {
+			dex_index(file_, out, taken, space, at, bytes);
+		};
+		for (std::uint64_t at = 0x34; at < 0x70; at += 8) {
+			index(Space::kOffset, at, 4);
+		}
+		for (std::uint64_t i = 0; i < d.map.count; ++i) {
+			index(Space::kOffset, d.map.offset + (12 * i) + 8, 4);
+		}
+		for (std::uint64_t i = 0; i < d.strings.count; ++i) {
+			index(Space::kOffset, d.strings.offset + (4 * i), 4);
+		}
+		for (std::uint64_t i = 0; i < d.types.count; ++i) {
+			index(Space::kString, d.types.offset + (4 * i), 4);
+		}
+		for (std::uint64_t i = 0; i < d.protos.count; ++i) {
+			const std::uint64_t at = d.protos.offset + (12 * i);
+			index(Space::kString, at, 4);
+			index(Space::kType, at + 4, 4);
+			index(Space::kOffset, at + 8, 4);
+		}
+		for (std::uint64_t i = 0; i < d.fields.count; ++i) {
+			const std::uint64_t at = d.fields.offset + (8 * i);
+			index(Space::kType, at, 2);
+			index(Space::kType, at + 2, 2);
+			index(Space::kString, at + 4, 4);
+		}
+		for (std::uint64_t i = 0; i < d.methods.count; ++i) {
+			const std::uint64_t at = d.methods.offset + (8 * i);
+			index(Space::kType, at, 2);
+			index(Space::kProto, at + 2, 2);
+			index(Space::kString, at + 4, 4);
+		}
+		for (std::uint64_t i = 0; i < d.classes.count; ++i) {
+			const std::uint64_t at = d.classes.offset + (32 * i);
+			index(Space::kType, at, 4);
+			index(Space::kType, at + 8, 4);
+			index(Space::kOffset, at + 12, 4);
+			index(Space::kString, at + 16, 4);
+			index(Space::kOffset, at + 20, 4);
+			index(Space::kOffset, at + 24, 4);
+			index(Space::kOffset, at + 28, 4);
+		}
+		for (std::uint64_t i = 0; i < d.call_sites.count && fits(d.call_sites.offset + (4 * i), 4); ++i) {
+			index(Space::kOffset, d.call_sites.offset + (4 * i), 4);
+		}
+		for (std::uint64_t i = 0; i < d.method_handles.count && fits(d.method_handles.offset + (8 * i), 8);
+		     ++i) {
+			const std::uint64_t at = d.method_handles.offset + (8 * i);
+			index(file_.le(at, 2) < 4 ? Space::kField : Space::kMethod, at + 4, 2);
+		}
+		// Lists of 4-byte or 2-byte entries after a 4-byte count, each list starting at a multiple of 4.
+		const auto lists = [&](Table table, unsigned entry, Space space) {
+			std::uint64_t at = table.offset;
+			for (std::uint64_t i = 0; i < table.count && fits(at, 4); ++i) {
+				const std::uint64_t count = file_.le(at, 4);
+				if (!fits(at + 4, count * entry)) {
+					return;
+				}
+				for (std::uint64_t k = 0; k < count; ++k) {
+					index(space, at + 4 + (entry * k), entry);
+				}
+				at = (at + 4 + (count * entry) + 3) & ~std::uint64_t{3};
+			}
+		};
+		lists(d.type_lists, 2, Space::kType);
+		lists(d.annotation_set_refs, 4, Space::kOffset);
+		lists(d.annotation_sets, 4, Space::kOffset);
+		const auto directories = [&] {
+			std::uint64_t at = d.annotation_directories.offset;
+			for (std::uint64_t i = 0; i < d.annotation_directories.count && fits(at, 16); ++i) {
+				index(Space::kOffset, at, 4);
+				const std::array<std::uint64_t, 3> counts = {file_.le(at + 4, 4), file_.le(at + 8, 4),
+									     file_.le(at + 12, 4)};
+				at += 16;
+				for (unsigned list = 0; list < 3; ++list) {
+					if (!fits(at, counts[list] * 8)) {
+						return;
+					}
+					for (std::uint64_t k = 0; k < counts[list]; ++k, at += 8) {
+						index(list == 0 ? Space::kField : Space::kMethod, at, 4);
+						index(Space::kOffset, at + 4, 4);
+					}
+				}
+			}
+		};
+		directories();
+		dex_class_data(out, taken);
+		dex_debug_info(out, taken);
+		dex_values(out, taken);
+	}
+
+	// The items of class_data: the indexes of fields and methods, the first of each list as it is and the others as
+	// distances from the one before, and the offsets of methods' code.
+	void dex_class_data(Batch &out, TakenSlice &taken)
+	{
+		const Table table = image_.dex.class_data;
+		std::uint64_t p = table.offset;
+		bool ok = true;
+		const auto u = [&]() -> std::optional<leb::Number> {
+			const std::optional<leb::Number> n = ok ? leb::read_unsigned(file_, p, size_, 5) : std::nullopt;
+			ok = n.has_value();
+			p += n ? n->bytes : 0;
+			return n;
+		};
+		for (std::uint64_t i = 0; i < table.count && ok; ++i) {
+			std::array<std::uint64_t, 4> counts{};
+			for (std::uint64_t &count : counts) {
+				count = u().value_or(leb::Number{}).value;
+			}
+			for (unsigned list = 0; list < 4 && ok; ++list) {
+				const dex::Space space = list < 2 ? dex::Space::kField : dex::Space::kMethod;
+				std::uint64_t index = dex::base(space);
+				for (std::uint64_t k = 0; k < counts[list] && ok; ++k) {
+					const std::uint64_t at = p;
+					const std::optional<leb::Number> diff = u();
+					if (!diff) {
+						break;
+					}
+					dex_leb(out, taken, space, at, *diff, 0,
+						k == 0 ? std::nullopt : std::optional(index));
+					index += diff->value;
+					u();
+					if (list >= 2) {
+						const std::uint64_t code = p;
+						if (const std::optional<leb::Number> offset = u()) {
+							dex_leb(out, taken, dex::Space::kOffset, code, *offset);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// The items of debug_info: the string and type indexes plus 1 that name parameters, locals and files.
+	void dex_debug_info(Batch &out, TakenSlice &taken)
+	{
+		const Table table = image_.dex.debug_info;
+		std::uint64_t p = table.offset;
+		bool ok = true;
+		const auto u = [&]() -> std::optional<leb::Number> {
+			const std::optional<leb::Number> n = ok ? leb::read_unsigned(file_, p, size_, 5) : std::nullopt;
+			ok = n.has_value();
+			p += n ? n->bytes : 0;
+			return n;
+		};
+		const auto plus_one = [&](dex::Space space) {
+			const std::uint64_t at = p;
+			if (const std::optional<leb::Number> n = u(); n && n->value != 0) {
+				dex_leb(out, taken, space, at, *n, 1);
+			}
+		};
+		for (std::uint64_t i = 0; i < table.count && ok; ++i) {
+			u();
+			const std::uint64_t parameters = u().value_or(leb::Number{}).value;
+			for (std::uint64_t k = 0; k < parameters && ok; ++k) {
+				plus_one(dex::Space::kString);
+			}
+			while (ok && p < size_) {
+				const auto op = std::to_integer<unsigned>(file_.at(p++));
+				if (op == 0) {
+					break;
+				}
+				if (op == 1 || op == 5 || op == 6) {
+					u();
+				} else if (op == 2) {
+					const std::optional<leb::Number> n = leb::read_signed(file_, p, size_, 5);
+					ok = n.has_value();
+					p += n ? n->bytes : 0;
+				} else if (op == 3 || op == 4) {
+					u();
+					plus_one(dex::Space::kString);
+					plus_one(dex::Space::kType);
+					if (op == 4) {
+						plus_one(dex::Space::kString);
+					}
+				} else if (op == 9) {
+					plus_one(dex::Space::kString);
+				}
+			}
+		}
+	}
+
+	// The items of annotations and encoded arrays: the indexes of their encoded values.
+	void dex_values(Batch &out, TakenSlice &taken)
+	{
+		std::uint64_t p = image_.dex.annotations.offset;
+		for (std::uint64_t i = 0; i < image_.dex.annotations.count && p < size_; ++i) {
+			++p;
+			if (!dex_annotation(out, taken, p, 0)) {
+				break;
+			}
+		}
+		p = image_.dex.encoded_arrays.offset;
+		for (std::uint64_t i = 0; i < image_.dex.encoded_arrays.count; ++i) {
+			if (!dex_array(out, taken, p, 0)) {
+				break;
+			}
+		}
+	}
+
+	static constexpr unsigned kValueDepth = 32;
+
+	// An encoded_annotation at p: a type index, a count and pairs of a string index and an encoded value.
+	bool dex_annotation(Batch &out, TakenSlice &taken, std::uint64_t &p, unsigned depth)
+	{
+		const std::uint64_t at = p;
+		const std::optional<leb::Number> type = leb::read_unsigned(file_, p, size_, 5);
+		if (!type) {
+			return false;
+		}
+		p += type->bytes;
+		dex_leb(out, taken, dex::Space::kType, at, *type);
+		const std::optional<leb::Number> count = leb::read_unsigned(file_, p, size_, 5);
+		if (!count) {
+			return false;
+		}
+		p += count->bytes;
+		for (std::uint64_t k = 0; k < count->value; ++k) {
+			const std::uint64_t name_at = p;
+			const std::optional<leb::Number> name = leb::read_unsigned(file_, p, size_, 5);
+			if (!name) {
+				return false;
+			}
+			p += name->bytes;
+			dex_leb(out, taken, dex::Space::kString, name_at, *name);
+			if (!dex_value(out, taken, p, depth + 1)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// An encoded_array at p: a count and as many encoded values.
+	bool dex_array(Batch &out, TakenSlice &taken, std::uint64_t &p, unsigned depth)
+	{
+		const std::optional<leb::Number> count = leb::read_unsigned(file_, p, size_, 5);
+		if (!count) {
+			return false;
+		}
+		p += count->bytes;
+		for (std::uint64_t k = 0; k < count->value; ++k) {
+			if (!dex_value(out, taken, p, depth + 1)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// An encoded_value at p: its byte, then as its type gives; an index of a pool has as many bytes as the byte's top 3
+	// bits plus 1.
+	bool dex_value(Batch &out, TakenSlice &taken, std::uint64_t &p, unsigned depth)
+	{
+		if (p >= size_ || depth > kValueDepth) {
+			return false;
+		}
+		const auto b = std::to_integer<unsigned>(file_.at(p++));
+		const unsigned type = b & 0x1FU;
+		const unsigned bytes = (b >> 5U) + 1;
+		dex::Space space = dex::Space::kOffset;
+		switch (type) {
+		case 0x00:
+		case 0x02:
+		case 0x03:
+		case 0x04:
+		case 0x06:
+		case 0x10:
+		case 0x11:
+			break;
+		case 0x15:
+			space = dex::Space::kProto;
+			break;
+		case 0x16:
+			space = dex::Space::kMethodHandle;
+			break;
+		case 0x17:
+			space = dex::Space::kString;
+			break;
+		case 0x18:
+			space = dex::Space::kType;
+			break;
+		case 0x19:
+		case 0x1B:
+			space = dex::Space::kField;
+			break;
+		case 0x1A:
+			space = dex::Space::kMethod;
+			break;
+		case 0x1C:
+			return dex_array(out, taken, p, depth);
+		case 0x1D:
+			return dex_annotation(out, taken, p, depth);
+		case 0x1E:
+		case 0x1F:
+			return true;
+		default:
+			return false;
+		}
+		if (!fits(p, bytes)) {
+			return false;
+		}
+		if (space != dex::Space::kOffset && bytes <= 4) {
+			dex_index(file_, out, taken, space, p, bytes);
+		}
+		p += bytes;
+		return true;
+	}
+
+	// The code items, each from a multiple of 4 bytes: a 16-byte header, its code units, and after its try items
+	// its handlers. The list ends at an item that does not lie inside the file.
+	bool dex_code_items(std::vector<Range> &items)
+	{
+		const Table table = image_.dex.code;
+		std::uint64_t at = table.offset;
+		for (std::uint64_t i = 0; i < table.count && fits(at, 16); ++i) {
+			const std::uint64_t tries = file_.le(at + 6, 2);
+			std::uint64_t end = at + 16 + (2 * file_.le(at + 12, 4));
+			if (tries != 0) {
+				end = ((end + 3) & ~std::uint64_t{3}) + (8 * tries);
+				std::optional<leb::Number> n = leb::read_unsigned(file_, end, size_, 5);
+				const std::uint64_t handlers = n ? n->value : 0;
+				end += n ? n->bytes : 0;
+				for (std::uint64_t h = 0; h < handlers && n; ++h) {
+					n = leb::read_signed(file_, end, size_, 5);
+					if (!n) {
+						break;
+					}
+					end += n->bytes;
+					const bool catch_all = n->value == 0 || (n->value >> 63U) != 0;
+					const std::uint64_t typed = (n->value >> 63U) != 0 ? 0 - n->value : n->value;
+					for (std::uint64_t k = 0; k < (2 * typed) + (catch_all ? 1 : 0) && n; ++k) {
+						n = leb::read_unsigned(file_, end, size_, 5);
+						end += n ? n->bytes : 0;
+					}
+				}
+				if (!n) {
+					return true;
+				}
+			}
+			if (end > size_) {
+				return true;
+			}
+			if (!budget_.take(1, TableBudget::kRange)) {
+				return false;
+			}
+			items.push_back({.offset = at, .size = end - at});
+			at = (end + 3) & ~std::uint64_t{3};
+		}
+		return true;
+	}
+
+	// A code item: the offset of its debug info, the pool indexes of its instructions and the type indexes of its
+	// handlers. The instructions are read from the first code unit up to the first that does not fit.
+	template<class Src> void dex_code(Src &src, Range item, Batch &out, TakenSlice &taken)
+	{
+		using dex::Space;
+		dex_index(src, out, taken, Space::kOffset, item.offset + 8, 4);
+		const std::uint64_t units = src.le(item.offset + 12, 4);
+		const std::uint64_t code = item.offset + 16;
+		for (std::uint64_t u = 0; u < units;) {
+			const std::uint64_t at = code + (2 * u);
+			const auto unit = static_cast<unsigned>(src.le(at, 2));
+			if ((unit & 0xFFU) == 0 && unit >= 0x100 && unit <= 0x300) {
+				if (units - u < 4) {
+					break;
+				}
+				const std::uint64_t length =
+					dex::payload_units(unit, src.le(at + 2, 2), src.le(at + 4, 4));
+				if (length > units - u) {
+					break;
+				}
+				u += length;
+				continue;
+			}
+			const dex::Format f = dex::format(unit & 0xFFU);
+			if (f.units > units - u) {
+				break;
+			}
+			if (f.index != Space::kOffset) {
+				dex_index(src, out, taken, f.index, at + 2, f.units == 3 && unit == 0x1B ? 4 : 2);
+				if ((unit & 0xFFU) == 0xFA || (unit & 0xFFU) == 0xFB) {
+					dex_index(src, out, taken, Space::kProto, at + 6, 2);
+				}
+			}
+			u += f.units;
+		}
+		const std::uint64_t tries = src.le(item.offset + 6, 2);
+		if (tries == 0) {
+			return;
+		}
+		std::uint64_t p = ((code + (2 * units) + 3) & ~std::uint64_t{3}) + (8 * tries);
+		const std::uint64_t end = item.offset + item.size;
+		std::optional<leb::Number> n = leb::read_unsigned(src, p, end, 5);
+		const std::uint64_t handlers = n ? n->value : 0;
+		p += n ? n->bytes : 0;
+		for (std::uint64_t h = 0; h < handlers && n; ++h) {
+			n = leb::read_signed(src, p, end, 5);
+			if (!n) {
+				return;
+			}
+			p += n->bytes;
+			// An sleb c: |c| typed catches, then a catch-all address when c is at most 0.
+			const bool catch_all = n->value == 0 || (n->value >> 63U) != 0;
+			const std::uint64_t typed = (n->value >> 63U) != 0 ? 0 - n->value : n->value;
+			for (std::uint64_t k = 0; k < typed && n; ++k) {
+				const std::uint64_t type_at = p;
+				n = leb::read_unsigned(src, p, end, 5);
+				if (!n) {
+					return;
+				}
+				p += n->bytes;
+				if (n->bytes <= 4 && fits(type_at, 4) &&
+				    is_target(image_, dex::base(Space::kType) + n->value) &&
+				    taken.claim(type_at, n->bytes)) {
+					out.add({.location = type_at,
+						 .target = dex::base(Space::kType) + n->value,
+						 .bias = dex::base(Space::kType),
+						 .value = src.le(type_at, 4),
+						 .width = 4,
+						 .kind = Kind::kLeb,
+						 .bits = static_cast<std::uint8_t>(8 * n->bytes)});
+				}
+				n = leb::read_unsigned(src, p, end, 5);
+				p += n ? n->bytes : 0;
+			}
+			if (catch_all && n) {
+				n = leb::read_unsigned(src, p, end, 5);
+				p += n ? n->bytes : 0;
+			}
+		}
+	}
+
 	Cie cie(std::uint64_t o, std::uint64_t body, std::uint64_t next) noexcept
 	{
 		Cie c{.offset = o};
@@ -2641,6 +3155,8 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 		break;
 	case Container::kWasm:
 		return finder.wasm_module();
+	case Container::kDex:
+		return finder.dex_file();
 	}
 	switch (isa_of(image.format)) {
 	case Isa::kX64:
@@ -2673,6 +3189,7 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 		}
 		break;
 	case Isa::kWasm:
+	case Isa::kDalvik:
 		break;
 	}
 	if (image.fixed_address) {

@@ -30,10 +30,10 @@ struct Copy {
 using Release = void (*)(std::span<const std::byte> done) noexcept;
 
 // What holds an executable's code and tables.
-enum class Container : std::uint8_t { kPe, kElf, kMachO, kWasm };
+enum class Container : std::uint8_t { kPe, kElf, kMachO, kWasm, kDex };
 // The instruction set of an executable's code.
 // ARM code is read as Thumb-2.
-enum class Isa : std::uint8_t { kX64, kArm64, kX86, kArm, kRiscV64, kWasm };
+enum class Isa : std::uint8_t { kX64, kArm64, kX86, kArm, kRiscV64, kWasm, kDalvik };
 
 // The values are the patch header's exe_format.
 enum class ExeFormat : std::uint8_t {
@@ -48,10 +48,11 @@ enum class ExeFormat : std::uint8_t {
 	kElfArm = 9,
 	kElfRiscV64 = 10,
 	kWasm = 11,
+	kDex = 12,
 };
 
 // Each exe_format names one container and one instruction set, which the file states as machine: PE Machine, ELF
-// e_machine, Mach-O cputype or the WebAssembly version. relative is the type of an ELF RELATIVE relocation, and pointer the bytes of an
+// e_machine, Mach-O cputype, the WebAssembly version or 0 for DEX. relative is the type of an ELF RELATIVE relocation, and pointer the bytes of an
 // address in the file's tables and data.
 struct FormatTraits {
 	ExeFormat format = ExeFormat::kPe;
@@ -62,7 +63,7 @@ struct FormatTraits {
 	std::uint8_t pointer = 8;
 };
 
-inline constexpr std::array<FormatTraits, 11> kFormats = {{
+inline constexpr std::array<FormatTraits, 12> kFormats = {{
 	{.format = ExeFormat::kPe, .container = Container::kPe, .isa = Isa::kX64, .machine = 0x8664},
 	{.format = ExeFormat::kElf, .container = Container::kElf, .isa = Isa::kX64, .machine = 62, .relative = 8},
 	{.format = ExeFormat::kPeArm64, .container = Container::kPe, .isa = Isa::kArm64, .machine = 0xAA64},
@@ -92,6 +93,7 @@ inline constexpr std::array<FormatTraits, 11> kFormats = {{
 	 .machine = 243,
 	 .relative = 3},
 	{.format = ExeFormat::kWasm, .container = Container::kWasm, .isa = Isa::kWasm, .machine = 1, .pointer = 4},
+	{.format = ExeFormat::kDex, .container = Container::kDex, .isa = Isa::kDalvik, .pointer = 4},
 }};
 
 // The format with this exe_format value, if any.

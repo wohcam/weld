@@ -1,5 +1,6 @@
 #include "exe/exe_image.hpp"
 
+#include "exe/dex.hpp"
 #include "exe/exe_references.hpp"
 #include "exe/leb.hpp"
 #include "exe/wasm.hpp"
@@ -973,6 +974,99 @@ std::expected<Image, ImageError> parse_wasm(ExeFile &file)
 	return image;
 }
 
+constexpr std::uint32_t kDexMagic = 0x0A786564;
+constexpr std::uint32_t kDexEndian = 0x12345678;
+constexpr std::uint64_t kDexHeader = 0x70;
+
+// A DEX file of format version 035 to 041. Its header and its pools and class definitions lie inside the file; the map
+// is read when its count and items do.
+std::expected<Image, ImageError> parse_dex(ExeFile &file)
+{
+	if (!file.fits(0, kDexHeader) || file.le(0, 4) != kDexMagic || file.le(0x28, 4) != kDexEndian ||
+	    file.le(0x24, 4) < kDexHeader) {
+		return std::unexpected(ImageError::kUnknownFormat);
+	}
+	std::uint64_t version = 0;
+	for (unsigned at = 4; at < 7; ++at) {
+		const std::uint64_t digit = file.le(at, 1) - '0';
+		version = (version * 10) + (digit < 10 ? digit : 1000);
+	}
+	if (version < 35 || version > 41 || file.le(7, 1) != 0) {
+		return std::unexpected(ImageError::kUnknownFormat);
+	}
+	Image image;
+	image.format = ExeFormat::kDex;
+	DexFile &d = image.dex;
+	const std::array<std::pair<Table *, std::uint64_t>, 6> pools = {
+		{{&d.strings, 4}, {&d.types, 4}, {&d.protos, 12}, {&d.fields, 8}, {&d.methods, 8}, {&d.classes, 32}}};
+	for (std::size_t i = 0; i < pools.size(); ++i) {
+		const auto &[table, stride] = pools[i];
+		table->count = file.le(0x38 + (8 * i), 4);
+		table->offset = file.le(0x3C + (8 * i), 4);
+		if (!file.fits(table->offset, table->count * stride)) {
+			return std::unexpected(ImageError::kOutsideFile);
+		}
+	}
+	const std::uint64_t map = file.le(0x34, 4);
+	if (file.fits(map, 4) && file.fits(map + 4, file.le(map, 4) * 12)) {
+		d.map = {.offset = map + 4, .count = file.le(map, 4)};
+		for (std::uint64_t i = 0; i < d.map.count; ++i) {
+			const std::uint64_t item = d.map.offset + (12 * i);
+			const Table table{.offset = file.le(item + 8, 4), .count = file.le(item + 4, 4)};
+			switch (file.le(item, 2)) {
+			case 0x0007:
+				d.call_sites = table;
+				break;
+			case 0x0008:
+				d.method_handles = table;
+				break;
+			case 0x1001:
+				d.type_lists = table;
+				break;
+			case 0x1002:
+				d.annotation_set_refs = table;
+				break;
+			case 0x1003:
+				d.annotation_sets = table;
+				break;
+			case 0x2000:
+				d.class_data = table;
+				break;
+			case 0x2001:
+				d.code = table;
+				break;
+			case 0x2003:
+				d.debug_info = table;
+				break;
+			case 0x2004:
+				d.annotations = table;
+				break;
+			case 0x2005:
+				d.encoded_arrays = table;
+				break;
+			case 0x2006:
+				d.annotation_directories = table;
+				break;
+			default:
+				break;
+			}
+		}
+	}
+	image.address_ranges.push_back({.offset = 0, .size = file.size()});
+	const std::array<std::pair<dex::Space, std::uint64_t>, 7> spaces = {
+		{{dex::Space::kString, d.strings.count},
+		 {dex::Space::kType, d.types.count},
+		 {dex::Space::kProto, d.protos.count},
+		 {dex::Space::kField, d.fields.count},
+		 {dex::Space::kMethod, d.methods.count},
+		 {dex::Space::kCallSite, d.call_sites.count},
+		 {dex::Space::kMethodHandle, d.method_handles.count}}};
+	for (const auto &[space, count] : spaces) {
+		image.address_ranges.push_back({.offset = dex::base(space), .size = count});
+	}
+	return image;
+}
+
 } // namespace
 
 FileView ExeFile::view(std::uint64_t offset, std::uint64_t most) noexcept
@@ -1042,6 +1136,8 @@ std::expected<Image, ImageError> parse_image(ExeFile &file, TableBudget &budget)
 		image = parse_universal(file, budget);
 	} else if (file.fits(0, 4) && file.le(0, 4) == kWasmMagic) {
 		image = parse_wasm(file);
+	} else if (file.fits(0, 4) && file.le(0, 4) == kDexMagic) {
+		image = parse_dex(file);
 	} else {
 		image = parse_elf(file, budget);
 	}

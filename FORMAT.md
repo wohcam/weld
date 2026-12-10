@@ -59,7 +59,7 @@ chunk_entry = control_length runs_length others_length literals_length chunk_has
 | `control_size` | uleb | No chunk has more `control` bytes than this |
 | `group_size` | uleb | No group's four streams hold more bytes than this together |
 | `exe_rules` | uleb | 1: the rules the new file is produced with (appendix "Executable rules 1") |
-| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file; 5: a 64-bit Mach-O ARM64 file; 6: a 64-bit Mach-O x86-64 file; 7: a PE32 x86 image; 8: an ELF32 x86 file; 9: an ELF32 ARM file, its code read as Thumb-2; 10: an ELF64 RISC-V 64 file; 11: a WebAssembly module |
+| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file; 5: a 64-bit Mach-O ARM64 file; 6: a 64-bit Mach-O x86-64 file; 7: a PE32 x86 image; 8: an ELF32 x86 file; 9: an ELF32 ARM file, its code read as Thumb-2; 10: an ELF64 RISC-V 64 file; 11: a WebAssembly module; 12: a DEX file |
 | `map_size` | uleb | Bytes of `map` |
 | `map_blocks` | uleb | Blocks in `map`; at most `map_size / 2` |
 | `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size` |
@@ -238,13 +238,13 @@ the executable-aware patches. None of this is part of the format: an applier acc
 Rules 1 turn the old file and the map into old'. The differ and the applier must follow them to
 the byte: any change to them is a new value of `exe_rules`. Values in old are little-endian. A
 range is *inside the file* when every byte of it lies in old. Addresses are PE RVAs, ELF virtual
-addresses, or WebAssembly memory addresses.
+addresses, WebAssembly memory addresses or DEX file offsets.
 
 ### Parsing
 
 Old is a PE file when its first two bytes are `4D 5A` (`MZ`), a Mach-O file when its first four
 bytes are `CF FA ED FE`, a Universal file when they are `CA FE BA BE`, a WebAssembly module when
-they are `00 61 73 6D`, and an ELF file otherwise. A
+they are `00 61 73 6D`, a DEX file when they are `64 65 78 0A`, and an ELF file otherwise. A
 Universal file's big-endian slice count (4 bytes at 4) is followed by 20-byte slice entries: cputype
 (4 bytes at 0), offset (at 8) and size (at 12). The rules read the first slice of cputype 0x0100000C
 whose entry and bytes lie inside the file, or with none the first such slice of cputype 0x01000007,
@@ -376,6 +376,21 @@ byte count and the first memory's minimum, an imported one before a defined one,
 below 2^40. The targets are the addresses and, for index `i` of the function, type and global
 spaces, `2^40 + i`, `2 * 2^40 + i` and `3 * 2^40 + i`.
 
+**DEX.** The header's first 0x70 bytes lie inside the file, bytes 4 to 6 are the digits of a
+version from 035 to 041, byte 7 is 0, the endian tag (4 bytes at 0x28) is 0x12345678 and the header
+size (at 0x24) is at least 0x70 (`exe_format` 12). From 0x38 the header gives a 4-byte count and a
+4-byte offset of each of six tables, which lie inside the file: string ids (4-byte entries), type
+ids (4), proto ids (12), field ids (8), method ids (8) and class definitions (32). When the map's
+4-byte count, at the offset at 0x34, and its 12-byte items after it lie inside the file, each item
+gives a kind (2 bytes at 0), a count (4 bytes at 4) and an offset (4 bytes at 8), and the last item
+of each of these kinds gives a section: 0x0007 call site ids, 0x0008 method handles, 0x1001 type
+lists, 0x1002 annotation set ref lists, 0x1003 annotation sets, 0x2000 class data, 0x2001 code,
+0x2003 debug info, 0x2004 annotations, 0x2005 encoded arrays and 0x2006 annotations directories.
+The *offset* space holds the file's offsets, an offset `o` being the target `o`; the *string*,
+*type*, *proto*, *field*, *method*, *call site* and *method handle* spaces, numbered 1 to 7 in that
+order, have as many indexes as their tables have entries, the last two as many as their sections'
+counts, and index `i` of space `s` is the target `s * 2^40 + i`.
+
 For every format the relocated places, which are offsets, are then sorted, and repeated ones
 dropped.
 
@@ -503,7 +518,74 @@ that is not a value type; the global index (u) of `global.get` (23) and `global.
 addresses: the value (s) of `i32.const` (41) and `i64.const` (42), and the offset (u) of a memory
 access.
 
-All formats but WebAssembly:
+DEX, whose fields are numbers of a space at an offset `o`: an `index` of `b` bytes, from 1 to 4,
+little-endian, or a uleb128 number (`leb`) of `n` bytes, at most 4; some ulebs hold their value
+plus 1 (uleb128p1), and are not fields when they hold 0. A field's value (less 1 for uleb128p1) plus
+its space's base must be a target, and not 0 for the offset space, and the 4 bytes from `o` must lie
+inside the file; its own bytes are its `b` or `n` bytes. A `lebdelta` field is a uleb that holds the
+distance of its index from the index of the entry before it in its list: that index is its anchor,
+and its target the anchor plus its value. Ulebs and slebs here have at most 5 bytes. In order:
+
+1. The header's offsets at 0x34 and at 0x3C to 0x6C in steps of 8 (4 bytes each).
+2. The offset (at 8) of each map item.
+3. Each string id (an offset).
+4. Each type id (a string).
+5. Each proto id: its shorty (a string, at 0), return type (a type, at 4) and parameters (an
+   offset, at 8).
+6. Each field id: its class (a type, 2 bytes at 0), type (a type, 2 bytes at 2) and name (a string,
+   at 4).
+7. Each method id: its class (a type, 2 bytes at 0), proto (a proto, 2 bytes at 2) and name (a
+   string, at 4).
+8. Each class definition: its class (a type, at 0), superclass (a type, at 8), interfaces (an
+   offset, at 12), source file (a string, at 16), annotations (an offset, at 20), class data (an
+   offset, at 24) and static values (an offset, at 28).
+9. Each call site id with 4 bytes inside the file (an offset), then each method handle with 8
+   bytes inside it: the 2 bytes at 4, a field when the 2 bytes at 0 are below 4, else a method.
+10. The type lists, annotation set ref lists and annotation sets: from their section's offset, as
+    many lists as its count, each a 4-byte count and as many entries (2-byte types, or 4-byte
+    offsets), the next list starting at the next multiple of 4; a list whose count or entries do
+    not lie inside the file ends its section.
+11. The annotations directories: from the section's offset, as many as its count, each with 16
+    bytes inside the file, the next one following its entries: a class annotations offset (at 0),
+    then 8-byte entries, as many as the counts at 4, 8 and 12 give, each an index (a field for the
+    first count, a method for the others) and an offset; entries that do not lie inside the file
+    end the section.
+12. The class data: from the section's offset, as many items as its count, one after another: four
+    ulebs counting static fields, instance fields, direct methods and virtual methods, then the
+    four lists, each entry a uleb index (a field in the first two lists, a method in the others;
+    the first entry of a list `leb`, the others `lebdelta`), a uleb of flags and, for methods, a uleb
+    offset of code. A uleb that does not end inside the file ends the reading.
+13. The debug info: from the section's offset, as many items as its count, one after another: a
+    uleb, a uleb count of uleb128p1 strings, then opcodes up to one of 0: 1, 5 and 6 are followed
+    by a uleb; 2 by an sleb; 3 by a uleb, a uleb128p1 string and a uleb128p1 type; 4 by these and a
+    uleb128p1 string; 9 by a uleb128p1 string; any other by nothing.
+14. The annotations, from their section's offset, as many as its count, each a byte and an
+    encoded annotation; then the encoded arrays, likewise. An encoded annotation is a uleb type,
+    a uleb count and as many pairs of a uleb string and an encoded value; an encoded array is a
+    uleb count and as many encoded values. An encoded value is a byte whose low 5 bits give its
+    kind and whose top 3 bits plus 1 give `b`: kinds 0x15 (a proto), 0x16 (a method handle), 0x17
+    (a string), 0x18 (a type), 0x19 and 0x1B (a field) and 0x1A (a method) are followed by an index
+    of `b` bytes, a field when `b` is at most 4; kinds 0, 2, 3, 4, 6, 0x10 and 0x11 by `b` bytes;
+    0x1C by an encoded array; 0x1D by an encoded annotation; 0x1E and 0x1F by nothing. Any other
+    kind, bytes past the file, or values nested more than 32 deep end the reading.
+15. The code items: from the section's offset, as many as its count, each starting at a multiple
+    of 4 after the one before: a 16-byte header inside the file, its code units (as many as the 4
+    bytes at 12 give) from 16, and, when the try count (2 bytes at 6) is not 0, that many 8-byte
+    tries from the next multiple of 4, then a uleb count of handler lists, each an sleb `c`, `|c|`
+    pairs of a uleb type and a uleb address, and a uleb address when `c` is at most 0. An item whose
+    handlers do not read or that does not lie inside the file ends the list. Each item's fields: the
+    offset of its debug info (at 8); the indexes of its instructions; and the type of each handler
+    pair. Its instructions are read from its first code unit while they fit in its code units: a
+    unit 0x0100 or 0x0200 followed by a unit `s` starts a payload of `4 + 2s` or `2 + 4s` units, and
+    a unit 0x0300 followed by a unit `w` and 4 bytes `s` one of `4 + (s * w + 1) / 2` units, the
+    reading ending at a payload whose first 4 units do not fit; any other unit's low byte is an
+    opcode whose length in units Dalvik's instruction formats give, as `src/exe/dex.hpp` lists them. An instruction's index is 2 bytes at its second unit (4 bytes for
+    0x1B): a string for 0x1A and 0x1B; a type for 0x1C, 0x1F, 0x20, 0x22 to 0x25; a field for 0x52
+    to 0x6D; a method for 0x6E to 0x72, 0x74 to 0x78, 0xFA and 0xFB; a call site for 0xFC and 0xFD;
+    a method handle for 0xFE; a proto for 0xFF; and 0xFA and 0xFB also have a proto at their fourth
+    unit.
+
+All formats but WebAssembly and DEX:
 
 7. x86-64: `rel32`, `rip32` and `abs32`: each code section with bytes in the file is swept from its
    start. At each offset one instruction is decoded from at most 15 bytes, which stop at the
@@ -617,9 +699,12 @@ value when the value fits: from -2^31 to 2^31 - 1 for pc-relative and `ehhdr` fi
 takes the predicted value there when it is from 0 to 2^bits - 1, its other bits staying as they
 are, and otherwise keeps its bytes; the anchor of an `unwind24` field is `project` of its function.
 
-A WebAssembly field takes `project(target)` less its space's base as a number of its own `n`
-bytes, every byte but the last with bit 7 set, when it fits them: below `2^(7n)` for `leb`, from
-`-2^(7n - 1)` to `2^(7n - 1) - 1` for `sleb`; otherwise it keeps its bytes.
+A WebAssembly or DEX `leb` or `sleb` field takes `project(target)` less its space's base (plus 1
+for uleb128p1) as a number of its own `n` bytes, every byte but the last with bit 7 set, when it
+fits them: below `2^(7n)` for `leb`, from `-2^(7n - 1)` to `2^(7n - 1) - 1` for `sleb`; a `lebdelta`
+field takes `project(target) - project(anchor)` that way; an `index` field takes `project(target)`
+less its space's base in its own `b` bytes when it is below `2^(8b)`. Otherwise a field keeps its
+bytes.
 
 An ARM `prel31` field takes its predicted value, a signed difference, in its low 31 bits when it
 is from -2^30 to 2^30 - 1, bit 31 staying as it is; a `literal` field's anchor is `project` of the
@@ -671,4 +756,5 @@ before repeated starts and starts that map to no offset are dropped. A PE file w
 relocation directory is used adds 1 per relocated place after repeated ones are dropped, for the
 rebuilt table. A Mach-O file counts 5 per section header, 4 per segment, 1 per rebase of type 1 and 2
 per chained place, and for `__eh_frame` as ELF does. A WebAssembly module counts 2 per function
-body of the code section and 3 per placed data segment of at least one byte.
+body of the code section and 3 per placed data segment of at least one byte, and a DEX file 2 per
+code item.

@@ -4,6 +4,7 @@
 #include "core/types.hpp"
 #include "core/varint.hpp"
 #include "exe/arm64.hpp"
+#include "exe/dex.hpp"
 #include "exe/exe_image.hpp"
 #include "exe/exe_references.hpp"
 #include "exe/leb.hpp"
@@ -165,7 +166,7 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 			}
 			const std::uint64_t at = c.new_pos + (r->location - c.old_pos);
 			const unsigned read = is_leb(r->kind) ? bytes : r->width;
-			if (read > new_file.size() || at > new_file.size() - read) {
+			if (read > new_file.size() || at > new_file.size() - read || r->kind == Kind::kLebDelta) {
 				continue;
 			}
 			if (is_leb(r->kind)) {
@@ -230,7 +231,8 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 				anchor = std::uint64_t{0} - new_image.base;
 			}
 			const std::uint64_t target = r->negated ? anchor - value : value + anchor;
-			const bool valid = pe ? target < new_image.image_size : is_target(new_image, target);
+			const bool valid = pe && r->kind != Kind::kIndex ? target < new_image.image_size
+									 : is_target(new_image, target);
 			if (valid) {
 				votes.push_back({.old_target = r->target, .new_target = target});
 			}
@@ -244,6 +246,12 @@ std::vector<std::uint64_t> space_starts(const Image &image)
 	if (container_of(image.format) == Container::kWasm) {
 		return {wasm::base(wasm::Space::kFunction), wasm::base(wasm::Space::kType),
 			wasm::base(wasm::Space::kGlobal)};
+	}
+	if (container_of(image.format) == Container::kDex) {
+		return {dex::base(dex::Space::kString),      dex::base(dex::Space::kType),
+			dex::base(dex::Space::kProto),       dex::base(dex::Space::kField),
+			dex::base(dex::Space::kMethod),      dex::base(dex::Space::kCallSite),
+			dex::base(dex::Space::kMethodHandle)};
 	}
 	return {};
 }
@@ -653,8 +661,9 @@ void rewrite_batch(const Image &old_image, std::span<const Block> map, const Map
 	std::size_t block = 0;
 	for (const Reference &r : batch) {
 		if (is_leb(r.kind)) {
+			const std::uint64_t anchor = r.kind == Kind::kLebDelta ? index.project(r.bias) : r.bias;
 			const std::optional<std::uint64_t> number =
-				leb::encode(index.project(r.target) - r.bias, r.bits / 8U, r.kind == Kind::kSleb);
+				leb::encode(index.project(r.target) - anchor, r.bits / 8U, r.kind == Kind::kSleb);
 			if (!number) {
 				continue;
 			}
