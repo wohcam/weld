@@ -286,8 +286,9 @@ bool contract(std::span<const std::byte> new_plain, const TransformPlan &plan, s
 	for (std::size_t i = 0; i < plan.news.size(); ++i) {
 		recipe_at[i + 1] = recipe_at[i] + plan.news[i].recipe;
 	}
-	std::vector<char> ok(plan.news.size() + 1, 0);
-	const auto job = [&](std::size_t i) {
+	// What lies between the streams is copied; each stream is rebuilt in pieces, every piece of every stream side by
+	// side.
+	for (std::size_t i = 0; i <= plan.news.size(); ++i) {
 		const std::uint64_t from = i == 0 ? 0 : at[i - 1].to + plan.news[i - 1].plain;
 		const std::uint64_t to = i == 0 ? 0 : plan.news[i - 1].offset + plan.news[i - 1].compressed;
 		const std::uint64_t until = i < plan.news.size() ? plan.news[i].offset : new_data.size();
@@ -295,27 +296,42 @@ bool contract(std::span<const std::byte> new_plain, const TransformPlan &plan, s
 			std::memcpy(new_data.data() + to, new_plain.data() + from,
 				    static_cast<std::size_t>(until - to));
 		}
-		if (i == plan.news.size()) {
-			ok[i] = 1;
-			return;
-		}
+	}
+	std::vector<std::vector<std::byte>> windows(plan.news.size());
+	std::vector<deflate::Rebuild> rebuilds;
+	rebuilds.reserve(plan.news.size());
+	std::vector<std::pair<std::size_t, std::size_t>> pieces;
+	for (std::size_t i = 0; i < plan.news.size(); ++i) {
 		const NewStream &s = plan.news[i];
-		const std::optional<std::vector<std::byte>> rebuilt = deflate::rebuild(
-			new_plain.subspan(static_cast<std::size_t>(at[i].to), static_cast<std::size_t>(s.plain)),
+		windows[i] = deflate::padded(
+			new_plain.subspan(static_cast<std::size_t>(at[i].to), static_cast<std::size_t>(s.plain)));
+		rebuilds.emplace_back(windows[i],
 			recipes.subspan(static_cast<std::size_t>(recipe_at[i]), static_cast<std::size_t>(s.recipe)));
-		if (rebuilt && rebuilt->size() == s.compressed) {
-			std::ranges::copy(*rebuilt, new_data.begin() + static_cast<std::ptrdiff_t>(s.offset));
-			ok[i] = 1;
+		if (!rebuilds.back().valid()) {
+			return false;
 		}
-	};
-	if (workers != nullptr && workers->count() > 1 && plan.news.size() > 1) {
-		workers->run(plan.news.size() + 1, job);
-	} else {
-		for (std::size_t i = 0; i <= plan.news.size(); ++i) {
-			job(i);
+		for (std::size_t piece = 0; piece < rebuilds.back().pieces(); ++piece) {
+			pieces.emplace_back(i, piece);
 		}
 	}
-	return std::ranges::all_of(ok, [](char v) { return v != 0; });
+	const auto run = [&](std::size_t k) {
+		rebuilds[pieces[k].first].run(pieces[k].second);
+	};
+	if (workers != nullptr && workers->count() > 1 && pieces.size() > 1) {
+		workers->run(pieces.size(), run);
+	} else {
+		for (std::size_t k = 0; k < pieces.size(); ++k) {
+			run(k);
+		}
+	}
+	for (std::size_t i = 0; i < plan.news.size(); ++i) {
+		const std::optional<std::vector<std::byte>> rebuilt = rebuilds[i].join();
+		if (!rebuilt || rebuilt->size() != plan.news[i].compressed) {
+			return false;
+		}
+		std::ranges::copy(*rebuilt, new_data.begin() + static_cast<std::ptrdiff_t>(plan.news[i].offset));
+	}
+	return true;
 }
 
 std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain, Workers *workers)
