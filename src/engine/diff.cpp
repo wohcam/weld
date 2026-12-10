@@ -779,6 +779,19 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		return c0 ? finalize(std::move(*c0)) : c0;
 	}
 
+	std::optional<std::vector<std::byte>> best;
+	if (c0_raw < new_data.size() / kFastCompressRawRatio) {
+		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(copies.capacity() * sizeof(Copy));
+		if (!c0) {
+			return c0;
+		}
+		if (c0->size() * kSkipBelow < new_data.size()) {
+			release(copies);
+			return finalize(std::move(*c0));
+		}
+		best = std::move(*c0);
+	}
+
 	// Between files that are not executables of one format, the executables inside them are paired and each pair
 	// predicted with its own map.
 	std::vector<Pairing> pairs;
@@ -786,23 +799,11 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		pairs = pair_elements(old_data, new_data, copies, workers);
 	}
 	const bool listed = !same_format;
-	const bool aware = same_format || !pairs.empty();
-
-	std::optional<std::vector<std::byte>> best;
-	if (c0_raw < new_data.size() / kFastCompressRawRatio) {
-		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(copies.capacity() * sizeof(Copy));
-		if (!c0) {
-			return c0;
-		}
-		if (!aware || c0->size() * kSkipBelow < new_data.size()) {
-			release(copies);
-			return finalize(std::move(*c0));
-		}
-		best = std::move(*c0);
-	}
-
-	if (!aware) {
+	if (!same_format && pairs.empty()) {
 		release(copies);
+		if (best) {
+			return finalize(std::move(*best));
+		}
 		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
 		return c0 ? finalize(std::move(*c0)) : c0;
 	}
@@ -1110,7 +1111,19 @@ std::optional<std::expected<std::vector<std::byte>, Error>>
 transformed_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data, const DiffOptions &options)
 {
 	constexpr std::uint64_t kMaxPlain = std::uint64_t{1} << 30;
-	Workers workers(thread_count(options.threads));
+	// Starting the threads costs more than scanning a smaller file for streams on this one.
+	constexpr std::uint64_t kScanAlone = std::uint64_t{16} << 20;
+	std::optional<Workers> pool;
+	if (new_data.size() > kScanAlone) {
+		pool.emplace(thread_count(options.threads));
+	}
+	if (stream_starts(new_data, pool ? &*pool : nullptr).empty()) {
+		return std::nullopt;
+	}
+	if (!pool) {
+		pool.emplace(thread_count(options.threads));
+	}
+	Workers &workers = *pool;
 	std::vector<FoundStream> news = find_streams(new_data, kMaxPlain, &workers);
 	if (news.empty()) {
 		return std::nullopt;
@@ -1265,7 +1278,10 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 			return fast_patch(old_data, new_data, chosen, layout);
 		}
 		std::expected<std::vector<std::byte>, Error> plain = best_patch(old_data, new_data, chosen, layout);
-		if (!plain || !chosen.transform_streams || layout.bounded) {
+		// As for executables, a general patch under a thousandth of new leaves too little to gain.
+		constexpr std::uint64_t kSkipBelow = 1000;
+		if (!plain || !chosen.transform_streams || layout.bounded ||
+		    plain->size() * kSkipBelow < new_data.size()) {
 			return plain;
 		}
 		std::optional<std::expected<std::vector<std::byte>, Error>> transformed =

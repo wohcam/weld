@@ -298,7 +298,7 @@ std::uint64_t executable_extent(std::span<const std::byte> data) noexcept
 
 std::vector<Element> find_elements(std::span<const std::byte> data, Workers *workers)
 {
-	constexpr std::uint64_t kPiece = std::uint64_t{4} << 20;
+	constexpr std::uint64_t kPiece = std::uint64_t{256} << 10;
 	const std::uint64_t pieces =
 		workers == nullptr || workers->count() < 2
 			? 1

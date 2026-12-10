@@ -80,6 +80,9 @@ struct FoundStream {
 	deflate::Stream stream;
 };
 
+// Where the DEFLATE stream of each zip or gzip member header inside data would start, in order.
+std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Workers *workers = nullptr);
+
 // The streams of the zip and gzip members inside data, in order, none inside another, each of at most max_plain
 // bytes.
 std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain,

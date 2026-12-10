@@ -334,18 +334,51 @@ bool contract(std::span<const std::byte> new_plain, const TransformPlan &plan, s
 	return true;
 }
 
+std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Workers *workers)
+{
+	constexpr std::uint64_t kPiece = std::uint64_t{1} << 20;
+	const std::uint64_t pieces =
+		workers == nullptr || workers->count() < 2
+			? 1
+			: std::clamp<std::uint64_t>(data.size() / kPiece, 1, std::uint64_t{4} * workers->count());
+	std::vector<std::vector<std::uint64_t>> found(static_cast<std::size_t>(pieces));
+	const auto scan = [&](std::size_t p) {
+		const std::uint64_t begin = p * data.size() / pieces;
+		const std::uint64_t end = (p + 1) * data.size() / pieces;
+		// Each member header starts with one of these bytes.
+		for (const int first : {0x50, 0x1F}) {
+			const auto *at = data.data() + static_cast<std::size_t>(begin);
+			const auto *stop = data.data() + static_cast<std::size_t>(end);
+			while (at < stop) {
+				const void *hit = std::memchr(at, first, static_cast<std::size_t>(stop - at));
+				if (hit == nullptr) {
+					break;
+				}
+				at = static_cast<const std::byte *>(hit);
+				if (const std::optional<std::uint64_t> start =
+					    stream_start(data, static_cast<std::uint64_t>(at - data.data()))) {
+					found[p].push_back(*start);
+				}
+				++at;
+			}
+		}
+		std::ranges::sort(found[p]);
+	};
+	if (pieces == 1) {
+		scan(0);
+	} else {
+		workers->run(static_cast<std::size_t>(pieces), scan);
+	}
+	std::vector<std::uint64_t> starts;
+	for (const std::vector<std::uint64_t> &part : found) {
+		starts.insert(starts.end(), part.begin(), part.end());
+	}
+	return starts;
+}
+
 std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain, Workers *workers)
 {
-	std::vector<std::uint64_t> starts;
-	for (std::uint64_t at = 0; at + 4 <= data.size(); ++at) {
-		const auto b = data[static_cast<std::size_t>(at)];
-		if (b != std::byte{0x50} && b != std::byte{0x1F}) {
-			continue;
-		}
-		if (const std::optional<std::uint64_t> start = stream_start(data, at)) {
-			starts.push_back(*start);
-		}
-	}
+	const std::vector<std::uint64_t> starts = stream_starts(data, workers);
 	std::vector<std::optional<deflate::Stream>> parsed(starts.size());
 	const auto parse_one = [&](std::size_t i) {
 		parsed[i] = deflate::parse(data.subspan(static_cast<std::size_t>(starts[i])), max_plain);
