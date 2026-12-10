@@ -34,9 +34,9 @@ WELD_EXPORT enum class Codec : std::uint8_t { kRaw, kZstd, kLzma2, kLz4 };
 WELD_EXPORT enum class Profile : std::uint8_t { kFast, kBalanced, kMax };
 
 // What an executable-aware patch reads old as, and the instruction set of the code it reads.
-WELD_EXPORT enum class ExecutableFormat : std::uint8_t { kNone, kPe, kElf, kMachO };
+WELD_EXPORT enum class ExecutableFormat : std::uint8_t { kNone, kPe, kElf, kMachO, kWasm };
 // kArm is ARM code read as Thumb-2.
-WELD_EXPORT enum class InstructionSet : std::uint8_t { kNone, kX64, kArm64, kX86, kArm, kRiscV64 };
+WELD_EXPORT enum class InstructionSet : std::uint8_t { kNone, kX64, kArm64, kX86, kArm, kRiscV64, kWasm };
 
 WELD_EXPORT struct PatchInfo {
 	std::uint32_t version = 0;

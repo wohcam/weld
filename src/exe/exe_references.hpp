@@ -45,6 +45,10 @@ enum class Kind : std::uint8_t {
 	// that makes a code address the GOT's, anchored at that address.
 	kGotOff,
 	kGotPc,
+	// A LEB128 number of a WebAssembly module, unsigned or signed: an index or a memory address in the low bits bits,
+	// 8 per byte of the number, of a word of 4 or 8 bytes whose other bytes are not part of the field.
+	kLeb,
+	kSleb,
 	// ARM64 instructions, whose immediate holds the target: B and BL; B.cond, CBZ, CBNZ and LDR (literal); TBZ and
 	// TBNZ; ADR; ADRP; and the ADD (immediate) and the load or store (unsigned offset) that take the low 12 bits of
 	// the target from an ADRP.
@@ -68,10 +72,11 @@ enum class Kind : std::uint8_t {
 	kRvLowS,
 };
 
-inline constexpr std::array<std::string_view, 33> kKindNames = {
-	"rel32",  "rip32",   "abs32",    "abs64",  "pdata",   "unwind", "rela",  "ehhdr", "ehframe", "data64", "data32",
-	"symbol", "chained", "unwind24", "prel31", "literal", "gotoff", "gotpc", "b26",   "b19",     "b14",    "adr",
-	"adrp",   "add12",   "ldst12",   "t24",    "blx",     "t20",    "jal",   "bcc",   "auipc",   "lo12i",  "lo12s"};
+inline constexpr std::array<std::string_view, 35> kKindNames = {
+	"rel32",  "rip32",  "abs32",  "abs64",   "pdata",    "unwind", "rela",    "ehhdr",  "ehframe",
+	"data64", "data32", "symbol", "chained", "unwind24", "prel31", "literal", "gotoff", "gotpc",
+	"leb",    "sleb",   "b26",    "b19",     "b14",      "adr",    "adrp",    "add12",  "ldst12",
+	"t24",    "blx",    "t20",    "jal",     "bcc",      "auipc",  "lo12i",   "lo12s"};
 
 // Whether a field is an instruction, whose value is the whole instruction: of ARM64, Thumb-2 or RISC-V.
 constexpr bool is_instruction(Kind kind) noexcept
@@ -92,6 +97,20 @@ constexpr bool is_thumb(Kind kind) noexcept
 constexpr bool is_riscv(Kind kind) noexcept
 {
 	return kind >= Kind::kRvJal;
+}
+
+constexpr bool is_leb(Kind kind) noexcept
+{
+	return kind == Kind::kLeb || kind == Kind::kSleb;
+}
+
+// Index i of an index space s of a WebAssembly module is the target (s << kSpaceShift) + i.
+inline constexpr unsigned kSpaceShift = 40;
+
+// The bytes of old a field holds: for a LEB128 number its own, which may be fewer than its word's.
+constexpr unsigned field_bytes(Kind kind, unsigned width, unsigned bits) noexcept
+{
+	return is_leb(kind) ? bits / 8 : width;
 }
 
 // A field whose value is sign * (target - anchor), little-endian, width bytes at location, modulo 2^64. The anchor

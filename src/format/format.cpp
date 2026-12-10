@@ -360,7 +360,7 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
 						  "the map has more blocks than bytes allow"));
 	}
-	if (exe.overlay_fields > header.old_size / 4) {
+	if (exe.overlay_fields > header.old_size) {
 		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
 						  "the patch states more changed fields than the old file can hold"));
 	}
@@ -425,6 +425,9 @@ PatchInfo patch_info(const Header &header) noexcept
 		case Container::kMachO:
 			info.executable_format = ExecutableFormat::kMachO;
 			break;
+		case Container::kWasm:
+			info.executable_format = ExecutableFormat::kWasm;
+			break;
 		}
 		switch (traits.isa) {
 		case Isa::kX64:
@@ -441,6 +444,9 @@ PatchInfo patch_info(const Header &header) noexcept
 			break;
 		case Isa::kRiscV64:
 			info.instruction_set = InstructionSet::kRiscV64;
+			break;
+		case Isa::kWasm:
+			info.instruction_set = InstructionSet::kWasm;
 			break;
 		}
 		info.map_blocks = header.exe.map_blocks;

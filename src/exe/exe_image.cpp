@@ -1,5 +1,9 @@
 #include "exe/exe_image.hpp"
 
+#include "exe/exe_references.hpp"
+#include "exe/leb.hpp"
+#include "exe/wasm.hpp"
+
 #if !WELD_IMPORT_STD
 #include <algorithm>
 #include <array>
@@ -12,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 #endif
 
@@ -754,6 +759,220 @@ std::expected<Image, ImageError> parse_universal(ExeFile &file, TableBudget &bud
 	return std::unexpected(ImageError::kUnknownFormat);
 }
 
+constexpr std::uint32_t kWasmMagic = 0x6D736100;
+constexpr std::uint32_t kWasmName = 0x656D616E;
+constexpr std::uint64_t kWasmPage = 65536;
+
+// A WebAssembly module of version 1. Its sections must lie inside the file, and the sections whose entries give the
+// sizes of the index spaces and the addresses of its data must read to their ends.
+std::expected<Image, ImageError> parse_wasm(ExeFile &file)
+{
+	if (!file.fits(0, 8) || file.le(4, 4) != 1) {
+		return std::unexpected(ImageError::kUnknownFormat);
+	}
+	Image image;
+	image.format = ExeFormat::kWasm;
+	WasmModule &m = image.wasm;
+	const std::uint64_t size = file.size();
+	std::uint64_t p = 8;
+	std::uint64_t end = size;
+	bool ok = true;
+	const auto u = [&](unsigned most) -> std::uint64_t {
+		const std::optional<leb::Number> n = ok ? leb::read_unsigned(file, p, end, most) : std::nullopt;
+		if (!n) {
+			ok = false;
+			return 0;
+		}
+		p += n->bytes;
+		return n->value;
+	};
+	const auto s = [&](unsigned most) -> std::uint64_t {
+		const std::optional<leb::Number> n = ok ? leb::read_signed(file, p, end, most) : std::nullopt;
+		if (!n) {
+			ok = false;
+			return 0;
+		}
+		p += n->bytes;
+		return n->value;
+	};
+	const auto byte = [&]() -> unsigned {
+		if (!ok || p == end) {
+			ok = false;
+			return 0;
+		}
+		return std::to_integer<unsigned>(file.at(p++));
+	};
+	const auto skip = [&](std::uint64_t bytes) {
+		if (!ok || end - p < bytes) {
+			ok = false;
+			return;
+		}
+		p += bytes;
+	};
+	const auto value_type = [&] {
+		const unsigned b = byte();
+		if (b == 0x63 || b == 0x64) {
+			s(5);
+		}
+	};
+	// The minimum of a table's or memory's limits.
+	const auto limits = [&]() -> std::uint64_t {
+		const unsigned flags = byte();
+		if (flags > 7) {
+			ok = false;
+		}
+		const unsigned most = (flags & 4U) != 0 ? 10 : 5;
+		const std::uint64_t minimum = u(most);
+		if ((flags & 1U) != 0) {
+			u(most);
+		}
+		return minimum;
+	};
+	Range memories;
+	while (p < size) {
+		end = size;
+		const unsigned id = byte();
+		const std::uint64_t length = u(5);
+		if (!ok || length > size - p) {
+			return std::unexpected(ImageError::kOutsideFile);
+		}
+		const Range section{.offset = p, .size = length};
+		switch (id) {
+		case 0:
+			end = p + length;
+			if (u(5) == 4 && ok && end - p >= 4 && file.le(p, 4) == kWasmName) {
+				m.names = {.offset = p + 4, .size = end - p - 4};
+			}
+			ok = true;
+			break;
+		case 2:
+			m.imports = section;
+			break;
+		case 3:
+			m.functions = section;
+			break;
+		case 5:
+			memories = section;
+			break;
+		case 6:
+			m.globals = section;
+			break;
+		case 7:
+			m.exports = section;
+			break;
+		case 8:
+			m.start = section;
+			break;
+		case 9:
+			m.elements = section;
+			break;
+		case 10:
+			m.code = section;
+			break;
+		case 11:
+			m.data = section;
+			break;
+		default:
+			break;
+		}
+		p = section.offset + section.size;
+	}
+	std::optional<std::uint64_t> pages;
+	p = m.imports.offset;
+	end = m.imports.offset + m.imports.size;
+	for (std::uint64_t i = 0, n = m.imports.size != 0 ? u(5) : 0; i < n && ok; ++i) {
+		skip(u(5));
+		skip(u(5));
+		switch (byte()) {
+		case 0:
+			u(5);
+			++m.function_count;
+			break;
+		case 1:
+			value_type();
+			limits();
+			break;
+		case 2:
+			if (const std::uint64_t minimum = limits(); !pages) {
+				pages = minimum;
+			}
+			break;
+		case 3:
+			value_type();
+			byte();
+			++m.global_count;
+			break;
+		case 4:
+			byte();
+			u(5);
+			break;
+		default:
+			ok = false;
+			break;
+		}
+	}
+	const std::array<std::pair<Range, std::uint64_t *>, 2> spaces = {
+		{{m.functions, &m.function_count}, {m.globals, &m.global_count}}};
+	for (const auto &[section, count] : spaces) {
+		p = section.offset;
+		end = section.offset + section.size;
+		*count += section.size != 0 ? u(5) : 0;
+	}
+	p = memories.offset;
+	end = memories.offset + memories.size;
+	if (memories.size != 0 && u(5) != 0 && !pages) {
+		pages = limits();
+	}
+	// The addresses of the data that active segments of memory 0 place with an i32.const.
+	std::uint64_t lo = std::numeric_limits<std::uint64_t>::max();
+	std::uint64_t hi = 0;
+	p = m.data.offset;
+	end = m.data.offset + m.data.size;
+	for (std::uint64_t i = 0, n = m.data.size != 0 ? u(5) : 0; i < n && ok; ++i) {
+		const std::uint64_t flags = u(5);
+		std::optional<std::uint64_t> address;
+		if (flags == 0 || flags == 2) {
+			const std::uint64_t memory = flags == 2 ? u(5) : 0;
+			const std::uint64_t at = p;
+			if (ok) {
+				const std::optional<std::uint64_t> after =
+					wasm::instructions(file, p, end, true, [](auto, auto, auto, auto) {});
+				ok = after.has_value();
+				p = after.value_or(p);
+			}
+			const std::optional<leb::Number> value = ok && file.at(at) == std::byte{0x41}
+									 ? leb::read_signed(file, at + 1, p, 5)
+									 : std::nullopt;
+			if (memory == 0 && value && at + 2 + value->bytes == p && (value->value >> 31U) == 0) {
+				address = value->value;
+			}
+		} else if (flags != 1) {
+			ok = false;
+		}
+		const std::uint64_t length = u(5);
+		skip(length);
+		if (ok && address) {
+			lo = std::min(lo, *address);
+			hi = std::max(hi, *address + length);
+		}
+	}
+	if (!ok) {
+		return std::unexpected(ImageError::kUnknownFormat);
+	}
+	constexpr std::uint64_t kMemoryEnd = std::uint64_t{1} << kSpaceShift;
+	if (lo < hi) {
+		hi = std::max(hi, std::min(pages.value_or(0), kMemoryEnd / kWasmPage) * kWasmPage);
+		hi = std::min(hi, kMemoryEnd);
+		if (lo < hi) {
+			image.address_ranges.push_back({.offset = lo, .size = hi - lo});
+		}
+	}
+	image.address_ranges.push_back({.offset = wasm::base(wasm::Space::kFunction), .size = m.function_count});
+	image.address_ranges.push_back({.offset = wasm::base(wasm::Space::kType), .size = std::uint64_t{1} << 32});
+	image.address_ranges.push_back({.offset = wasm::base(wasm::Space::kGlobal), .size = m.global_count});
+	return image;
+}
+
 } // namespace
 
 FileView ExeFile::view(std::uint64_t offset, std::uint64_t most) noexcept
@@ -821,6 +1040,8 @@ std::expected<Image, ImageError> parse_image(ExeFile &file, TableBudget &budget)
 		image = parse_macho(file, budget, {0, file.size()});
 	} else if (file.fits(0, 8) && file.le(0, 4) == kUniversalMagic) {
 		image = parse_universal(file, budget);
+	} else if (file.fits(0, 4) && file.le(0, 4) == kWasmMagic) {
+		image = parse_wasm(file);
 	} else {
 		image = parse_elf(file, budget);
 	}

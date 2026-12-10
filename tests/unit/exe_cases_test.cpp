@@ -60,20 +60,25 @@ std::vector<Case> cases()
 			      {"arm-elf-pie", ".elf"},
 			      {"arm-elf-exec", ".elf"},
 			      {"riscv64-elf-pie", ".elf"},
-			      {"riscv64-elf-exec", ".elf"}};
+			      {"riscv64-elf-exec", ".elf"},
+			      {"wasm", ".wasm"},
+			      {"wasm-padded", ".wasm"}};
 	std::vector<Case> out;
 	for (const auto &[kind, suffix] : kinds) {
 		// The ARM64 programs, the x86 PE file and the fixed-address ARM file are small enough that their general
-		// patch codes inserted functions as well.
+		// patch codes inserted functions as well, and the WebAssembly ones a function placed first, which adds 1 to
+		// every function index.
 		const std::string_view k = kind;
-		const bool small = k.starts_with("arm64") || k == "universal" || k == "x86-pe" || k == "arm-elf-exec";
+		const bool wasm = k.starts_with("wasm");
+		const bool small = k.starts_with("arm64") || k == "universal" || k == "x86-pe" || k == "arm-elf-exec" ||
+				   wasm;
 		for (const char *edit : {"shifted", "inserted", "removed", "edited", "moved", "mixed"}) {
 			const std::string_view name = edit;
-			out.push_back(
-				{.name = std::string(kind) + "-" + edit,
-				 .old_file = std::string(kind) + "-base" + suffix,
-				 .new_file = std::string(kind) + "-" + edit + suffix,
-				 .aware = name == "shifted" || (name == "inserted" && !small) || name == "edited"});
+			out.push_back({.name = std::string(kind) + "-" + edit,
+				       .old_file = std::string(kind) + "-base" + suffix,
+				       .new_file = std::string(kind) + "-" + edit + suffix,
+				       .aware = (name == "shifted" && !wasm) || (name == "inserted" && !small) ||
+						name == "edited"});
 		}
 	}
 	out.push_back({.name = "elf-pie-separate-code",

@@ -3,8 +3,10 @@
 #include "core/parallel.hpp"
 #include "exe/arm64.hpp"
 #include "exe/exe_image.hpp"
+#include "exe/leb.hpp"
 #include "exe/riscv.hpp"
 #include "exe/thumb.hpp"
+#include "exe/wasm.hpp"
 #include "exe/x86_decode.hpp"
 
 #if !WELD_IMPORT_STD
@@ -1244,7 +1246,60 @@ public:
 		}
 	}
 
+	// A WebAssembly module: the indexes in its sections, function bodies and names, and the memory addresses in its
+	// expressions and data. Returns false when the lists of bodies and segments need more than the budget.
+	bool wasm_module()
+	{
+		std::vector<Range> bodies;
+		std::vector<Segment> segments;
+		{
+			Batch out(found_);
+			TakenSlice taken(taken_, false);
+			const bool listed = wasm_sections(out, taken, bodies, segments);
+			out.flush();
+			if (!listed || file_.failed()) {
+				return false;
+			}
+		}
+		// A body's fields are words that may reach up to 7 bytes past its end.
+		each(
+			bodies.size(), [&](std::size_t i) { return bodies[i].offset; },
+			[&](std::size_t i) { return std::min(size_, bodies[i].offset + bodies[i].size + 7); },
+			[](std::size_t, const FileView &) { return true; },
+			[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
+				wasm_body(src, bodies[i], out, taken);
+			});
+		if (file_.failed()) {
+			return false;
+		}
+		each(
+			segments.size(), [&](std::size_t i) { return segments[i].offset; },
+			[&](std::size_t i) { return segments[i].offset + segments[i].size; },
+			[](std::size_t, const FileView &) { return true; },
+			[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
+				const Segment &g = segments[i];
+				for (std::uint64_t k = (4 - (g.address & 3U)) & 3U; k + 4 <= g.size; k += 4) {
+					absolute(src, out, taken, g.offset + k, 4, Kind::kData32, 0);
+				}
+			});
+		if (file_.failed()) {
+			return false;
+		}
+		Batch out(found_);
+		TakenSlice taken(taken_, false);
+		wasm_names(out, taken);
+		out.flush();
+		return !file_.failed();
+	}
+
 private:
+	// The bytes of an active data segment of memory 0 and the memory address it places them at.
+	struct Segment {
+		std::uint64_t offset = 0;
+		std::uint64_t size = 0;
+		std::uint64_t address = 0;
+	};
+
 	struct Cie {
 		std::uint64_t offset = 0;
 		std::uint8_t fde = 0;
@@ -2159,6 +2214,319 @@ private:
 		}
 	}
 
+	// The LEB128 number n at location, of at most 8 bytes, as an index of space or a memory address: a field when it
+	// is a target, in a word of 4 bytes, or 8 for a number of more than 4, that lies inside the file.
+	template<class Src>
+	void leb_field(Src &src, Batch &out, TakenSlice &taken, wasm::Space space, std::uint64_t location,
+		       const leb::Number &n, bool is_signed)
+	{
+		const unsigned width = n.bytes <= 4 ? 4 : 8;
+		if (n.bytes > 8 || (n.value >> kSpaceShift) != 0 || !fits(location, width)) {
+			return;
+		}
+		const std::uint64_t bias = wasm::base(space);
+		const std::uint64_t target = bias + n.value;
+		if (!is_target(image_, target) || !taken.claim(location, n.bytes)) {
+			return;
+		}
+		out.add({.location = location,
+			 .target = target,
+			 .bias = bias,
+			 .value = src.le(location, width),
+			 .width = static_cast<std::uint8_t>(width),
+			 .kind = is_signed ? Kind::kSleb : Kind::kLeb,
+			 .bits = static_cast<std::uint8_t>(8 * n.bytes)});
+	}
+
+	// The sections of a WebAssembly module other than its code and names, read on this thread, and the lists of its
+	// function bodies and of the active segments of memory 0 placed by an i32.const. A section's reading ends where
+	// it stops making sense.
+	bool wasm_sections(Batch &out, TakenSlice &taken, std::vector<Range> &bodies, std::vector<Segment> &segments)
+	{
+		const WasmModule &m = image_.wasm;
+		std::uint64_t p = 0;
+		std::uint64_t end = 0;
+		bool ok = true;
+		const auto field = [&](wasm::Space space, std::uint64_t at, const leb::Number &n, bool is_signed) {
+			leb_field(file_, out, taken, space, at, n, is_signed);
+		};
+		const auto u = [&](unsigned most) -> std::uint64_t {
+			const std::optional<leb::Number> n = ok ? leb::read_unsigned(file_, p, end, most)
+								: std::nullopt;
+			if (!n) {
+				ok = false;
+				return 0;
+			}
+			p += n->bytes;
+			return n->value;
+		};
+		const auto byte = [&]() -> unsigned {
+			if (!ok || p == end) {
+				ok = false;
+				return 0;
+			}
+			return std::to_integer<unsigned>(file_.at(p++));
+		};
+		const auto skip = [&](std::uint64_t bytes) {
+			if (!ok || end - p < bytes) {
+				ok = false;
+				return;
+			}
+			p += bytes;
+		};
+		const auto index = [&](wasm::Space space) {
+			const std::uint64_t at = p;
+			const std::optional<leb::Number> n = ok ? leb::read_unsigned(file_, p, end, 5) : std::nullopt;
+			if (!n) {
+				ok = false;
+				return;
+			}
+			p += n->bytes;
+			field(space, at, *n, false);
+		};
+		const auto value_type = [&] {
+			const unsigned b = byte();
+			if ((b == 0x63 || b == 0x64) && ok) {
+				const std::optional<leb::Number> heap = leb::read_signed(file_, p, end, 5);
+				ok = heap.has_value();
+				p += heap ? heap->bytes : 0;
+			}
+		};
+		const auto limits = [&] {
+			const unsigned flags = byte();
+			const unsigned most = (flags & 4U) != 0 ? 10 : 5;
+			u(most);
+			if ((flags & 1U) != 0) {
+				u(most);
+			}
+		};
+		const auto expression = [&] {
+			if (ok) {
+				const std::optional<std::uint64_t> after =
+					wasm::instructions(file_, p, end, true, field);
+				ok = after.has_value();
+				p = after.value_or(p);
+			}
+		};
+		// The number of entries of a section.
+		const auto open = [&](Range section) -> std::uint64_t {
+			p = section.offset;
+			end = section.offset + section.size;
+			ok = section.size != 0;
+			return u(5);
+		};
+		for (std::uint64_t i = 0, n = open(m.imports); i < n && ok; ++i) {
+			skip(u(5));
+			skip(u(5));
+			switch (byte()) {
+			case 0:
+				index(wasm::Space::kType);
+				break;
+			case 1:
+				value_type();
+				limits();
+				break;
+			case 2:
+				limits();
+				break;
+			case 3:
+				value_type();
+				byte();
+				break;
+			case 4:
+				byte();
+				u(5);
+				break;
+			default:
+				ok = false;
+				break;
+			}
+		}
+		for (std::uint64_t i = 0, n = open(m.functions); i < n && ok; ++i) {
+			index(wasm::Space::kType);
+		}
+		for (std::uint64_t i = 0, n = open(m.globals); i < n && ok; ++i) {
+			value_type();
+			byte();
+			expression();
+		}
+		for (std::uint64_t i = 0, n = open(m.exports); i < n && ok; ++i) {
+			skip(u(5));
+			const unsigned kind = byte();
+			if (kind == 0) {
+				index(wasm::Space::kFunction);
+			} else if (kind == 3) {
+				index(wasm::Space::kGlobal);
+			} else {
+				u(5);
+			}
+		}
+		p = m.start.offset;
+		end = m.start.offset + m.start.size;
+		ok = m.start.size != 0;
+		index(wasm::Space::kFunction);
+		for (std::uint64_t i = 0, n = open(m.elements); i < n && ok; ++i) {
+			const std::uint64_t flags = u(5);
+			if (flags > 7) {
+				break;
+			}
+			if (flags == 2 || flags == 6) {
+				u(5);
+			}
+			if ((flags & 1U) == 0) {
+				expression();
+			}
+			if (flags == 1 || flags == 2 || flags == 3) {
+				byte();
+			} else if (flags >= 5) {
+				value_type();
+			}
+			for (std::uint64_t k = 0, count = u(5); k < count && ok; ++k) {
+				if (flags < 4) {
+					index(wasm::Space::kFunction);
+				} else {
+					expression();
+				}
+			}
+		}
+		for (std::uint64_t i = 0, n = open(m.code); i < n && ok; ++i) {
+			const std::uint64_t size = u(5);
+			if (!ok || size > end - p) {
+				break;
+			}
+			if (!budget_.take(1, TableBudget::kRange)) {
+				return false;
+			}
+			bodies.push_back({.offset = p, .size = size});
+			p += size;
+		}
+		for (std::uint64_t i = 0, n = open(m.data); i < n && ok; ++i) {
+			const std::uint64_t flags = u(5);
+			std::optional<std::uint64_t> address;
+			if (flags == 0 || flags == 2) {
+				const std::uint64_t memory = flags == 2 ? u(5) : 0;
+				const std::uint64_t at = p;
+				expression();
+				const std::optional<leb::Number> value = ok && file_.at(at) == std::byte{0x41}
+										 ? leb::read_signed(file_, at + 1, p, 5)
+										 : std::nullopt;
+				if (memory == 0 && value && at + 2 + value->bytes == p && (value->value >> 31U) == 0) {
+					address = value->value;
+				}
+			} else if (flags != 1) {
+				break;
+			}
+			const std::uint64_t length = u(5);
+			if (ok && address && length > 0) {
+				if (!budget_.take(1, TableBudget::kRange + TableBudget::kEntry)) {
+					return false;
+				}
+				segments.push_back(
+					{.offset = p, .size = std::min(length, end - p), .address = *address});
+			}
+			skip(length);
+		}
+		return true;
+	}
+
+	// The locals and instructions of a function body.
+	template<class Src> void wasm_body(Src &src, Range body, Batch &out, TakenSlice &taken)
+	{
+		std::uint64_t p = body.offset;
+		const std::uint64_t end = body.offset + body.size;
+		const std::optional<leb::Number> groups = leb::read_unsigned(src, p, end, 5);
+		if (!groups) {
+			return;
+		}
+		p += groups->bytes;
+		for (std::uint64_t i = 0; i < groups->value; ++i) {
+			const std::optional<leb::Number> count = leb::read_unsigned(src, p, end, 5);
+			if (!count || end - p == count->bytes) {
+				return;
+			}
+			p += count->bytes;
+			const auto type = std::to_integer<unsigned>(src.at(p++));
+			if (type == 0x63 || type == 0x64) {
+				const std::optional<leb::Number> heap = leb::read_signed(src, p, end, 5);
+				if (!heap) {
+					return;
+				}
+				p += heap->bytes;
+			}
+		}
+		wasm::instructions(src, p, end, false,
+				   [&](wasm::Space space, std::uint64_t at, const leb::Number &n, bool is_signed) {
+					   leb_field(src, out, taken, space, at, n, is_signed);
+				   });
+	}
+
+	// The name section's function, type and global names, and the functions of its local and label names.
+	void wasm_names(Batch &out, TakenSlice &taken)
+	{
+		const Range names = image_.wasm.names;
+		std::uint64_t p = names.offset;
+		const std::uint64_t names_end = names.offset + names.size;
+		std::uint64_t end = names_end;
+		bool ok = true;
+		const auto u = [&]() -> std::uint64_t {
+			const std::optional<leb::Number> n = ok ? leb::read_unsigned(file_, p, end, 5) : std::nullopt;
+			if (!n) {
+				ok = false;
+				return 0;
+			}
+			p += n->bytes;
+			return n->value;
+		};
+		const auto name = [&] {
+			const std::uint64_t length = u();
+			if (!ok || end - p < length) {
+				ok = false;
+				return;
+			}
+			p += length;
+		};
+		const auto index = [&](wasm::Space space) {
+			const std::uint64_t at = p;
+			const std::optional<leb::Number> n = ok ? leb::read_unsigned(file_, p, end, 5) : std::nullopt;
+			if (!n) {
+				ok = false;
+				return;
+			}
+			p += n->bytes;
+			leb_field(file_, out, taken, space, at, *n, false);
+		};
+		while (p < names_end) {
+			end = names_end;
+			ok = true;
+			const auto id = std::to_integer<unsigned>(file_.at(p++));
+			const std::uint64_t size = u();
+			if (!ok || size > end - p) {
+				return;
+			}
+			const std::uint64_t next = p + size;
+			end = next;
+			if (id == 1 || id == 4 || id == 7) {
+				wasm::Space space = wasm::Space::kFunction;
+				if (id != 1) {
+					space = id == 4 ? wasm::Space::kType : wasm::Space::kGlobal;
+				}
+				for (std::uint64_t i = 0, n = u(); i < n && ok; ++i) {
+					index(space);
+					name();
+				}
+			} else if (id == 2 || id == 3) {
+				for (std::uint64_t i = 0, n = u(); i < n && ok; ++i) {
+					index(wasm::Space::kFunction);
+					for (std::uint64_t k = 0, count = u(); k < count && ok; ++k) {
+						u();
+						name();
+					}
+				}
+			}
+			p = next;
+		}
+	}
+
 	Cie cie(std::uint64_t o, std::uint64_t body, std::uint64_t next) noexcept
 	{
 		Cie c{.offset = o};
@@ -2236,6 +2604,8 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 		finder.elf_tables();
 		finder.arm_exidx();
 		break;
+	case Container::kWasm:
+		return finder.wasm_module();
 	}
 	switch (isa_of(image.format)) {
 	case Isa::kX64:
@@ -2266,6 +2636,8 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 		if (!finder.code_arm64()) {
 			return false;
 		}
+		break;
+	case Isa::kWasm:
 		break;
 	}
 	if (image.fixed_address) {

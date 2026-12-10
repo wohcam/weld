@@ -1,11 +1,13 @@
 """Builds the executables in exe/: one small C program as a PE32+ file, an ELF64 PIE, a fixed-address ELF64 file and
 a Mach-O file for x86-64 and for ARM64, an ARM64 Mach-O file with chained fixups, a Universal file of both Mach-O
 files, a PE32 file, an ELF32 PIE and a fixed-address ELF32 file for x86, an ELF32 PIE and a fixed-address ELF32 file
-of Thumb-2 code for ARM, and an ELF64 PIE and a fixed-address ELF64 file for RISC-V 64, each with edited versions, for
-the round-trip tests of executable-aware patches.
+of Thumb-2 code for ARM, an ELF64 PIE and a fixed-address ELF64 file for RISC-V 64, and a WebAssembly module with
+its LEB128 numbers as short as they go and one with them padded to 5 bytes, each with edited versions, for the
+round-trip tests of executable-aware patches.
 
-usage: make_exe_cases.py <clang>
-clang must have lld beside it (Visual Studio's or LLVM's). Run with Python 3.12 or newer.
+usage: make_exe_cases.py <clang> [kind...]
+clang must have lld beside it (Visual Studio's or LLVM's). Run with Python 3.12 or newer. With kinds, only those are
+built (for example wasm wasm-padded).
 
 Each program has calls between functions, a switch per function, RIP-relative data, a function pointer table, a
 string pointer table and unwind data. A function's body depends only on its id, so each edit leaves the rest of the
@@ -74,6 +76,11 @@ def program(ids, edited=(), pad=0, extra=0):
 def build(clang, source, kind, path, work):
     c = work / (path.name + ".c")
     c.write_text(source)
+    if kind.startswith("wasm"):
+        short = ["-Wl,--compress-relocations,--strip-debug"] if kind == "wasm" else []
+        subprocess.run([clang, "--target=wasm32-unknown-unknown", "-O2", "-ffreestanding", "-fno-builtin", "-w",
+                        "-nostdlib", "-Wl,--no-entry,--export=start", *short, "-o", path, c], check=True)
+        return
     common = ["-O2", "-fno-stack-protector", "-ffreestanding", "-fno-builtin", "-funwind-tables", "-w", "-fuse-ld=lld",
               "-nostdlib"]
     isa, _, rest = kind.partition("-")
@@ -116,7 +123,7 @@ def universal(slices, path):
 
 
 def main():
-    clang = sys.argv[1]
+    clang, only = sys.argv[1], set(sys.argv[2:])
     base = list(range(FUNCTIONS))
     middle = base[14:16]
     edits = {
@@ -135,9 +142,14 @@ def main():
                              ("arm64-elf-pie", ".elf"), ("arm64-elf-exec", ".elf"), ("macho", ".macho"),
                              ("arm64-macho", ".macho"), ("arm64-macho-chained", ".macho"), ("x86-pe", ".exe"),
                              ("x86-elf-pie", ".elf"), ("x86-elf-exec", ".elf"), ("arm-elf-pie", ".elf"),
-                             ("arm-elf-exec", ".elf"), ("riscv64-elf-pie", ".elf"), ("riscv64-elf-exec", ".elf")):
+                             ("arm-elf-exec", ".elf"), ("riscv64-elf-pie", ".elf"), ("riscv64-elf-exec", ".elf"),
+                             ("wasm", ".wasm"), ("wasm-padded", ".wasm")):
+            if only and kind not in only:
+                continue
             for name, edit in edits.items():
                 build(clang, program(**edit), kind, OUT / f"{kind}-{name}{suffix}", work)
+        if only:
+            return
         build(clang, program(ids=base), "elf-pie-separate", OUT / "elf-pie-separate-code.elf", work)
         for name in edits:
             universal([(0x01000007, OUT / f"macho-{name}.macho"), (0x0100000C, OUT / f"arm64-macho-{name}.macho")],

@@ -59,10 +59,10 @@ chunk_entry = control_length runs_length others_length literals_length chunk_has
 | `control_size` | uleb | No chunk has more `control` bytes than this |
 | `group_size` | uleb | No group's four streams hold more bytes than this together |
 | `exe_rules` | uleb | 1: the rules the new file is produced with (appendix "Executable rules 1") |
-| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file; 5: a 64-bit Mach-O ARM64 file; 6: a 64-bit Mach-O x86-64 file; 7: a PE32 x86 image; 8: an ELF32 x86 file; 9: an ELF32 ARM file, its code read as Thumb-2; 10: an ELF64 RISC-V 64 file |
+| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file; 5: a 64-bit Mach-O ARM64 file; 6: a 64-bit Mach-O x86-64 file; 7: a PE32 x86 image; 8: an ELF32 x86 file; 9: an ELF32 ARM file, its code read as Thumb-2; 10: an ELF64 RISC-V 64 file; 11: a WebAssembly module |
 | `map_size` | uleb | Bytes of `map` |
 | `map_blocks` | uleb | Blocks in `map`; at most `map_size / 2` |
-| `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size / 4` |
+| `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size` |
 | `table_entries` | uleb | 8-byte units of memory the rules hold for old's headers and tables, counted as the appendix says |
 | `map_codec`, `map_frame_size` | uleb, uleb | The codec and size of `map_frame`, as for a group's frame |
 | `group_count` | uleb | Groups the chunks fall into: from 1 to the number of chunks, or 0 when there are none |
@@ -237,13 +237,14 @@ the executable-aware patches. None of this is part of the format: an applier acc
 
 Rules 1 turn the old file and the map into old'. The differ and the applier must follow them to
 the byte: any change to them is a new value of `exe_rules`. Values in old are little-endian. A
-range is *inside the file* when every byte of it lies in old. Addresses are PE RVAs or ELF virtual
-addresses.
+range is *inside the file* when every byte of it lies in old. Addresses are PE RVAs, ELF virtual
+addresses, or WebAssembly memory addresses.
 
 ### Parsing
 
 Old is a PE file when its first two bytes are `4D 5A` (`MZ`), a Mach-O file when its first four
-bytes are `CF FA ED FE`, a Universal file when they are `CA FE BA BE`, and an ELF file otherwise. A
+bytes are `CF FA ED FE`, a Universal file when they are `CA FE BA BE`, a WebAssembly module when
+they are `00 61 73 6D`, and an ELF file otherwise. A
 Universal file's big-endian slice count (4 bytes at 4) is followed by 20-byte slice entries: cputype
 (4 bytes at 0), offset (at 8) and size (at 12). The rules read the first slice of cputype 0x0100000C
 whose entry and bytes lie inside the file, or with none the first such slice of cputype 0x01000007,
@@ -349,6 +350,32 @@ segment's format; a `next` of 0 ends the chain, and otherwise the position moves
 read and every pointer read counts, and the walk of all the chains ends after as many of them as the
 file has whole 4-byte words.
 
+**WebAssembly.** The 4 bytes at 4 are 1 (`exe_format` 11). Sections follow from offset 8 to the
+end of the file: an id byte, a size and as many bytes, which lie inside the file. Numbers in a
+module are LEB128, as [the WebAssembly specification](https://webassembly.github.io/spec/core/binary/values.html)
+encodes them: unsigned ones (u) and signed ones (s) of at most 5 bytes, 10 where a value has 64
+bits, each ending at its first byte below 0x80; a number that does not end within its limit and
+the bytes being read stops that reading. Of each section id the last one is read: 2 (imports), 3
+(functions), 5 (memories), 6 (globals), 7 (exports), 8 (start), 9 (elements), 10 (code) and 11
+(data); and of the custom sections (id 0) whose name (a u size, then its bytes) is `name`, the
+last one's bytes after its name. Old is not read as WebAssembly unless these read to their ends:
+the imports, a count of entries of two names, a kind byte and its description (0: a u type index;
+1: a reference type and limits; 2: limits; 3: a value type and a byte; 4: a byte and a u type
+index); the first u of the function, global and memory sections; the memory section's first
+limits; and the data section's count of segments, each a u flag of 0, 1 or 2, for 2 a u memory
+index, for 0 and 2 an offset expression, then a u byte count and as many bytes. A value type is a
+byte, followed by an s heap type when it is 0x63 or 0x64; limits are a flag byte of at most 7, a
+minimum and, with flag bit 0, a maximum, u of at most 10 bytes with flag bit 2.
+
+The *function* space has as many indexes as the imports of kind 0 and the function section's
+count together, the *global* space the imports of kind 3 and the global section's count, and the
+*type* space 2^32. A data segment of memory 0 whose offset expression is `41` (i32.const), an s
+value `v` from 0 to 2^31 - 1, and `0B` is *placed* at memory address `v`. When some are, the memory
+*addresses* run from the lowest of them to the highest of each placed segment's address plus its
+byte count and the first memory's minimum, an imported one before a defined one, times 65536,
+below 2^40. The targets are the addresses and, for index `i` of the function, type and global
+spaces, `2^40 + i`, `2 * 2^40 + i` and `3 * 2^40 + i`.
+
 For every format the relocated places, which are offsets, are then sorted, and repeated ones
 dropped.
 
@@ -437,7 +464,46 @@ Mach-O:
    each two fields.
 5. `ehframe`, from `__eh_frame`, as ELF rule 1.
 
-All formats:
+WebAssembly, whose fields are numbers of `n` bytes, at most 8, at an offset `o`: unsigned (`leb`)
+or signed (`sleb`), as the instruction or entry has them. A field's value plus its space's base,
+0 for an address and as above for an index, must be a target, and the 4 bytes from `o`, or 8 when
+`n` is more than 4, must lie inside the file; its own bytes, the ones a field kept after it may not
+share, are the `n` bytes of the number. The sections are read in the order below; the reading of
+one stops where a number, a byte or a count of bytes it needs does not lie inside it.
+
+1. The type index (u) of each import of kind 0, as the parsing above reads them.
+2. Each type index (u) of the function section, as many as its count.
+3. Each global of the global section (a value type, a byte and an expression): the fields of its
+   expression.
+4. Each export (a name, a kind byte and a u index): the index, of a function for kind 0 and of a
+   global for kind 3.
+5. The function index (u) of the start section.
+6. Each element segment: a u flag above 7 ends the reading; flags 2 and 6 have a u table index;
+   flags 0, 2, 4 and 6 an offset expression, whose fields are read; flags 1, 2 and 3 a byte and 5,
+   6 and 7 a value type; then a u count and as many function indexes (u, flags 0 to 3) or
+   expressions (flags 4 to 7), whose fields are read.
+7. Each function body of the code section, a u byte count and as many bytes: a u count of
+   groups of locals, each a u count and a value type, then instructions to the body's end.
+8. Each data segment's offset expression, whose fields are read. Then in each placed segment, the
+   4 bytes of its data at each address that is a multiple of 4 and whose 4 bytes are in the
+   segment: a `data32` field, anchor 0, when their value is an address.
+9. The name section's subsections, each an id byte, a u size and as many bytes: for ids 1, 4 and
+   7, a u count of entries, each an index (u) of the function, type or global space and a name;
+   for ids 2 and 3, a u count of entries, each a function index (u), then a u count of pairs of a
+   u index and a name.
+
+Instructions are read as `src/exe/wasm.hpp` reads them, from the WebAssembly specification with the
+threads, exception handling, tail call, typed function reference, garbage collection, SIMD and
+relaxed SIMD extensions: an expression up to and with its first `0B`, a body to its end, either
+one stopping at a byte that does not begin an instruction it knows or whose immediates do not end
+in time. The fields among their immediates: the function index (u) of `call` (10),
+`return_call` (12) and `ref.func` (D2); the type index (u) of `call_indirect` (11),
+`return_call_indirect` (13), `call_ref` (14) and `return_call_ref` (15), and (s) of a block type
+that is not a value type; the global index (u) of `global.get` (23) and `global.set` (24); and
+addresses: the value (s) of `i32.const` (41) and `i64.const` (42), and the offset (u) of a memory
+access.
+
+All formats but WebAssembly:
 
 7. x86-64: `rel32`, `rip32` and `abs32`: each code section with bytes in the file is swept from its
    start. At each offset one instruction is decoded from at most 15 bytes, which stop at the
@@ -551,6 +617,10 @@ value when the value fits: from -2^31 to 2^31 - 1 for pc-relative and `ehhdr` fi
 takes the predicted value there when it is from 0 to 2^bits - 1, its other bits staying as they
 are, and otherwise keeps its bytes; the anchor of an `unwind24` field is `project` of its function.
 
+A WebAssembly field takes `project(target)` less its space's base as a number of its own `n`
+bytes, every byte but the last with bit 7 set, when it fits them: below `2^(7n)` for `leb`, from
+`-2^(7n - 1)` to `2^(7n - 1) - 1` for `sleb`; otherwise it keeps its bytes.
+
 An ARM `prel31` field takes its predicted value, a signed difference, in its low 31 bits when it
 is from -2^30 to 2^30 - 1, bit 31 staying as it is; a `literal` field's anchor is `project` of the
 ADD's address plus 4, its value signed. An x86 `gotoff` or `gotpc` field's anchor is `project` of its
@@ -600,4 +670,5 @@ CIE, 1 per FDE, and 1 per `pc_begin` read above whose own offset maps back to an
 before repeated starts and starts that map to no offset are dropped. A PE file whose base
 relocation directory is used adds 1 per relocated place after repeated ones are dropped, for the
 rebuilt table. A Mach-O file counts 5 per section header, 4 per segment, 1 per rebase of type 1 and 2
-per chained place, and for `__eh_frame` as ELF does.
+per chained place, and for `__eh_frame` as ELF does. A WebAssembly module counts 2 per function
+body of the code section and 3 per placed data segment of at least one byte.

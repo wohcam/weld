@@ -74,6 +74,22 @@ struct SectionIndex {
 	std::size_t count = 0;
 };
 
+// The sections of a WebAssembly module that the rules read, and the sizes of its function and global index spaces,
+// imports included.
+struct WasmModule {
+	Range imports;
+	Range functions;
+	Range globals;
+	Range exports;
+	Range start;
+	Range elements;
+	Range code;
+	Range data;
+	Range names;
+	std::uint64_t function_count = 0;
+	std::uint64_t global_count = 0;
+};
+
 // What the reference finder needs of an executable. Every file offset and size in it lies inside the file, so a
 // reader may use them without checking again.
 struct Image {
@@ -109,6 +125,7 @@ struct Image {
 	Range base_relocations;
 	Range eh_frame;
 	Range eh_frame_hdr;
+	WasmModule wasm;
 	SectionIndex by_offset;
 	SectionIndex by_address;
 };

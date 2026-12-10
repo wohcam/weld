@@ -342,7 +342,7 @@ TEST(ExeApply, HeaderValuesOutOfRangeAreInvalid)
 	header.exe.map_blocks = (header.exe.map_size / 2) + 1;
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kInvalidPatch);
 	header = original;
-	header.exe.overlay_fields = (header.old_size / 4) + 1;
+	header.exe.overlay_fields = header.old_size + 1;
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kInvalidPatch);
 	const Bytes encoded = weld::detail::encode_header(original);
 	for (std::size_t size = header_size(pair.patch) - 6; size < encoded.size(); ++size) {
@@ -417,7 +417,7 @@ TEST(ExeApply, AnotherValidMapFailsTheNewHash)
 {
 	const Pair pair = make_pair("pe/tables");
 	Header header = header_of(pair.patch);
-	header.exe.overlay_fields = header.old_size / 4;
+	header.exe.overlay_fields = header.old_size;
 	const Bytes roomy = with_header(pair.patch, header);
 	const std::array<std::pair<Bytes, std::uint64_t>, 4> maps = {{{map_bytes({0, 2}), 1},
 								      {map_bytes({kMax, 77}), 1},

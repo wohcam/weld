@@ -6,8 +6,10 @@
 #include "exe/arm64.hpp"
 #include "exe/exe_image.hpp"
 #include "exe/exe_references.hpp"
+#include "exe/leb.hpp"
 #include "exe/riscv.hpp"
 #include "exe/thumb.hpp"
+#include "exe/wasm.hpp"
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
@@ -153,11 +155,26 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 {
 	const Section *section = nullptr;
 	const bool pe = container_of(new_image.format) == Container::kPe;
+	const FileView view(new_file, 0);
 	for (const Copy &c : copies) {
 		auto r = std::ranges::lower_bound(old_refs, c.old_pos, {}, &Reference::location);
-		for (; r != old_refs.end() && r->location + r->width <= c.old_pos + c.length; ++r) {
+		for (; r != old_refs.end() && r->location < c.old_pos + c.length; ++r) {
+			const unsigned bytes = field_bytes(r->kind, r->width, r->bits);
+			if (bytes > c.old_pos + c.length - r->location) {
+				continue;
+			}
 			const std::uint64_t at = c.new_pos + (r->location - c.old_pos);
-			if (r->width > new_file.size() || at > new_file.size() - r->width) {
+			const unsigned read = is_leb(r->kind) ? bytes : r->width;
+			if (read > new_file.size() || at > new_file.size() - read) {
+				continue;
+			}
+			if (is_leb(r->kind)) {
+				const std::optional<leb::Number> n =
+					r->kind == Kind::kLeb ? leb::read_unsigned(view, at, new_file.size(), 10)
+							      : leb::read_signed(view, at, new_file.size(), 10);
+				if (n && (n->value >> kSpaceShift) == 0 && is_target(new_image, r->bias + n->value)) {
+					votes.push_back({.old_target = r->target, .new_target = r->bias + n->value});
+				}
 				continue;
 			}
 			if (is_instruction(r->kind)) {
@@ -219,6 +236,16 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 			}
 		}
 	}
+}
+
+// The first target of each index space after the lowest, in order.
+std::vector<std::uint64_t> space_starts(const Image &image)
+{
+	if (container_of(image.format) == Container::kWasm) {
+		return {wasm::base(wasm::Space::kFunction), wasm::base(wasm::Space::kType),
+			wasm::base(wasm::Space::kGlobal)};
+	}
+	return {};
 }
 
 } // namespace
@@ -323,9 +350,18 @@ std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> n
 		}
 		targets.push_back({.old_target = old_target, .new_target = best, .count = best_count});
 	}
+	const std::vector<std::uint64_t> starts = space_starts(new_image);
+	std::size_t next_start = 0;
 	std::vector<Block> out;
 	for (std::size_t run = 0; run < targets.size();) {
-		const std::uint64_t moved = targets[run].new_target - targets[run].old_target;
+		const std::uint64_t first = targets[run].old_target;
+		// An index space's targets before its first block move by 0, as its start does.
+		for (; next_start < starts.size() && starts[next_start] <= first; ++next_start) {
+			if (!out.empty() && shift(out.back()) != 0) {
+				out.push_back({.old_address = starts[next_start], .new_address = starts[next_start]});
+			}
+		}
+		const std::uint64_t moved = targets[run].new_target - first;
 		std::size_t end = run;
 		std::size_t count = 0;
 		while (end < targets.size() && targets[end].new_target - targets[end].old_target == moved) {
@@ -333,8 +369,12 @@ std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> n
 			++end;
 		}
 		if (count >= kMinBlockVotes && (out.empty() || shift(out.back()) != moved)) {
-			const std::uint64_t first = targets[run].old_target;
-			out.push_back({.old_address = first, .new_address = first + moved});
+			if (!out.empty() && out.back().old_address == first) {
+				out.pop_back();
+			}
+			if (out.empty() || shift(out.back()) != moved) {
+				out.push_back({.old_address = first, .new_address = first + moved});
+			}
 		}
 		run = end;
 	}
@@ -612,6 +652,20 @@ void rewrite_batch(const Image &old_image, std::span<const Block> map, const Map
 	const Section *section = nullptr;
 	std::size_t block = 0;
 	for (const Reference &r : batch) {
+		if (is_leb(r.kind)) {
+			const std::optional<std::uint64_t> number =
+				leb::encode(index.project(r.target) - r.bias, r.bits / 8U, r.kind == Kind::kSleb);
+			if (!number) {
+				continue;
+			}
+			const std::uint64_t mask = r.bits == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << r.bits) - 1;
+			const std::uint64_t value = (r.value & ~mask) | *number;
+			if (value != r.value) {
+				changed[count++] = {.place = (r.location << 1U) | (r.width == 8 ? 1U : 0U),
+						    .value = value};
+			}
+			continue;
+		}
 		if (is_instruction(r.kind)) {
 			std::uint64_t address = 0;
 			if (r.pc_relative) {
