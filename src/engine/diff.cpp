@@ -906,6 +906,11 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		if (!predicted) {
 			return std::unexpected(std::move(predicted.error()));
 		}
+		// A first candidate whose maps change no field reads old as it is: it would find the general patch's
+		// copies again and only add its maps, so it cannot win.
+		if (candidate == 0 && predicted->group.overlay_fields == 0) {
+			break;
+		}
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
