@@ -39,7 +39,9 @@ and in any order. The old file is read at offsets.
 patch  = header index map_frame? (control_frame runs_frame others_frame literals_frame)*
 header = magic version flags old_size new_size old_hash new_hash
          window_log chunk_size control_size group_size exe?
-exe    = exe_rules exe_format map_size map_blocks overlay_fields table_entries map_codec map_frame_size
+exe    = exe_rules (exe_format map_size map_blocks overlay_fields table_entries | element_count element{element_count})
+         map_codec map_frame_size
+element = offset_gap length exe_format map_size map_blocks overlay_fields table_entries
 index  = group_count group_entry{group_count} chunk_entry{chunk count}
 group_entry = chunks (codec frame_size){4}
 chunk_entry = control_length runs_length others_length literals_length chunk_hash?
@@ -49,7 +51,7 @@ chunk_entry = control_length runs_length others_length literals_length chunk_has
 |---|---|---|
 | `magic` | 4 bytes | `57 45 4C 44`, `WELD` in ASCII |
 | `version` | uleb | 1 |
-| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `group_size`. Bit 1 (value 2): the file hashes are 16 bytes instead of 32, and the chunks state no hash. Bits 2, 3 and 4 (values 4, 8 and 16): frames of codec 1, 2 and 3 may follow, so the applier holds a decoder for each. All other bits are reserved |
+| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `group_size`. Bit 1 (value 2): the file hashes are 16 bytes instead of 32, and the chunks state no hash. Bits 2, 3 and 4 (values 4, 8 and 16): frames of codec 1, 2 and 3 may follow, so the applier holds a decoder for each. Bit 5 (value 32), only with bit 0: `exe` lists the executables inside old that the rules read, each an *element* with its own map, instead of reading old as one. All other bits are reserved |
 | `old_size` | uleb | Size of the old file in bytes |
 | `new_size` | uleb | Size of the new file in bytes |
 | `old_hash` | 32 or 16 bytes | Hash of the old file |
@@ -63,6 +65,8 @@ chunk_entry = control_length runs_length others_length literals_length chunk_has
 | `map_size` | uleb | Bytes of `map` |
 | `map_blocks` | uleb | Blocks in `map`; at most `map_size / 2` |
 | `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size` |
+| `element_count` | uleb | With flags bit 5: the elements, from 1 to 65536 |
+| `offset_gap`, `length` | uleb, uleb | An element is `length` bytes of old, at least 1, from its offset: `offset_gap` bytes after the end of the element before it, or after the start of old for the first. It lies inside old. Its `exe_format`, `map_size`, `map_blocks`, `overlay_fields` (at most `length`) and `table_entries` are as above, for the element read as a file of its own |
 | `table_entries` | uleb | 8-byte units of memory the rules hold for old's headers and tables, counted as the appendix says |
 | `map_codec`, `map_frame_size` | uleb, uleb | The codec and size of `map_frame`, as for a group's frame |
 | `group_count` | uleb | Groups the chunks fall into: from 1 to the number of chunks, or 0 when there are none |
@@ -106,7 +110,8 @@ number and a maximum block size of 64 KiB.
 
 ## Frames
 
-`map_frame` holds exactly the map. Chunk `i` produces `chunk_size` bytes of the new file, or for
+`map_frame` holds exactly the map; with flags bit 5, the maps of the elements one after another, each `map_size`
+bytes of its element. Chunk `i` produces `chunk_size` bytes of the new file, or for
 the last chunk the rest; call that its *length*. Its sections are the next bytes of its group's
 streams, as long as its `chunk_entry` states.
 
@@ -160,7 +165,9 @@ some of its reference fields rewritten. The applier works old' out before the fi
    as an `exe_format` file, find its reference fields, and compute each field's bytes as the map
    predicts them. old' is old with those bytes in place. If old does not parse as `exe_format`, if
    the rules hold more than `table_entries` units, or if more than `overlay_fields` fields change,
-   the applier stops before it writes anything.
+   the applier stops before it writes anything. With flags bit 5, each element is such a file of
+   its own, read with its own map, counts and format, its offsets counted from its start; old' is
+   old with the changed bytes of every element in place.
 
 Each chunk has an *old position* that starts at 0. Within a chunk, cursors start at the first run,
 the first byte of `others` and the first byte of `literals`. For each entry in order:
@@ -206,7 +213,7 @@ dictionary plus 4 KiB; for bit 4, 400 KiB; then `group_size`, `chunk_size`,
 window, a 1 MiB output buffer and 4 KiB for starting threads: up to 16 that find old's reference
 fields or start those, and end before the first chunk, then those that decompress ahead of the
 copies and write behind them. For an executable-aware patch it adds 16 bytes per map block, 16
-bytes per overlay field and 8 bytes per unit of `table_entries`; while it works old' out it also
+bytes per overlay field, 8 bytes per unit of `table_entries` and 128 bytes per listed element; while it works old' out it also
 holds one bit per byte of old and a 1 MiB window it reads old through, in the source buffers it does
 not use yet, and adds only what does not fit in them: `ceil(old_size / 8)` plus 1 MiB, less
 `chunk_size` and 1 MiB, when that is more than 0. A sum or product above
@@ -223,7 +230,10 @@ single zero bytes among `others`. It compresses every frame with one codec, zstd
 it smaller, sets the flags bit of the codec when a frame has it, and sets flags bit 1 when the patch
 is under 4096 bytes that way. When old and new are executables of one format and the general patch
 is at least a thousandth of new, it also writes two executable-aware patches and keeps the smallest
-of the three, the earlier on a tie. Each map comes from votes: in each copy of the patch before it,
+of the three, the earlier on a tie. Otherwise it looks inside old and new for executables of the
+formats the rules read, each as long as its headers say, pairs each of new with the one of old of its
+format that the general patch copies the most bytes from (one of new per one of old), and writes the
+executable-aware patches with an element per pair whose map is not empty. Each map comes from votes: in each copy of the patch before it,
 a reference field of old and the bytes at the same place in new name an old and a new target; each
 old target moves to the new target named most often, targets in a row that move alike form a block,
 and a block named fewer than twice is left out. With `DiffOptions::profile` set to fast it finds

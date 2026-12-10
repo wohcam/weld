@@ -5,6 +5,7 @@
 #include "core/parallel.hpp"
 #include "core/types.hpp"
 #include "engine/memory_io.hpp"
+#include "exe/elements.hpp"
 #include "exe/exe_image.hpp"
 #include "exe/exe_predict.hpp"
 #include "exe/exe_references.hpp"
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <exception>
 #include <expected>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -353,20 +355,60 @@ std::expected<void, Error> check_patch(std::span<const std::byte> old_data, std:
 	return {};
 }
 
-std::expected<Predicted, Error> build_predicted(const Image &image, std::span<const std::byte> old_data,
-						std::span<const Block> map, Workers &workers)
+// An executable of old and the one of new it is coded against, each parsed as a file of its own bytes.
+struct Pairing {
+	std::uint64_t old_offset = 0;
+	std::uint64_t old_length = 0;
+	std::uint64_t new_offset = 0;
+	std::uint64_t new_length = 0;
+	Image old_image;
+	Image new_image;
+	// The table units of old's headers, which the applier counts before those of its fields.
+	std::uint64_t parse_units = 0;
+	std::vector<Reference> refs;
+};
+
+// Predicts each pairing's old bytes with its map. Listed patches name each pairing's old bytes as an element; the
+// others read old as one executable, the only pairing's.
+std::expected<Predicted, Error> build_predicted(std::span<const Pairing> pairs,
+						std::span<const std::vector<Block>> maps,
+						std::span<const std::byte> old_data, bool listed, Workers &workers)
 {
-	ExeFile old_file(old_data);
-	TableBudget budget;
-	std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(old_data.size())));
 	std::vector<OverlayField> overlay;
+	std::vector<std::byte> map_bytes;
+	std::vector<ExeElement> elements;
 	{
-		if (!predict(image, old_file, map, taken, budget, std::numeric_limits<std::uint64_t>::max(), overlay,
-			     &workers)) {
-			return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+		for (std::size_t e = 0; e < pairs.size(); ++e) {
+			const Pairing &pair = pairs[e];
+			const std::span<const std::byte> bytes = old_data.subspan(
+				static_cast<std::size_t>(pair.old_offset), static_cast<std::size_t>(pair.old_length));
+			ExeFile old_file(bytes);
+			TableBudget budget;
+			std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(bytes.size())));
+			std::vector<OverlayField> part;
+			if (!predict(pair.old_image, old_file, maps[e], taken, budget,
+				     std::numeric_limits<std::uint64_t>::max(), part, &workers)) {
+				return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+			}
+			const std::size_t map_start = map_bytes.size();
+			encode_map(maps[e], map_bytes);
+			elements.push_back({.offset = pair.old_offset,
+					    .length = pair.old_length,
+					    .format = static_cast<std::uint64_t>(pair.old_image.format),
+					    .map_size = map_bytes.size() - map_start,
+					    .map_blocks = maps[e].size(),
+					    .overlay_fields = part.size(),
+					    .table_entries = budget.used() + pair.parse_units});
+			if (overlay.empty() && pair.old_offset == 0) {
+				overlay = std::move(part);
+			} else {
+				for (OverlayField &field : part) {
+					field.place += pair.old_offset << 1U;
+				}
+				overlay.insert(overlay.end(), part.begin(), part.end());
+			}
 		}
 	}
-	release(taken);
 	std::unique_ptr<std::byte[]> old_prime;
 	{
 		if (!old_data.empty()) {
@@ -387,16 +429,146 @@ std::expected<Predicted, Error> build_predicted(const Image &image, std::span<co
 			}
 		}
 	}
-	std::vector<std::byte> map_bytes;
-	encode_map(map, map_bytes);
+	ExeGroup group;
+	group.format = elements.front().format;
+	for (const ExeElement &element : elements) {
+		group.map_blocks += element.map_blocks;
+		group.overlay_fields += element.overlay_fields;
+		group.table_entries += element.table_entries;
+	}
+	if (listed) {
+		group.listed = std::make_shared<const std::vector<ExeElement>>(std::move(elements));
+	}
 	return Predicted{.old_prime = std::move(old_prime),
 			 .old_prime_size = old_data.size(),
 			 .map_bytes = std::move(map_bytes),
-			 .group = {.format = static_cast<std::uint64_t>(image.format),
-				   .map_blocks = map.size(),
-				   .overlay_fields = overlay.size(),
-				   .table_entries = budget.used(),
-				   .map_frame = {}}};
+			 .group = std::move(group)};
+}
+
+// The copies of a pairing's new bytes from its old bytes, counted from the start of each.
+std::vector<Copy> pair_copies(std::span<const Copy> copies, const Pairing &pair)
+{
+	const std::uint64_t new_end = pair.new_offset + pair.new_length;
+	const std::uint64_t old_end = pair.old_offset + pair.old_length;
+	std::vector<Copy> out;
+	const auto first = std::ranges::partition_point(copies, [&](const Copy &c) {
+		return c.new_pos + c.length <= pair.new_offset;
+	});
+	for (auto it = first; it != copies.end() && it->new_pos < new_end; ++it) {
+		std::uint64_t lo = std::max(it->new_pos, pair.new_offset);
+		std::uint64_t hi = std::min(it->new_pos + it->length, new_end);
+		std::uint64_t old_lo = it->old_pos + (lo - it->new_pos);
+		if (old_lo < pair.old_offset) {
+			const std::uint64_t skip = std::min(pair.old_offset - old_lo, hi - lo);
+			lo += skip;
+			old_lo += skip;
+		}
+		if (old_lo >= old_end) {
+			continue;
+		}
+		hi = std::min(hi, lo + (old_end - old_lo));
+		if (hi > lo) {
+			out.push_back({.new_pos = lo - pair.new_offset,
+				       .old_pos = old_lo - pair.old_offset,
+				       .length = hi - lo});
+		}
+	}
+	return out;
+}
+
+// Pairs each executable inside new with the one inside old of its format that its copies take the most bytes from,
+// and each executable of old with at most one of new, the one that takes the most from it.
+std::vector<Pairing> pair_elements(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+				   std::span<const Copy> copies, Workers &workers)
+{
+	const std::vector<Element> olds = find_elements(old_data, &workers);
+	if (olds.empty()) {
+		return {};
+	}
+	const std::vector<Element> news = find_elements(new_data, &workers);
+	if (news.empty()) {
+		return {};
+	}
+	const auto holding = [](std::span<const Element> elements, std::uint64_t pos) -> std::optional<std::size_t> {
+		const auto it = std::ranges::upper_bound(elements, pos, {}, &Element::offset);
+		if (it == elements.begin() || pos >= std::prev(it)->offset + std::prev(it)->length) {
+			return std::nullopt;
+		}
+		return static_cast<std::size_t>(std::prev(it) - elements.begin());
+	};
+	struct Share {
+		std::size_t new_index;
+		std::size_t old_index;
+		std::uint64_t bytes;
+	};
+	std::vector<Share> shares;
+	for (const Copy &c : copies) {
+		const std::optional<std::size_t> n = holding(news, c.new_pos);
+		const std::optional<std::size_t> o = n ? holding(olds, c.old_pos) : std::nullopt;
+		if (!o || news[*n].format != olds[*o].format) {
+			continue;
+		}
+		const std::uint64_t bytes = std::min({c.length, news[*n].offset + news[*n].length - c.new_pos,
+						      olds[*o].offset + olds[*o].length - c.old_pos});
+		if (!shares.empty() && shares.back().new_index == *n && shares.back().old_index == *o) {
+			shares.back().bytes += bytes;
+		} else {
+			shares.push_back({.new_index = *n, .old_index = *o, .bytes = bytes});
+		}
+	}
+	std::ranges::sort(shares, {}, [](const Share &s) { return std::pair(s.new_index, s.old_index); });
+	std::vector<Share> merged;
+	for (const Share &s : shares) {
+		if (!merged.empty() && merged.back().new_index == s.new_index &&
+		    merged.back().old_index == s.old_index) {
+			merged.back().bytes += s.bytes;
+		} else {
+			merged.push_back(s);
+		}
+	}
+	std::vector<std::optional<Share>> best_of_new(news.size());
+	for (const Share &s : merged) {
+		std::optional<Share> &best = best_of_new[s.new_index];
+		if (!best || s.bytes > best->bytes) {
+			best = s;
+		}
+	}
+	std::vector<std::optional<Share>> best_of_old(olds.size());
+	for (const std::optional<Share> &s : best_of_new) {
+		if (!s) {
+			continue;
+		}
+		std::optional<Share> &best = best_of_old[s->old_index];
+		if (!best || s->bytes > best->bytes) {
+			best = s;
+		}
+	}
+	std::vector<Pairing> pairs;
+	for (const std::optional<Share> &s : best_of_old) {
+		if (!s) {
+			continue;
+		}
+		const Element &o = olds[s->old_index];
+		const Element &n = news[s->new_index];
+		ExeFile old_file(
+			old_data.subspan(static_cast<std::size_t>(o.offset), static_cast<std::size_t>(o.length)));
+		TableBudget budget;
+		std::expected<Image, ImageError> old_image = parse_image(old_file, budget);
+		std::expected<Image, ImageError> new_image = parse_image(
+			new_data.subspan(static_cast<std::size_t>(n.offset), static_cast<std::size_t>(n.length)));
+		if (!old_image || !new_image || old_image->format != new_image->format) {
+			continue;
+		}
+		pairs.push_back({.old_offset = o.offset,
+				 .old_length = o.length,
+				 .new_offset = n.offset,
+				 .new_length = n.length,
+				 .old_image = std::move(*old_image),
+				 .new_image = std::move(*new_image),
+				 .parse_units = budget.used(),
+				 .refs = {}});
+	}
+	return pairs;
 }
 
 std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const std::byte> old_data,
@@ -419,11 +591,19 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 	const unsigned requested_workers = thread_count(options.threads);
 	const std::uint64_t chunk_size = layout.chunk_size != 0 ? layout.chunk_size : chunk_size_for(new_data.size());
 	Workers workers(requested_workers);
-	std::expected<Predicted, Error> predicted = build_predicted(*image, old_data, map, workers);
+	const std::array<Pairing, 1> pairs{Pairing{.old_offset = 0,
+						   .old_length = old_data.size(),
+						   .new_offset = 0,
+						   .new_length = new_data.size(),
+						   .old_image = std::move(*image),
+						   .new_image = {},
+						   .parse_units = parse_budget.used(),
+						   .refs = {}}};
+	const std::array<std::vector<Block>, 1> maps{std::vector<Block>(map.begin(), map.end())};
+	std::expected<Predicted, Error> predicted = build_predicted(pairs, maps, old_data, false, workers);
 	if (!predicted) {
 		return std::unexpected(std::move(predicted.error()));
 	}
-	predicted->group.table_entries += parse_budget.used();
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
@@ -596,20 +776,29 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		return c0 ? finalize(std::move(*c0)) : c0;
 	}
 
+	// Between files that are not executables of one format, the executables inside them are paired and each pair
+	// predicted with its own map.
+	std::vector<Pairing> pairs;
+	if (!same_format) {
+		pairs = pair_elements(old_data, new_data, copies, workers);
+	}
+	const bool listed = !same_format;
+	const bool aware = same_format || !pairs.empty();
+
 	std::optional<std::vector<std::byte>> best;
 	if (c0_raw < new_data.size() / kFastCompressRawRatio) {
 		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(copies.capacity() * sizeof(Copy));
 		if (!c0) {
 			return c0;
 		}
-		if (!same_format || c0->size() * kSkipBelow < new_data.size()) {
+		if (!aware || c0->size() * kSkipBelow < new_data.size()) {
 			release(copies);
 			return finalize(std::move(*c0));
 		}
 		best = std::move(*c0);
 	}
 
-	if (!same_format) {
+	if (!aware) {
 		release(copies);
 		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
 		return c0 ? finalize(std::move(*c0)) : c0;
@@ -618,10 +807,32 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	if (requested_workers > 1 && old_data.size() >= kFinderBytesPerThread) {
 		workers.grow(requested_workers);
 	}
-	std::vector<Reference> old_refs;
-	{
-		old_refs = find_references(*old_image, old_data, &workers);
+	if (same_format) {
+		pairs.push_back({.old_offset = 0,
+				 .old_length = old_data.size(),
+				 .new_offset = 0,
+				 .new_length = new_data.size(),
+				 .old_image = std::move(*old_image),
+				 .new_image = std::move(*new_image),
+				 .parse_units = old_parse_budget.used(),
+				 .refs = {}});
 	}
+	std::uint64_t refs_held = 0;
+	{
+		for (Pairing &pair : pairs) {
+			pair.refs = find_references(pair.old_image,
+						    old_data.subspan(static_cast<std::size_t>(pair.old_offset),
+								     static_cast<std::size_t>(pair.old_length)),
+						    &workers);
+			refs_held += pair.refs.capacity() * sizeof(Reference);
+		}
+	}
+	const auto release_refs = [&] {
+		for (Pairing &pair : pairs) {
+			release(pair.refs);
+		}
+		refs_held = 0;
+	};
 
 	struct PendingCandidate {
 		PreparedPatch prepared;
@@ -630,30 +841,67 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		unsigned slot = 0;
 	};
 	std::vector<PendingCandidate> pending;
-	std::vector<Block> prev_map;
-	bool have_prev_map = false;
+	std::vector<std::vector<Block>> prev_maps;
+	bool have_prev_maps = false;
 	for (int candidate = 0; candidate < candidates; ++candidate) {
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
-		std::vector<Block> map;
+		std::vector<std::vector<Block>> maps(pairs.size());
 		{
-			map = vote_map(*new_image, new_data, old_refs, entry_copies(copies, chunk_size), &workers);
+			if (!listed) {
+				maps[0] = vote_map(pairs[0].new_image, new_data, pairs[0].refs,
+						   entry_copies(copies, chunk_size), &workers);
+			} else {
+				const std::vector<Copy> entries = entry_copies(copies, chunk_size);
+				for (std::size_t e = 0; e < pairs.size(); ++e) {
+					maps[e] = vote_map(
+						pairs[e].new_image,
+						new_data.subspan(static_cast<std::size_t>(pairs[e].new_offset),
+								 static_cast<std::size_t>(pairs[e].new_length)),
+						pairs[e].refs, pair_copies(entries, pairs[e]), &workers);
+				}
+			}
 		}
 		release(copies);
 		if (candidate + 1 == candidates) {
-			release(old_refs);
+			release_refs();
 		}
-		if (have_prev_map && map == prev_map) {
+		if (have_prev_maps && maps == prev_maps) {
 			break;
 		}
-		prev_map = map;
-		have_prev_map = true;
-		std::expected<Predicted, Error> predicted = build_predicted(*old_image, old_data, map, workers);
+		prev_maps = maps;
+		have_prev_maps = true;
+		// A listed executable whose map is empty would be predicted as it is.
+		std::vector<Pairing> kept_pairs;
+		std::vector<std::vector<Block>> kept_maps;
+		std::span<const Pairing> used_pairs = pairs;
+		std::span<const std::vector<Block>> used_maps = maps;
+		if (listed) {
+			for (std::size_t e = 0; e < pairs.size(); ++e) {
+				if (!maps[e].empty()) {
+					kept_pairs.push_back({.old_offset = pairs[e].old_offset,
+							      .old_length = pairs[e].old_length,
+							      .new_offset = pairs[e].new_offset,
+							      .new_length = pairs[e].new_length,
+							      .old_image = pairs[e].old_image,
+							      .new_image = {},
+							      .parse_units = pairs[e].parse_units,
+							      .refs = {}});
+					kept_maps.push_back(maps[e]);
+				}
+			}
+			if (kept_pairs.empty()) {
+				break;
+			}
+			used_pairs = kept_pairs;
+			used_maps = kept_maps;
+		}
+		std::expected<Predicted, Error> predicted =
+			build_predicted(used_pairs, used_maps, old_data, listed, workers);
 		if (!predicted) {
 			return std::unexpected(std::move(predicted.error()));
 		}
-		predicted->group.table_entries += old_parse_budget.used();
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
@@ -661,13 +909,12 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		for (const PendingCandidate &p : pending) {
 			pending_held += prepared_capacity(p.prepared) + p.map_bytes.capacity();
 		}
-		const std::uint64_t retained = (best ? best->capacity() : 0) +
-					       (old_refs.capacity() * sizeof(Reference)) + prepared_capacity(c0_prep) +
-					       pending_held;
+		const std::uint64_t retained =
+			(best ? best->capacity() : 0) + refs_held + prepared_capacity(c0_prep) + pending_held;
 		copies = find_copies(predicted->old_prime_span(), new_data, workers, options,
 				     defer_workers ? requested_workers : 1U,
-				     inputs_held + predicted->old_prime_size + retained, LiteralPricing::kPlain,
-				     layout.bounded);
+				     inputs_held + predicted->old_prime_size + retained,
+				     same_format ? LiteralPricing::kPlain : LiteralPricing::kIndex, layout.bounded);
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
@@ -683,9 +930,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			if (c0_raw >= kSkipC0MinRaw && cand_raw < c0_raw - (c0_raw / 20)) {
 				release(c0_prep);
 			} else {
-				const std::uint64_t extra = (old_refs.capacity() * sizeof(Reference)) +
-							    (copies.capacity() * sizeof(Copy)) +
-							    prepared_capacity(cand_prep);
+				const std::uint64_t extra =
+					refs_held + (copies.capacity() * sizeof(Copy)) + prepared_capacity(cand_prep);
 				std::expected<std::vector<std::byte>, Error> c0 = compress_c0(extra);
 				if (!c0) {
 					return c0;
@@ -707,11 +953,13 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 					   .slot = static_cast<unsigned>(candidate + 1)});
 			continue;
 		}
-		const std::uint64_t images_held =
-			(old_image->relocated.capacity() + new_image->relocated.capacity()) * sizeof(std::uint64_t);
+		std::uint64_t images_held = 0;
+		for (const Pairing &pair : pairs) {
+			images_held += (pair.old_image.relocated.capacity() + pair.new_image.relocated.capacity()) *
+				       sizeof(std::uint64_t);
+		}
 		const std::uint64_t encode_held = inputs_held + images_held + (best ? best->capacity() : 0) +
-						  (old_refs.capacity() * sizeof(Reference)) +
-						  (copies.capacity() * sizeof(Copy));
+						  refs_held + (copies.capacity() * sizeof(Copy));
 		const ExeEncoding exe{.group = predicted->group,
 				      .map = predicted->map_bytes,
 				      .old_hash = hashes.old_hash};
@@ -734,9 +982,14 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		}
 	}
 	release(copies);
-	release(old_refs);
+	release_refs();
+	pairs.clear();
 	old_image = std::unexpected(ImageError::kUnknownFormat);
 	new_image = std::unexpected(ImageError::kUnknownFormat);
+	if (!best && pending.empty()) {
+		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
+		return c0 ? finalize(std::move(*c0)) : c0;
+	}
 	if (!pending.empty()) {
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());

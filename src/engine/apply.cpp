@@ -1266,19 +1266,24 @@ private:
 	std::size_t overlay_hint_ = 0;
 };
 
-// Reads the map from its frame through staging.
-std::expected<void, Error> read_map(FrameReader &body, PatchInput &input, const Header &header,
-				    std::span<std::byte> staging, std::vector<Block> &map)
+// Reads each element's map from the map's frame through staging, one after another.
+std::expected<void, Error> read_maps(FrameReader &body, PatchInput &input, const Header &header,
+				     std::span<const ExeElement> elements, std::span<std::byte> staging,
+				     std::vector<std::vector<Block>> &maps)
 {
 	if (std::expected<void, Error> started = body.start(header.exe.map_frame); !started) {
 		return started;
 	}
-	const ExeGroup &exe = header.exe;
-	std::uint64_t left = exe.map_size;
+	std::uint64_t left = header.exe.map_size;
 	std::size_t at = 0;
 	std::size_t have = 0;
+	std::uint64_t read = 0;
+	std::uint64_t limit = 0;
 	std::optional<Error> failure;
 	const auto next = [&]() -> std::optional<std::byte> {
+		if (read == limit) {
+			return std::nullopt;
+		}
 		if (at == have) {
 			if (left == 0 || failure) {
 				return std::nullopt;
@@ -1292,19 +1297,30 @@ std::expected<void, Error> read_map(FrameReader &body, PatchInput &input, const 
 			}
 			left -= have;
 		}
+		++read;
 		return staging[at++];
 	};
-	MapDecoder decoder;
-	for (std::uint64_t i = 0; i < exe.map_blocks; ++i) {
-		const std::optional<Block> block = decoder.next(next);
-		if (failure) {
-			return std::unexpected(std::move(*failure));
+	for (const ExeElement &element : elements) {
+		limit = read + element.map_size;
+		std::vector<Block> &map = maps.emplace_back();
+		map.reserve(static_cast<std::size_t>(element.map_blocks));
+		MapDecoder decoder;
+		for (std::uint64_t i = 0; i < element.map_blocks; ++i) {
+			const std::optional<Block> block = decoder.next(next);
+			if (failure) {
+				return std::unexpected(std::move(*failure));
+			}
+			if (!block) {
+				return std::unexpected(
+					make_error(ErrorCode::kInvalidPatch, input.offset(),
+						   "the map has a malformed block or one that ends past 2^64"));
+			}
+			map.push_back(*block);
 		}
-		if (!block) {
+		if (read != limit) {
 			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
-							  "the map has a malformed block or one that ends past 2^64"));
+							  "the map's blocks do not take up its size"));
 		}
-		map.push_back(*block);
 	}
 	if (at != have || left != 0) {
 		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
@@ -1381,14 +1397,14 @@ private:
 	std::size_t count_ = 0;
 };
 
-// Reads the map and finds where old as the map predicts it differs from old, before anything is written. scratch
-// stages the map, then holds the finder's taken-bytes bitmap. The finder's threads take tens of microseconds each to
-// start, so they start while the map is read, old parsed and the finder's first steps run; they spin between the
+// Reads the maps and finds where old as the maps predict it differs from old, before anything is written. scratch
+// stages the maps, then holds the finder's taken-bytes bitmap. The finder's threads take tens of microseconds each to
+// start, so they start while the maps are read, old parsed and the finder's first steps run; they spin between the
 // finder's jobs, many of which are short; they end before it returns, so that what starting them allocated is free
 // again for the threads that start after it.
 std::expected<void, Error> predict_old(FrameReader &body, PatchInput &input, const Header &header, ExeFile &old,
 				       std::span<std::byte> scratch, GroupPreload *preload, unsigned threads,
-				       std::vector<Block> &map, RawOverlay &overlay) noexcept
+				       RawOverlay &overlay) noexcept
 {
 	// The preload thread reads input once it starts, so errors from then on report where the map ended.
 	std::optional<std::uint64_t> map_end;
@@ -1405,9 +1421,12 @@ std::expected<void, Error> predict_old(FrameReader &body, PatchInput &input, con
 			count = std::min(max_threads, 16U + extra);
 		}
 		Workers workers(count, std::defer_lock, Workers::Wait::kSpin);
-		map.reserve(static_cast<std::size_t>(header.exe.map_blocks));
+		const std::vector<ExeElement> elements = exe_elements(header);
+		std::vector<std::vector<Block>> maps;
+		maps.reserve(elements.size());
 		{
-			if (std::expected<void, Error> result = read_map(body, input, header, scratch, map); !result) {
+			if (std::expected<void, Error> result = read_maps(body, input, header, elements, scratch, maps);
+			    !result) {
 				return result;
 			}
 		}
@@ -1417,37 +1436,54 @@ std::expected<void, Error> predict_old(FrameReader &body, PatchInput &input, con
 				preload->reader = nullptr;
 			}
 		}
-		TableBudget budget(header.exe.table_entries);
-		std::expected<Image, ImageError> image = std::unexpected(ImageError::kUnknownFormat);
-		{
-			image = parse_image(old, budget);
-		}
-		if (old.failed()) {
-			return failed(ErrorCode::kIo, "reading the old file failed");
-		}
-		if (!image || static_cast<std::uint64_t>(image->format) != header.exe.format) {
-			return failed(ErrorCode::kOldMismatch,
-				      image || image.error() != ImageError::kBudget
-					      ? "the old file is not the kind of executable the patch is for"
-					      : "the old file's tables need more memory than the patch states");
-		}
 		overlay.allocate(static_cast<std::size_t>(header.exe.overlay_fields));
-		const std::span<std::byte> taken = scratch.first(static_cast<std::size_t>(taken_bytes(old.size())));
-		std::ranges::fill(taken, std::byte{0});
-		bool found = false;
-		std::size_t found_count = 0;
-		{
-			found = predict(*image, old, map, taken, budget, overlay.capacity_span(), found_count, &workers,
-					scratch);
+		std::size_t found_total = 0;
+		for (std::size_t e = 0; e < elements.size(); ++e) {
+			const ExeElement &element = elements[e];
+			std::optional<ExeFile> part;
+			if (element.offset != 0 || element.length != old.size()) {
+				part.emplace(old, element.offset, element.length);
+			}
+			ExeFile &file = part ? *part : old;
+			TableBudget budget(element.table_entries);
+			std::expected<Image, ImageError> image = std::unexpected(ImageError::kUnknownFormat);
+			{
+				image = parse_image(file, budget);
+			}
+			if (file.failed()) {
+				return failed(ErrorCode::kIo, "reading the old file failed");
+			}
+			if (!image || static_cast<std::uint64_t>(image->format) != element.format) {
+				return failed(ErrorCode::kOldMismatch,
+					      image || image.error() != ImageError::kBudget
+						      ? "the old file is not the kind of executable the patch is for"
+						      : "the old file's tables need more memory than the patch states");
+			}
+			const std::span<std::byte> taken =
+				scratch.first(static_cast<std::size_t>(taken_bytes(element.length)));
+			std::ranges::fill(taken, std::byte{0});
+			const std::span<OverlayField> room = overlay.capacity_span().subspan(
+				found_total, static_cast<std::size_t>(element.overlay_fields));
+			bool found = false;
+			std::size_t found_count = 0;
+			{
+				found = predict(*image, file, maps[e], taken, budget, room, found_count, &workers,
+						scratch);
+			}
+			if (file.failed()) {
+				return failed(ErrorCode::kIo, "reading the old file failed");
+			}
+			if (!found) {
+				return failed(
+					ErrorCode::kOldMismatch,
+					"the old file has more changed fields or table entries than the patch states");
+			}
+			for (OverlayField &field : room.first(found_count)) {
+				field.place += element.offset << 1U;
+			}
+			found_total += found_count;
 		}
-		if (old.failed()) {
-			return failed(ErrorCode::kIo, "reading the old file failed");
-		}
-		if (!found) {
-			return failed(ErrorCode::kOldMismatch,
-				      "the old file has more changed fields or table entries than the patch states");
-		}
-		overlay.set_count(found_count);
+		overlay.set_count(found_total);
 	} catch (const std::exception &) {
 		return failed(ErrorCode::kOutOfMemory, "out of memory");
 	}
@@ -1502,10 +1538,12 @@ std::expected<PatchInfo, Error> verify(PatchReader patch, const ApplyOptions &op
 	FrameReader body(input, frames);
 	if (header->executable_aware()) {
 		std::array<std::byte, 4096> staging{};
-		std::vector<Block> map;
 		try {
-			map.reserve(static_cast<std::size_t>(header->exe.map_blocks));
-			if (std::expected<void, Error> read = read_map(body, input, *header, staging, map); !read) {
+			const std::vector<ExeElement> elements = exe_elements(*header);
+			std::vector<std::vector<Block>> maps;
+			maps.reserve(elements.size());
+			if (std::expected<void, Error> read = read_maps(body, input, *header, elements, staging, maps);
+			    !read) {
 				return std::unexpected(std::move(read.error()));
 			}
 		} catch (const std::exception &) {
@@ -1642,7 +1680,6 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 	const std::span<const GroupEntry> group_entries = groups.span().first(group_count);
 	FrameDecoder frames(header->window_log, workspace.span());
 	FrameReader body(input, frames);
-	std::vector<Block> map;
 	RawOverlay overlay;
 	GroupPreload preload;
 	bool loaded = false;
@@ -1669,7 +1706,7 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 			preload.buffer = group.span();
 		}
 		std::expected<void, Error> predicted = predict_old(body, input, *header, *old_view, work.span(),
-								   preloads ? &preload : nullptr, threads.finder, map,
+								   preloads ? &preload : nullptr, threads.finder,
 								   overlay);
 		preload.join();
 		if (!predicted) {

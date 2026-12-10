@@ -692,7 +692,7 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 	}
 	std::vector<std::byte> map_frame;
 	if (exe != nullptr) {
-		header.flags |= kExecutableAware;
+		header.flags |= kExecutableAware | (exe->group.listed != nullptr ? kExeElements : 0);
 		header.exe = exe->group;
 		header.exe.map_size = exe->map.size();
 		std::uint64_t map_window_log = 0;

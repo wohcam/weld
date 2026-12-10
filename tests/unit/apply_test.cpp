@@ -200,7 +200,7 @@ TEST(ApplyErrors, Unsupported)
 	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kUnsupported);
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
 	header = header_of(pair.patch);
-	header.flags |= std::uint64_t{1} << 5;
+	header.flags |= std::uint64_t{1} << 30;
 	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kUnsupported);
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
 	Index index = index_of(pair.patch);

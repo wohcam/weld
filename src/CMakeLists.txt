@@ -24,6 +24,7 @@ add_library(weld STATIC
 	match/blocks.cpp
 	match/matcher.cpp
 	match/suffix_array.cpp
+	exe/elements.cpp
 	exe/exe_image.cpp
 	exe/exe_predict.cpp
 	exe/exe_references.cpp

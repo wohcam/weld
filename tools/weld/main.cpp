@@ -142,8 +142,13 @@ int info(const std::expected<weld::PatchInfo, weld::Error> &info)
 	std::println("executable-aware  {}", info->executable_aware ? "yes" : "no");
 	if (info->executable_aware) {
 		std::println("executable rules  {}", info->executable_rules);
-		std::println("old format        {} {}", format_name(info->executable_format),
-			     instruction_set_name(info->instruction_set));
+		if (info->executable_elements > 1) {
+			std::println("executables       {} inside old, the first {} {}", info->executable_elements,
+				     format_name(info->executable_format), instruction_set_name(info->instruction_set));
+		} else {
+			std::println("old format        {} {}", format_name(info->executable_format),
+				     instruction_set_name(info->instruction_set));
+		}
 		std::println("map blocks        {}", info->map_blocks);
 		std::println("changed fields    {}", info->changed_fields);
 	}

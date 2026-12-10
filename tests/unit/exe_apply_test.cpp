@@ -23,6 +23,7 @@
 #include <ios>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -327,8 +328,73 @@ TEST(ExeApply, UnknownRulesOrFlagsAreUnsupported)
 	EXPECT_EQ(apply_everywhere(pair.old_data, with_header(pair.patch, header), pair.new_data),
 		  ErrorCode::kUnsupported);
 	header = header_of(pair.patch);
-	header.flags |= std::uint64_t{1} << 5;
+	header.flags |= std::uint64_t{1} << 30;
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
+}
+
+// old read as one executable is old as the one element a patch lists.
+Header listed(const Header &original, std::vector<weld::detail::ExeElement> elements)
+{
+	Header header = original;
+	header.flags |= weld::detail::kExeElements;
+	header.exe.listed = std::make_shared<const std::vector<weld::detail::ExeElement>>(std::move(elements));
+	return header;
+}
+
+TEST(ExeApply, AnElementCoveringOldAppliesAsOldReadAsOne)
+{
+	for (const char *seed : {"pe/tables", "elf/pie"}) {
+		const Pair pair = make_pair(seed);
+		const Header original = header_of(pair.patch);
+		const weld::detail::ExeElement whole{.offset = 0,
+						     .length = original.old_size,
+						     .format = original.exe.format,
+						     .map_size = original.exe.map_size,
+						     .map_blocks = original.exe.map_blocks,
+						     .overlay_fields = original.exe.overlay_fields,
+						     .table_entries = original.exe.table_entries};
+		const Bytes patch = with_header(pair.patch, listed(original, {whole}));
+		const std::expected<weld::PatchInfo, weld::Error> info = weld::inspect(patch);
+		ASSERT_TRUE(info.has_value()) << seed;
+		EXPECT_EQ(info->executable_elements, 1U) << seed;
+		EXPECT_EQ(apply_everywhere(pair.old_data, patch, pair.new_data), std::nullopt) << seed;
+
+		weld::detail::ExeElement bad = whole;
+		bad.length = original.old_size + 1;
+		EXPECT_EQ(weld::inspect(with_header(pair.patch, listed(original, {bad}))).error().code,
+			  ErrorCode::kInvalidPatch)
+			<< seed;
+		bad = whole;
+		bad.length = 0;
+		EXPECT_EQ(weld::inspect(with_header(pair.patch, listed(original, {bad}))).error().code,
+			  ErrorCode::kInvalidPatch)
+			<< seed;
+		bad = whole;
+		bad.offset = 1;
+		EXPECT_EQ(weld::inspect(with_header(pair.patch, listed(original, {bad}))).error().code,
+			  ErrorCode::kInvalidPatch)
+			<< seed;
+		bad = whole;
+		bad.overlay_fields = whole.length + 1;
+		EXPECT_EQ(weld::inspect(with_header(pair.patch, listed(original, {bad}))).error().code,
+			  ErrorCode::kInvalidPatch)
+			<< seed;
+		EXPECT_EQ(weld::inspect(with_header(pair.patch, listed(original, {}))).error().code,
+			  ErrorCode::kInvalidPatch)
+			<< seed;
+		// An element whose bytes are not the format it states.
+		bad = whole;
+		bad.offset = 1;
+		bad.length = whole.length - 1;
+		bad.overlay_fields = 0;
+		EXPECT_EQ(apply_everywhere(pair.old_data, with_header(pair.patch, listed(original, {bad})),
+					   pair.new_data),
+			  ErrorCode::kOldMismatch)
+			<< seed;
+		Header plain = original;
+		plain.flags = (plain.flags & ~weld::detail::kExecutableAware) | weld::detail::kExeElements;
+		EXPECT_EQ(weld::inspect(with_header(pair.patch, plain)).error().code, ErrorCode::kInvalidPatch) << seed;
+	}
 }
 
 TEST(ExeApply, HeaderValuesOutOfRangeAreInvalid)

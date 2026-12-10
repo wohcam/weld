@@ -1279,7 +1279,7 @@ std::span<const std::byte> ExeFile::fill(std::span<std::byte> into, std::uint64_
 		if (guard_ != nullptr) {
 			ok = guard_read([&] { std::memcpy(bytes.data(), mapped_.data() + offset, length); });
 		} else {
-			ok = reader_.read(reader_.context, offset, bytes);
+			ok = reader_.read(reader_.context, base_ + offset, bytes);
 		}
 		if (!ok) {
 			mark_failed();

@@ -183,6 +183,9 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 		memory = add(memory, times(header->exe.map_blocks, kMapBlockBytes));
 		memory = add(memory, times(header->exe.overlay_fields, kOverlayFieldBytes));
 		memory = add(memory, times(header->exe.table_entries, kTableUnitBytes));
+		if (header->exe.listed != nullptr) {
+			memory = add(memory, times(header->exe.listed->size(), kElementBytes));
+		}
 		memory = add(memory, add(finder_room(*header), ExeFile::kSmallLoad));
 	}
 	const std::uint64_t old_tasks = (leaves_of(header->old_size) + kOldLeavesPerTask - 1) / kOldLeavesPerTask;
@@ -726,61 +729,83 @@ private:
 		} else if (frame.size() != exe.map_size) {
 			return failed(ErrorCode::kInvalidPatch, "the map's frame does not hold the map");
 		}
-		std::vector<Block> map;
-		map.reserve(static_cast<std::size_t>(exe.map_blocks));
+		const std::vector<ExeElement> elements = exe_elements(header_);
+		std::vector<std::vector<Block>> maps(elements.size());
 		std::size_t at = 0;
-		const auto next = [&]() -> std::optional<std::byte> {
-			if (at == map_bytes.size()) {
-				return std::nullopt;
+		for (std::size_t e = 0; e < elements.size(); ++e) {
+			const std::size_t end = at + static_cast<std::size_t>(elements[e].map_size);
+			const auto next = [&]() -> std::optional<std::byte> {
+				if (at == end) {
+					return std::nullopt;
+				}
+				return map_bytes[at++];
+			};
+			maps[e].reserve(static_cast<std::size_t>(elements[e].map_blocks));
+			MapDecoder blocks;
+			for (std::uint64_t i = 0; i < elements[e].map_blocks; ++i) {
+				const std::optional<Block> block = blocks.next(next);
+				if (!block) {
+					return failed(ErrorCode::kInvalidPatch,
+						      "the map has a malformed block or one that ends past 2^64");
+				}
+				maps[e].push_back(*block);
 			}
-			return map_bytes[at++];
-		};
-		MapDecoder blocks;
-		for (std::uint64_t i = 0; i < exe.map_blocks; ++i) {
-			const std::optional<Block> block = blocks.next(next);
-			if (!block) {
-				return failed(ErrorCode::kInvalidPatch,
-					      "the map has a malformed block or one that ends past 2^64");
+			if (at != end) {
+				return failed(ErrorCode::kInvalidPatch, "the map's blocks do not take up its size");
 			}
-			map.push_back(*block);
-		}
-		if (at != map_bytes.size()) {
-			return failed(ErrorCode::kInvalidPatch, "the map's blocks do not take up its size");
-		}
-		std::vector<std::byte> window(guard_ != nullptr ? ExeFile::kSmallLoad : 0);
-		std::optional<ExeFile> old_view;
-		if (guard_ == nullptr) {
-			old_view.emplace(old_);
-		} else {
-			old_view.emplace(old_, guard_, window);
-		}
-		TableBudget budget(exe.table_entries);
-		const std::expected<Image, ImageError> image = parse_image(*old_view, budget);
-		if (old_view->failed()) {
-			return failed(ErrorCode::kIo, "reading the old file failed");
-		}
-		if (!image || static_cast<std::uint64_t>(image->format) != exe.format) {
-			return failed(ErrorCode::kOldMismatch,
-				      image || image.error() != ImageError::kBudget
-					      ? "the old file is not the kind of executable the patch is for"
-					      : "the old file's tables need more memory than the patch states");
 		}
 		const auto taken_size = static_cast<std::size_t>(taken_bytes(old_.size()));
 		Buffer room;
 		if (!room.allocate(finder_room(header_), BufferSizes{}.map_from, taken_size)) {
 			throw std::bad_alloc();
 		}
-		std::size_t found_count = 0;
-		const bool found = predict(*image, *old_view, map, room.span().first(taken_size), budget,
-					   overlay.room(), found_count, &workers, room.span());
-		if (old_view->failed()) {
-			return failed(ErrorCode::kIo, "reading the old file failed");
+		std::vector<std::byte> window(guard_ != nullptr ? ExeFile::kSmallLoad : 0);
+		std::size_t found_total = 0;
+		for (std::size_t e = 0; e < elements.size(); ++e) {
+			const ExeElement &element = elements[e];
+			const std::span<const std::byte> bytes = old_.subspan(static_cast<std::size_t>(element.offset),
+									      static_cast<std::size_t>(element.length));
+			std::optional<ExeFile> old_view;
+			if (guard_ == nullptr) {
+				old_view.emplace(bytes);
+			} else {
+				old_view.emplace(bytes, guard_, window);
+			}
+			TableBudget budget(element.table_entries);
+			const std::expected<Image, ImageError> image = parse_image(*old_view, budget);
+			if (old_view->failed()) {
+				return failed(ErrorCode::kIo, "reading the old file failed");
+			}
+			if (!image || static_cast<std::uint64_t>(image->format) != element.format) {
+				return failed(ErrorCode::kOldMismatch,
+					      image || image.error() != ImageError::kBudget
+						      ? "the old file is not the kind of executable the patch is for"
+						      : "the old file's tables need more memory than the patch states");
+			}
+			const std::span<std::byte> taken =
+				room.span().first(static_cast<std::size_t>(taken_bytes(element.length)));
+			if (e != 0) {
+				std::ranges::fill(taken, std::byte{0});
+			}
+			const std::span<OverlayField> slots =
+				overlay.room().subspan(found_total, static_cast<std::size_t>(element.overlay_fields));
+			std::size_t found_count = 0;
+			const bool found = predict(*image, *old_view, maps[e], taken, budget, slots, found_count,
+						   &workers, room.span());
+			if (old_view->failed()) {
+				return failed(ErrorCode::kIo, "reading the old file failed");
+			}
+			if (!found) {
+				return failed(
+					ErrorCode::kOldMismatch,
+					"the old file has more changed fields or table entries than the patch states");
+			}
+			for (OverlayField &field : slots.first(found_count)) {
+				field.place += element.offset << 1U;
+			}
+			found_total += found_count;
 		}
-		if (!found) {
-			return failed(ErrorCode::kOldMismatch,
-				      "the old file has more changed fields or table entries than the patch states");
-		}
-		overlay.set_count(found_count);
+		overlay.set_count(found_total);
 		return {};
 	}
 

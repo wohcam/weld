@@ -55,6 +55,9 @@ WELD_EXPORT struct PatchInfo {
 	// fields apply rewrites before the copies read them.
 	ExecutableFormat executable_format = ExecutableFormat::kNone;
 	InstructionSet instruction_set = InstructionSet::kNone;
+	// The executables the patch reads in old: 1 when old is one, or those it lists inside old, each with its own map;
+	// the format and instruction set are then the first one's, and the blocks and fields the sums.
+	std::uint64_t executable_elements = 0;
 	std::uint64_t map_blocks = 0;
 	std::uint64_t changed_fields = 0;
 	// Wire prediction rules, or zero for a general patch.
@@ -89,8 +92,9 @@ WELD_EXPORT struct DiffOptions {
 	// depend on the budget, except from diff_file when old and new are larger together than it.
 	std::uint64_t memory_budget = 0;
 	// For executables of one format that weld reads, the balanced profile also codes new against old with its
-	// reference fields moved as new's moved, and keeps the smaller patch. Patches of other files are the same either
-	// way.
+	// reference fields moved as new's moved, and keeps the smaller patch; for other files, it does so for the
+	// executables it finds inside old and new, such as those of an archive that stores them uncompressed. Patches of
+	// files that hold no such executables are the same either way.
 	bool executable_aware = true;
 	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};

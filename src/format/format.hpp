@@ -18,6 +18,7 @@ import std;
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -59,12 +60,18 @@ inline constexpr std::uint64_t kCompactHashes = 2;
 inline constexpr std::size_t kCompactHashSize = 16;
 inline constexpr std::uint64_t kCompactPatch = 4096;
 inline constexpr std::uint64_t kExeRules = 1;
+// flags bit 5: the exe group lists the executables inside old that the rules read, each with its own map, instead of
+// reading old as one executable.
+inline constexpr std::uint64_t kExeElements = 32;
+inline constexpr std::uint64_t kMaxElements = std::uint64_t{1} << 16;
 // A map block is two LEB128 values.
 inline constexpr std::uint64_t kMinMapBlock = 2;
 // What the applier holds per map block, per overlay field and per table unit.
 inline constexpr std::uint64_t kMapBlockBytes = 16;
 inline constexpr std::uint64_t kOverlayFieldBytes = 16;
 inline constexpr std::uint64_t kTableUnitBytes = 8;
+// What the applier holds per element an exe group lists: the element, and a copy of it.
+inline constexpr std::uint64_t kElementBytes = 128;
 // The finder reads old through a window of this size when old is not in memory.
 inline constexpr std::uint64_t kFinderWindow = std::uint64_t{1} << 20;
 
@@ -116,15 +123,31 @@ static_assert(sizeof(GroupEntry) + sizeof(ChunkEntry) <= kEntryBytes);
 // weld's differ starts a new group after the chunk that brings a group's sections to this many bytes.
 inline constexpr std::uint64_t kGroupContent = std::uint64_t{32} << 20;
 
-struct ExeGroup {
-	std::uint64_t rules = kExeRules;
+// An executable inside old that the rules read: length bytes from offset, read as a file of their own.
+struct ExeElement {
+	std::uint64_t offset = 0;
+	std::uint64_t length = 0;
 	// The values of ExeFormat.
 	std::uint64_t format = 0;
 	std::uint64_t map_size = 0;
 	std::uint64_t map_blocks = 0;
 	std::uint64_t overlay_fields = 0;
 	std::uint64_t table_entries = 0;
+
+	friend bool operator==(const ExeElement &, const ExeElement &) = default;
+};
+
+// The sizes are the elements' sums and format the first element's when the group lists elements.
+struct ExeGroup {
+	std::uint64_t rules = kExeRules;
+	std::uint64_t format = 0;
+	std::uint64_t map_size = 0;
+	std::uint64_t map_blocks = 0;
+	std::uint64_t overlay_fields = 0;
+	std::uint64_t table_entries = 0;
 	Frame map_frame;
+	// Null when old is read as one executable. Shared so that copying a header cannot throw.
+	std::shared_ptr<const std::vector<ExeElement>> listed;
 };
 
 struct Header {
@@ -143,6 +166,10 @@ struct Header {
 	ExeGroup exe;
 
 	bool executable_aware() const noexcept { return (flags & kExecutableAware) != 0; }
+	std::uint64_t element_count() const noexcept
+	{
+		return !executable_aware() ? 0 : exe.listed != nullptr ? exe.listed->size() : 1;
+	}
 	// Whether the index states each chunk's hash.
 	bool chunk_hashes() const noexcept { return (flags & kCompactHashes) == 0 && chunk_count() > 1; }
 	std::uint64_t chunk_count() const noexcept
@@ -165,6 +192,9 @@ struct Header {
 				  computed.begin());
 	}
 };
+
+// The elements an executable-aware patch's rules read: those it lists, or old as one.
+std::vector<ExeElement> exe_elements(const Header &header);
 
 // The patch read front to back through a buffer.
 class PatchInput {

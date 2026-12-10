@@ -1,4 +1,5 @@
-"""Writes small PE32+ x86-64 and ELF64 x86-64 files to corpus/pe and corpus/elf. Together they reach every table
+"""Writes small PE32+ x86-64 and ELF64 x86-64 files to corpus/pe and corpus/elf, and pairs of files that hold them
+among other bytes to corpus/elements. Together they reach every table
 the reference finder reads: PE base relocations, the function table, unwind data with handlers and chained entries;
 ELF RELA and RELR relocations, .eh_frame with personality and LSDA pointers, .eh_frame_hdr, fixed-address code and
 data, and a NOBITS section whose offset lies past the end of the file. Run with Python 3.12 or newer."""
@@ -287,12 +288,21 @@ def elf(kind):
     return bytes(file.b)
 
 
+def elements(old, new):
+    """fuzz_elements' input: old's size as 2 little-endian bytes, old, then new."""
+    return len(old).to_bytes(2, "little") + old + new
+
+
 def main():
-    for target in ("pe", "elf"):
+    for target in ("pe", "elf", "elements"):
         (HERE / "corpus" / target).mkdir(parents=True, exist_ok=True)
     (HERE / "corpus" / "pe" / "tables").write_bytes(pe())
     for kind in ("pie", "exec", "nobits"):
         (HERE / "corpus" / "elf" / kind).write_bytes(elf(kind))
+    old = b"a" * 300 + pe() + b"b" * 120 + elf("pie")
+    new = b"c" * 200 + elf("pie") + b"d" * 50 + pe()
+    (HERE / "corpus" / "elements" / "moved").write_bytes(elements(old, new))
+    (HERE / "corpus" / "elements" / "same").write_bytes(elements(elf("exec") + b"e" * 64, b"f" * 64 + elf("exec")))
 
 
 if __name__ == "__main__":

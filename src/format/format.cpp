@@ -12,8 +12,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -152,14 +154,41 @@ std::vector<std::byte> encode_header(const Header &header)
 	put_uleb(out, header.control_size);
 	put_uleb(out, header.group_size);
 	if (header.executable_aware()) {
-		for (const std::uint64_t value :
-		     {header.exe.rules, header.exe.format, header.exe.map_size, header.exe.map_blocks,
-		      header.exe.overlay_fields, header.exe.table_entries}) {
-			put_uleb(out, value);
+		put_uleb(out, header.exe.rules);
+		if (header.exe.listed != nullptr) {
+			put_uleb(out, header.exe.listed->size());
+			std::uint64_t end = 0;
+			for (const ExeElement &element : *header.exe.listed) {
+				for (const std::uint64_t value :
+				     {element.offset - end, element.length, element.format, element.map_size,
+				      element.map_blocks, element.overlay_fields, element.table_entries}) {
+					put_uleb(out, value);
+				}
+				end = element.offset + element.length;
+			}
+		} else {
+			for (const std::uint64_t value : {header.exe.format, header.exe.map_size, header.exe.map_blocks,
+							  header.exe.overlay_fields, header.exe.table_entries}) {
+				put_uleb(out, value);
+			}
 		}
 		put_frame(out, header.exe.map_frame);
 	}
 	return out;
+}
+
+std::vector<ExeElement> exe_elements(const Header &header)
+{
+	if (header.exe.listed != nullptr) {
+		return *header.exe.listed;
+	}
+	return {{.offset = 0,
+		 .length = header.old_size,
+		 .format = header.exe.format,
+		 .map_size = header.exe.map_size,
+		 .map_blocks = header.exe.map_blocks,
+		 .overlay_fields = header.exe.overlay_fields,
+		 .table_entries = header.exe.table_entries}};
 }
 
 void encode_index(std::span<const GroupEntry> groups, std::span<const ChunkEntry> chunks, bool hashes,
@@ -316,8 +345,12 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 	if (!field(header.flags)) {
 		return std::unexpected(input_error(input, "the patch header has a bad flags field"));
 	}
-	if ((header.flags & ~(kExecutableAware | kCompactHashes | kCodecFlags)) != 0) {
+	if ((header.flags & ~(kExecutableAware | kCompactHashes | kCodecFlags | kExeElements)) != 0) {
 		return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(), "unknown patch flags"));
+	}
+	if ((header.flags & kExeElements) != 0 && !header.executable_aware()) {
+		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+						  "the patch lists executables but is not executable-aware"));
 	}
 	if (!field(header.old_size) || !field(header.new_size) || !hash(header.old_hash) || !hash(header.new_hash) ||
 	    !field(header.window_log) || !field(header.chunk_size) || !field(header.control_size) ||
@@ -343,26 +376,97 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 		return std::unexpected(
 			make_error(ErrorCode::kUnsupported, input.offset(), "unknown rules for executables"));
 	}
-	if (!field(exe.format) || !field(exe.map_size) || !field(exe.map_blocks) || !field(exe.overlay_fields) ||
-	    !field(exe.table_entries)) {
-		return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
+	const auto check = [&](const ExeElement &element) -> std::expected<void, Error> {
+		if (format_traits(element.format) == nullptr) {
+			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+							  "the executable format is unknown"));
+		}
+		if (element.map_blocks > element.map_size / kMinMapBlock) {
+			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+							  "the map has more blocks than bytes allow"));
+		}
+		if (element.overlay_fields > element.length) {
+			return std::unexpected(
+				make_error(ErrorCode::kInvalidPatch, input.offset(),
+					   "the patch states more changed fields than the old file can hold"));
+		}
+		return {};
+	};
+	if ((header.flags & kExeElements) == 0) {
+		if (!field(exe.format) || !field(exe.map_size) || !field(exe.map_blocks) ||
+		    !field(exe.overlay_fields) || !field(exe.table_entries)) {
+			return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
+		}
+	} else {
+		std::uint64_t count = 0;
+		if (!field(count)) {
+			return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
+		}
+		if (count == 0 || count > kMaxElements) {
+			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+							  "the patch lists a bad number of executables"));
+		}
+		std::shared_ptr<std::vector<ExeElement>> listed;
+		try {
+			listed = std::make_shared<std::vector<ExeElement>>();
+		} catch (const std::exception &) {
+			return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+		}
+		std::uint64_t end = 0;
+		for (std::uint64_t i = 0; i < count; ++i) {
+			ExeElement element;
+			std::uint64_t gap = 0;
+			if (!field(gap) || !field(element.length) || !field(element.format) ||
+			    !field(element.map_size) || !field(element.map_blocks) || !field(element.overlay_fields) ||
+			    !field(element.table_entries)) {
+				return std::unexpected(
+					input_error(input, "the patch header is truncated or malformed"));
+			}
+			if (gap > header.old_size - end || element.length == 0 ||
+			    element.length > header.old_size - end - gap) {
+				return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+								  "an executable does not lie inside the old file"));
+			}
+			element.offset = end + gap;
+			end = element.offset + element.length;
+			if (std::expected<void, Error> valid = check(element); !valid) {
+				return std::unexpected(std::move(valid.error()));
+			}
+			const std::uint64_t max = std::numeric_limits<std::uint64_t>::max();
+			if (element.map_size > max - exe.map_size || element.table_entries > max - exe.table_entries) {
+				return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+								  "the executables' maps or tables are too large"));
+			}
+			exe.map_size += element.map_size;
+			exe.map_blocks += element.map_blocks;
+			exe.overlay_fields += element.overlay_fields;
+			exe.table_entries += element.table_entries;
+			try {
+				listed->push_back(element);
+			} catch (const std::exception &) {
+				return std::unexpected(
+					make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+			}
+		}
+		exe.format = listed->front().format;
+		exe.listed = std::move(listed);
 	}
 	std::expected<Frame, Error> map_frame = get_frame(input, header.flags);
 	if (!map_frame) {
 		return std::unexpected(std::move(map_frame.error()));
 	}
 	exe.map_frame = *map_frame;
-	if (format_traits(exe.format) == nullptr) {
-		return std::unexpected(
-			make_error(ErrorCode::kInvalidPatch, input.offset(), "the executable format is unknown"));
-	}
-	if (exe.map_blocks > exe.map_size / kMinMapBlock) {
-		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
-						  "the map has more blocks than bytes allow"));
-	}
-	if (exe.overlay_fields > header.old_size) {
-		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
-						  "the patch states more changed fields than the old file can hold"));
+	if (exe.listed == nullptr) {
+		const ExeElement whole{.offset = 0,
+				       .length = header.old_size,
+				       .format = exe.format,
+				       .map_size = exe.map_size,
+				       .map_blocks = exe.map_blocks,
+				       .overlay_fields = exe.overlay_fields,
+				       .table_entries = exe.table_entries};
+		if (std::expected<void, Error> valid = check(whole); !valid) {
+			return std::unexpected(std::move(valid.error()));
+		}
 	}
 	return header;
 }
@@ -391,6 +495,9 @@ std::uint64_t memory_needed(const Header &header) noexcept
 	total = saturating_add(total, saturating_times(header.exe.map_blocks, kMapBlockBytes));
 	total = saturating_add(total, saturating_times(header.exe.overlay_fields, kOverlayFieldBytes));
 	total = saturating_add(total, saturating_times(header.exe.table_entries, kTableUnitBytes));
+	if (header.exe.listed != nullptr) {
+		total = saturating_add(total, saturating_times(header.exe.listed->size(), kElementBytes));
+	}
 	return saturating_add(total, finder_extra(header));
 }
 
@@ -455,6 +562,7 @@ PatchInfo patch_info(const Header &header) noexcept
 			info.instruction_set = InstructionSet::kDalvik;
 			break;
 		}
+		info.executable_elements = header.element_count();
 		info.map_blocks = header.exe.map_blocks;
 		info.changed_fields = header.exe.overlay_fields;
 		info.executable_rules = header.exe.rules;

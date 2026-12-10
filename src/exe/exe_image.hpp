@@ -316,6 +316,24 @@ public:
 		  half_(window.size() >= 4 * kMaxRead ? std::min(window.size() / 2, kSharedView) : 0)
 	{
 	}
+	// length bytes of whole from offset, which lie inside it, read as a file of their own through whole's window, so
+	// that whole is not read while this is.
+	ExeFile(const ExeFile &whole, std::uint64_t offset, std::uint64_t length) noexcept
+		: reader_(whole.reader_),
+		  mapped_(whole.mapped_.empty() ? whole.mapped_
+						: whole.mapped_.subspan(static_cast<std::size_t>(offset),
+									static_cast<std::size_t>(length))),
+		  guard_(whole.guard_),
+		  base_(whole.base_ + offset),
+		  size_(length),
+		  window_(whole.window_),
+		  half_(whole.half_),
+		  view_(whole.window_.empty() && whole.guard_ == nullptr
+				? whole.view_.subspan(static_cast<std::size_t>(offset),
+						      static_cast<std::size_t>(length))
+				: std::span<const std::byte>{})
+	{
+	}
 	ExeFile(const ExeFile &) = delete;
 	ExeFile(ExeFile &&) = delete;
 	ExeFile &operator=(const ExeFile &) = delete;
@@ -406,6 +424,8 @@ private:
 	OldReader reader_{};
 	std::span<const std::byte> mapped_;
 	ReadGuard guard_ = nullptr;
+	// Where the file starts in what reader_ reads.
+	std::uint64_t base_ = 0;
 	std::uint64_t size_;
 	std::span<std::byte> window_;
 	// Bytes of each of the window's two parts when a read ahead shares it, else 0.
