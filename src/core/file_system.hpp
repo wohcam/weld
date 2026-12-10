@@ -120,6 +120,44 @@ private:
 	std::span<std::byte> mapped_;
 };
 
+// A file read and written at offsets by this process alone, such as a file rebuilt in place or its journal.
+class UpdateFile {
+public:
+	// Opens the file for reading and writing; with create, makes it when it is not there.
+	static std::expected<UpdateFile, Error> open(const std::filesystem::path &path, bool create) noexcept;
+
+	UpdateFile(const UpdateFile &) = delete;
+	UpdateFile(UpdateFile &&other) noexcept;
+	UpdateFile &operator=(const UpdateFile &) = delete;
+	UpdateFile &operator=(UpdateFile &&) = delete;
+	~UpdateFile();
+
+	std::uint64_t size() const noexcept { return size_; }
+	bool read(std::uint64_t offset, std::span<std::byte> buffer) noexcept;
+	bool write(std::uint64_t offset, std::span<const std::byte> data) noexcept;
+	// Not while the file is mapped. A larger size has its room on disk, where the system can say so.
+	bool resize(std::uint64_t size) noexcept;
+	// Flushes what was written, and the file's size, to the disk.
+	bool sync() noexcept;
+	// Maps the whole file for reading, until unmap() or the end of the object. Writes show through the mapping.
+	std::expected<std::span<const std::byte>, Error> map() noexcept;
+	void unmap() noexcept;
+	// "cannot <what> <path>: <system message>" after a failed call.
+	Error error(std::string_view what) const noexcept;
+
+private:
+	UpdateFile(std::intptr_t handle, std::uint64_t size, std::filesystem::path path) noexcept;
+
+	std::intptr_t handle_;
+	std::uint64_t size_;
+	std::filesystem::path path_;
+	std::error_code error_;
+	std::span<const std::byte> mapped_;
+};
+
+// Makes the files created in folder, renamed into it or out of it survive a crash, where the system needs that.
+std::expected<void, Error> sync_folder(const std::filesystem::path &folder) noexcept;
+
 Error system_error(std::string_view what, const std::filesystem::path &path, std::error_code error) noexcept;
 
 #if defined(__linux__) || defined(_WIN32)

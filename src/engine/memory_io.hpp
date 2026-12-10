@@ -13,10 +13,12 @@
 import std;
 #else
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -134,6 +136,28 @@ std::expected<bool, Error> apply_parallel(std::span<const std::byte> old_data, R
 					  std::span<const std::byte> patch, OutputTarget out,
 					  const ApplyOptions &options, unsigned threads,
 					  std::uint64_t max_new = std::numeric_limits<std::uint64_t>::max()) noexcept;
+
+// A patch held whole in memory with every frame decoded: its header, its index, each chunk's sections (in the patch
+// for frames of codec 0, else in content), and for an executable-aware patch the fields where old' differs from old,
+// in location order.
+struct DecodedPatch {
+	Header header;
+	std::vector<ChunkEntry> chunks;
+	std::vector<std::array<std::span<const std::byte>, kSections>> sections;
+	// Where each chunk's group starts in the patch, for errors.
+	std::vector<std::uint64_t> chunk_offsets;
+	std::vector<OverlayField> overlay;
+	std::unique_ptr<std::byte[]> content;
+	// Heap bytes the decoded patch takes, about.
+	std::uint64_t memory = 0;
+};
+
+// Decodes a patch held whole in memory on up to threads threads and, with read_old, works old' out of old_data and
+// with options.verify_old checks its hash; nothing is rebuilt. The sections of frames of codec 0 point into patch.
+// When old_data is a mapped file, guard runs every read of it. A transformed patch is not valid here.
+std::expected<DecodedPatch, Error> decode_patch(std::span<const std::byte> old_data, ReadGuard guard,
+						std::span<const std::byte> patch, const ApplyOptions &options,
+						unsigned threads, bool read_old = true) noexcept;
 
 // How diff lays out and checks a patch.
 struct DiffLayout {

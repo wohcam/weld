@@ -8,6 +8,7 @@
 #if WELD_IMPORT_STD
 import std;
 #else
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #endif
@@ -33,6 +34,18 @@ WELD_EXPORT struct FileOptions {
 	bool resume = false;
 };
 
+WELD_EXPORT struct InPlaceOptions {
+	// Bytes the journal may take on disk, or 0 for no limit. It holds the old bytes that a chunk overwrites before
+	// another reads them, the old bytes one chunk reads from its own place, and an executable-aware patch's changed
+	// fields of old.
+	std::uint64_t scratch_budget = 0;
+	// Flush the file and the journal at each step, so that a power loss cannot lose what the journal records.
+	bool flush = false;
+	// The journal, or empty for the file's name with ".weld-journal" added.
+	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
+	std::filesystem::path journal{};
+};
+
 // Reads and checks the patch header from a file. Concurrent calls are safe.
 WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> inspect_file(const std::filesystem::path &patch) noexcept;
 
@@ -50,6 +63,17 @@ WELD_EXPORT [[nodiscard]] std::expected<void, Error> apply_file(const std::files
 								const std::filesystem::path &new_file,
 								const ApplyOptions &options = {},
 								const FileOptions &file_options = {}) noexcept;
+
+// Rebuilds the new file in the old file's place, so that it needs room on disk for a journal beside the file rather
+// than for a second copy. Before it writes, it checks that the patch rebuilds the new file and saves in the journal
+// the old bytes it would overwrite before reading them; it then writes the chunks in an order that reads every other
+// old byte first, recording each chunk in the journal. Should it stop for any reason, a crash, a full disk or a
+// cancellation among them, calling it again with the same patch goes on from the journal, and until then the file is
+// neither old nor new. On success the journal is deleted. Patches that rebuild compressed streams are kUnsupported.
+WELD_EXPORT [[nodiscard]] std::expected<void, Error> apply_in_place(const std::filesystem::path &file,
+								    const std::filesystem::path &patch,
+								    const ApplyOptions &options = {},
+								    const InPlaceOptions &in_place = {}) noexcept;
 
 // Maps both inputs into memory; the output and concurrency rules follow apply_file. With options.memory_budget it
 // drops their pages from memory as it goes. When they are larger together than the budget, it also keeps the search

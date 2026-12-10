@@ -89,6 +89,8 @@ struct Plan {
 	std::vector<std::uint32_t> chunk_group;
 	std::uint64_t content_total = 0;
 	unsigned workers = 1;
+	// What the applier holds for the plan, without the new file.
+	std::uint64_t memory = 0;
 
 	const Frame &frame(std::size_t f) const noexcept { return groups[f / kSections].frames[f % kSections]; }
 };
@@ -100,28 +102,33 @@ std::uint64_t finder_room(const Header &header) noexcept
 			add(times(header.exe.overlay_fields, sizeof(OverlayField)), kSortCountBytes<OverlayField>));
 }
 
-std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptions &options, unsigned threads,
-			      std::uint64_t max_new)
+Error over_limit() noexcept
 {
-	if (threads < 2) {
-		return std::nullopt;
-	}
+	return make_error(ErrorCode::kLimits, 0, "the patch needs more memory than the limit allows");
+}
+
+std::expected<Plan, Error> make_plan(std::span<const std::byte> patch, const ApplyOptions &options, unsigned threads,
+				     std::uint64_t max_new)
+{
 	SpanSource source{patch};
 	std::array<std::byte, kHeaderBufferSize> buffer{};
 	PatchInput input(patch_reader(source), buffer);
 	std::expected<Header, Error> header = decode_header(input);
+	if (!header) {
+		return std::unexpected(std::move(header.error()));
+	}
 	const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit : default_apply_memory_limit();
-	if (!header || header->chunk_count() < 2 || header->new_size > max_new || memory_needed(*header) > limit) {
-		return std::nullopt;
+	if (header->new_size > max_new || memory_needed(*header) > limit) {
+		return std::unexpected(over_limit());
 	}
 	Plan plan;
 	plan.header = *header;
 	const auto count = static_cast<std::size_t>(header->chunk_count());
 	plan.groups.resize(count);
 	plan.chunks.resize(count);
-	const std::expected<std::size_t, Error> groups = decode_index(input, *header, plan.groups, plan.chunks);
+	std::expected<std::size_t, Error> groups = decode_index(input, *header, plan.groups, plan.chunks);
 	if (!groups) {
-		return std::nullopt;
+		return std::unexpected(std::move(groups.error()));
 	}
 	plan.groups.resize(*groups);
 	std::uint64_t at = input.offset();
@@ -129,10 +136,13 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 		at = add(at, size);
 		return at <= patch.size();
 	};
+	const auto cut_short = [&] {
+		return std::unexpected(invalid(patch.size(), "the patch ends early"));
+	};
 	if (header->executable_aware()) {
 		plan.map_at = static_cast<std::size_t>(at);
 		if (!skip(header->exe.map_frame.size)) {
-			return std::nullopt;
+			return cut_short();
 		}
 	}
 	const std::vector<Sections> sections = group_sections(plan.groups, plan.chunks);
@@ -151,7 +161,7 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 	for (std::size_t f = 0; f < frames; ++f) {
 		plan.frame_at[f] = static_cast<std::size_t>(at);
 		if (!skip(plan.frame(f).size)) {
-			return std::nullopt;
+			return cut_short();
 		}
 		plan.content_size[f] = sections[f / kSections][f % kSections];
 		if (plan.frame(f).codec != Codec::kRaw) {
@@ -162,7 +172,7 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 		}
 	}
 	if (at != patch.size()) {
-		return std::nullopt;
+		return std::unexpected(invalid(at, "the patch goes on after its last frame"));
 	}
 	std::size_t chunk = 0;
 	for (std::size_t g = 0; g < plan.groups.size(); ++g) {
@@ -193,8 +203,9 @@ std::optional<Plan> make_plan(std::span<const std::byte> patch, const ApplyOptio
 		std::min<std::uint64_t>(threads, add(add(coded_frames, count), options.verify_old ? old_tasks : 0)));
 	memory = add(memory, times(add(plan.workers, header->executable_aware() ? 2 : 0), kThreadAllowance));
 	if (memory > limit) {
-		return std::nullopt;
+		return std::unexpected(over_limit());
 	}
+	plan.memory = memory;
 	return plan;
 }
 
@@ -305,6 +316,112 @@ std::optional<FrameFault> decode_frame_into(Codec codec, std::span<const std::by
 				  .at = taken};
 	}
 	return std::nullopt;
+}
+
+// Works old' out of old with the plan's maps: the fields where it differs from old, in location order.
+std::expected<void, Error> predict_fields(const Plan &plan, std::span<const std::byte> patch,
+					  std::span<const std::byte> old, ReadGuard guard, Workers &workers,
+					  Overlay &overlay)
+{
+	const ExeGroup &exe = plan.header.exe;
+	const auto failed = [&](ErrorCode code, const char *what) {
+		return std::unexpected(make_error(code, plan.map_at, what));
+	};
+	const std::span<const std::byte> frame =
+		patch.subspan(plan.map_at, static_cast<std::size_t>(exe.map_frame.size));
+	std::vector<std::byte> decoded;
+	std::span<const std::byte> map_bytes = frame;
+	if (exe.map_frame.codec != Codec::kRaw) {
+		decoded.resize(static_cast<std::size_t>(exe.map_size));
+		const std::optional<FrameFault> fault =
+			decode_frame_into(exe.map_frame.codec, frame, decoded, plan.header.window_log,
+					  [](std::size_t /*produced*/) { return true; });
+		if (fault) {
+			return failed(fault->code, fault->code == ErrorCode::kOutOfMemory
+							   ? fault->what
+							   : "the map's frame does not hold the map");
+		}
+		map_bytes = decoded;
+	} else if (frame.size() != exe.map_size) {
+		return failed(ErrorCode::kInvalidPatch, "the map's frame does not hold the map");
+	}
+	const std::vector<ExeElement> elements = exe_elements(plan.header);
+	std::vector<std::vector<Block>> maps(elements.size());
+	std::size_t at = 0;
+	for (std::size_t e = 0; e < elements.size(); ++e) {
+		const std::size_t end = at + static_cast<std::size_t>(elements[e].map_size);
+		const auto next = [&]() -> std::optional<std::byte> {
+			if (at == end) {
+				return std::nullopt;
+			}
+			return map_bytes[at++];
+		};
+		maps[e].reserve(static_cast<std::size_t>(elements[e].map_blocks));
+		MapDecoder blocks;
+		for (std::uint64_t i = 0; i < elements[e].map_blocks; ++i) {
+			const std::optional<Block> block = blocks.next(next);
+			if (!block) {
+				return failed(ErrorCode::kInvalidPatch,
+					      "the map has a malformed block or one that ends past 2^64");
+			}
+			maps[e].push_back(*block);
+		}
+		if (at != end) {
+			return failed(ErrorCode::kInvalidPatch, "the map's blocks do not take up its size");
+		}
+	}
+	const auto taken_size = static_cast<std::size_t>(taken_bytes(old.size()));
+	Buffer room;
+	if (!room.allocate(finder_room(plan.header), BufferSizes{}.map_from, taken_size)) {
+		throw std::bad_alloc();
+	}
+	std::vector<std::byte> window(guard != nullptr ? ExeFile::kSmallLoad : 0);
+	std::size_t found_total = 0;
+	for (std::size_t e = 0; e < elements.size(); ++e) {
+		const ExeElement &element = elements[e];
+		const std::span<const std::byte> bytes =
+			old.subspan(static_cast<std::size_t>(element.offset), static_cast<std::size_t>(element.length));
+		std::optional<ExeFile> old_view;
+		if (guard == nullptr) {
+			old_view.emplace(bytes);
+		} else {
+			old_view.emplace(bytes, guard, window);
+		}
+		TableBudget budget(element.table_entries);
+		const std::expected<Image, ImageError> image = parse_image(*old_view, budget);
+		if (old_view->failed()) {
+			return failed(ErrorCode::kIo, "reading the old file failed");
+		}
+		if (!image || static_cast<std::uint64_t>(image->format) != element.format) {
+			return failed(ErrorCode::kOldMismatch,
+				      image || image.error() != ImageError::kBudget
+					      ? "the old file is not the kind of executable the patch is for"
+					      : "the old file's tables need more memory than the patch states");
+		}
+		const std::span<std::byte> taken =
+			room.span().first(static_cast<std::size_t>(taken_bytes(element.length)));
+		if (e != 0) {
+			std::ranges::fill(taken, std::byte{0});
+		}
+		const std::span<OverlayField> slots =
+			overlay.room().subspan(found_total, static_cast<std::size_t>(element.overlay_fields));
+		std::size_t found_count = 0;
+		const bool found =
+			predict(*image, *old_view, maps[e], taken, budget, slots, found_count, &workers, room.span());
+		if (old_view->failed()) {
+			return failed(ErrorCode::kIo, "reading the old file failed");
+		}
+		if (!found) {
+			return failed(ErrorCode::kOldMismatch,
+				      "the old file has more changed fields or table entries than the patch states");
+		}
+		for (OverlayField &field : slots.first(found_count)) {
+			field.place += element.offset << 1U;
+		}
+		found_total += found_count;
+	}
+	overlay.set_count(found_total);
+	return {};
 }
 
 class Applier {
@@ -707,106 +824,7 @@ private:
 
 	std::expected<void, Error> predict_old(Workers &workers, Overlay &overlay)
 	{
-		const ExeGroup &exe = header_.exe;
-		const auto failed = [&](ErrorCode code, const char *what) {
-			return std::unexpected(make_error(code, plan_.map_at, what));
-		};
-		const std::span<const std::byte> frame =
-			patch_.subspan(plan_.map_at, static_cast<std::size_t>(exe.map_frame.size));
-		std::vector<std::byte> decoded;
-		std::span<const std::byte> map_bytes = frame;
-		if (exe.map_frame.codec != Codec::kRaw) {
-			decoded.resize(static_cast<std::size_t>(exe.map_size));
-			const std::optional<FrameFault> fault =
-				decode_frame_into(exe.map_frame.codec, frame, decoded, header_.window_log,
-						  [](std::size_t /*produced*/) { return true; });
-			if (fault) {
-				return failed(fault->code, fault->code == ErrorCode::kOutOfMemory
-								   ? fault->what
-								   : "the map's frame does not hold the map");
-			}
-			map_bytes = decoded;
-		} else if (frame.size() != exe.map_size) {
-			return failed(ErrorCode::kInvalidPatch, "the map's frame does not hold the map");
-		}
-		const std::vector<ExeElement> elements = exe_elements(header_);
-		std::vector<std::vector<Block>> maps(elements.size());
-		std::size_t at = 0;
-		for (std::size_t e = 0; e < elements.size(); ++e) {
-			const std::size_t end = at + static_cast<std::size_t>(elements[e].map_size);
-			const auto next = [&]() -> std::optional<std::byte> {
-				if (at == end) {
-					return std::nullopt;
-				}
-				return map_bytes[at++];
-			};
-			maps[e].reserve(static_cast<std::size_t>(elements[e].map_blocks));
-			MapDecoder blocks;
-			for (std::uint64_t i = 0; i < elements[e].map_blocks; ++i) {
-				const std::optional<Block> block = blocks.next(next);
-				if (!block) {
-					return failed(ErrorCode::kInvalidPatch,
-						      "the map has a malformed block or one that ends past 2^64");
-				}
-				maps[e].push_back(*block);
-			}
-			if (at != end) {
-				return failed(ErrorCode::kInvalidPatch, "the map's blocks do not take up its size");
-			}
-		}
-		const auto taken_size = static_cast<std::size_t>(taken_bytes(old_.size()));
-		Buffer room;
-		if (!room.allocate(finder_room(header_), BufferSizes{}.map_from, taken_size)) {
-			throw std::bad_alloc();
-		}
-		std::vector<std::byte> window(guard_ != nullptr ? ExeFile::kSmallLoad : 0);
-		std::size_t found_total = 0;
-		for (std::size_t e = 0; e < elements.size(); ++e) {
-			const ExeElement &element = elements[e];
-			const std::span<const std::byte> bytes = old_.subspan(static_cast<std::size_t>(element.offset),
-									      static_cast<std::size_t>(element.length));
-			std::optional<ExeFile> old_view;
-			if (guard_ == nullptr) {
-				old_view.emplace(bytes);
-			} else {
-				old_view.emplace(bytes, guard_, window);
-			}
-			TableBudget budget(element.table_entries);
-			const std::expected<Image, ImageError> image = parse_image(*old_view, budget);
-			if (old_view->failed()) {
-				return failed(ErrorCode::kIo, "reading the old file failed");
-			}
-			if (!image || static_cast<std::uint64_t>(image->format) != element.format) {
-				return failed(ErrorCode::kOldMismatch,
-					      image || image.error() != ImageError::kBudget
-						      ? "the old file is not the kind of executable the patch is for"
-						      : "the old file's tables need more memory than the patch states");
-			}
-			const std::span<std::byte> taken =
-				room.span().first(static_cast<std::size_t>(taken_bytes(element.length)));
-			if (e != 0) {
-				std::ranges::fill(taken, std::byte{0});
-			}
-			const std::span<OverlayField> slots =
-				overlay.room().subspan(found_total, static_cast<std::size_t>(element.overlay_fields));
-			std::size_t found_count = 0;
-			const bool found = predict(*image, *old_view, maps[e], taken, budget, slots, found_count,
-						   &workers, room.span());
-			if (old_view->failed()) {
-				return failed(ErrorCode::kIo, "reading the old file failed");
-			}
-			if (!found) {
-				return failed(
-					ErrorCode::kOldMismatch,
-					"the old file has more changed fields or table entries than the patch states");
-			}
-			for (OverlayField &field : slots.first(found_count)) {
-				field.place += element.offset << 1U;
-			}
-			found_total += found_count;
-		}
-		overlay.set_count(found_total);
-		return {};
+		return predict_fields(plan_, patch_, old_, guard_, workers, overlay);
 	}
 
 	const Plan &plan_;
@@ -842,8 +860,11 @@ std::expected<bool, Error> apply_parallel(std::span<const std::byte> old_data, R
 					  const ApplyOptions &options, unsigned threads, std::uint64_t max_new) noexcept
 {
 	try {
-		const std::optional<Plan> plan = make_plan(patch, options, threads, max_new);
-		if (!plan) {
+		if (threads < 2) {
+			return false;
+		}
+		const std::expected<Plan, Error> plan = make_plan(patch, options, threads, max_new);
+		if (!plan || plan->chunks.size() < 2) {
 			return false;
 		}
 		Applier applier(*plan, old_data, guard, patch, options);
@@ -851,6 +872,141 @@ std::expected<bool, Error> apply_parallel(std::span<const std::byte> old_data, R
 			return std::unexpected(std::move(applied.error()));
 		}
 		return true;
+	} catch (const std::exception &) {
+		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	}
+}
+
+std::expected<DecodedPatch, Error> decode_patch(std::span<const std::byte> old_data, ReadGuard guard,
+						std::span<const std::byte> patch, const ApplyOptions &options,
+						unsigned threads, bool read_old) noexcept
+{
+	try {
+		std::expected<Plan, Error> plan =
+			make_plan(patch, options, threads, std::numeric_limits<std::uint64_t>::max());
+		if (!plan) {
+			return std::unexpected(std::move(plan.error()));
+		}
+		const Header &header = plan->header;
+		if (read_old && old_data.size() != header.old_size) {
+			return std::unexpected(
+				make_error(ErrorCode::kOldMismatch, 0, "the old file's size does not match the patch"));
+		}
+		const bool verify_old = read_old && options.verify_old;
+		const auto guarded = [&](void (*read)(void *context), void *context) {
+			if (guard == nullptr) {
+				read(context);
+				return true;
+			}
+			return guard(old_data, read, context);
+		};
+		DecodedPatch decoded;
+		decoded.content =
+			std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(plan->content_total));
+		std::vector<std::size_t> coded;
+		for (std::size_t f = 0; f < plan->frame_at.size(); ++f) {
+			if (plan->frame(f).codec != Codec::kRaw) {
+				coded.push_back(f);
+			}
+		}
+		std::vector<std::optional<Error>> frame_errors(coded.size());
+		std::vector<Hash> old_leaves(verify_old ? static_cast<std::size_t>(leaves_of(old_data.size())) : 0);
+		const std::size_t old_tasks = (old_leaves.size() + kOldLeavesPerTask - 1) / kOldLeavesPerTask;
+		std::atomic<bool> old_failed{false};
+		Workers workers(std::max(1U, plan->workers), Workers::Wait::kSpin);
+		if (read_old && header.executable_aware()) {
+			Overlay overlay(static_cast<std::size_t>(header.exe.overlay_fields));
+			if (std::expected<void, Error> predicted =
+				    predict_fields(*plan, patch, old_data, guard, workers, overlay);
+			    !predicted) {
+				return std::unexpected(std::move(predicted.error()));
+			}
+			decoded.overlay.assign(overlay.fields().begin(), overlay.fields().end());
+		}
+		workers.run(coded.size() + old_tasks, [&](std::size_t task) {
+			if (task >= coded.size()) {
+				struct Job {
+					std::span<const std::byte> old;
+					std::span<Hash> leaves;
+					std::size_t first = 0;
+				} job{old_data, old_leaves, (task - coded.size()) * kOldLeavesPerTask};
+				const auto read = [](void *context) {
+					const auto *j = static_cast<const Job *>(context);
+					const std::size_t last =
+						std::min(j->first + kOldLeavesPerTask, j->leaves.size());
+					for (std::size_t i = j->first; i < last; ++i) {
+						const std::size_t at = i * kLeafSize;
+						j->leaves[i] = leaf_digest(
+							i, j->old.subspan(at, std::min(kLeafSize, j->old.size() - at)));
+					}
+				};
+				if (!guarded(read, &job)) {
+					old_failed.store(true, std::memory_order_relaxed);
+				}
+				return;
+			}
+			const std::size_t f = coded[task];
+			const std::span<std::byte> content =
+				std::span(decoded.content.get(), static_cast<std::size_t>(plan->content_total))
+					.subspan(static_cast<std::size_t>(plan->content_at[f]),
+						 static_cast<std::size_t>(plan->content_size[f]));
+			try {
+				const std::optional<FrameFault> fault = decode_frame_into(
+					plan->frame(f).codec,
+					patch.subspan(plan->frame_at[f], static_cast<std::size_t>(plan->frame(f).size)),
+					content, header.window_log,
+					[&](std::size_t /*produced*/) { return !options.stop.stop_requested(); });
+				if (fault) {
+					frame_errors[task] =
+						make_error(fault->code, plan->frame_at[f] + fault->at, fault->what);
+				}
+			} catch (const std::exception &) {
+				frame_errors[task] =
+					make_error(ErrorCode::kOutOfMemory, plan->frame_at[f], "out of memory");
+			}
+		});
+		if (options.stop.stop_requested()) {
+			return std::unexpected(make_error(ErrorCode::kCancelled, 0, "cancelled"));
+		}
+		for (std::optional<Error> &error : frame_errors) {
+			if (error) {
+				return std::unexpected(std::move(*error));
+			}
+		}
+		if (old_failed.load(std::memory_order_relaxed)) {
+			return std::unexpected(make_error(ErrorCode::kIo, 0, "reading the old file failed"));
+		}
+		if (verify_old) {
+			HashTree tree;
+			for (const Hash &leaf : old_leaves) {
+				tree.push(leaf);
+			}
+			if (!header.matches(header.old_hash, tree.root(old_data.size()))) {
+				return std::unexpected(make_error(ErrorCode::kOldMismatch, 0,
+								  "the old file's hash does not match the patch"));
+			}
+		}
+		decoded.sections.resize(plan->chunks.size());
+		for (std::size_t c = 0; c < plan->chunks.size(); ++c) {
+			for (std::size_t s = 0; s < kSections; ++s) {
+				const std::size_t f = (plan->chunk_group[c] * kSections) + s;
+				const auto at = static_cast<std::size_t>(plan->chunk_at[c][s]);
+				const auto size = static_cast<std::size_t>(plan->chunks[c].sizes[s]);
+				decoded.sections[c][s] =
+					plan->frame(f).codec == Codec::kRaw
+						? patch.subspan(plan->frame_at[f] + at, size)
+						: std::span<const std::byte>(
+							  decoded.content.get() + plan->content_at[f] + at, size);
+			}
+		}
+		decoded.header = header;
+		decoded.chunks = std::move(plan->chunks);
+		decoded.chunk_offsets.resize(decoded.chunks.size());
+		for (std::size_t c = 0; c < decoded.chunks.size(); ++c) {
+			decoded.chunk_offsets[c] = plan->frame_at[plan->chunk_group[c] * kSections];
+		}
+		decoded.memory = add(plan->memory, times(decoded.overlay.size(), sizeof(OverlayField)));
+		return decoded;
 	} catch (const std::exception &) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}

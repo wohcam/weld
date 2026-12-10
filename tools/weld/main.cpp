@@ -26,6 +26,8 @@ constexpr int kUsage = 2;
 constexpr std::string_view kHelp = R"(Usage:
   weld diff <old> <new> <patch>    write a patch that turns old into new
   weld apply <old> <patch> <new>   rebuild new from old and the patch
+  weld apply --in-place <file> <patch>
+                                   rebuild new over old in its place, journaled so that it can go on after a crash
   weld info <patch>                show what a patch holds
   weld verify <patch>              check a patch as far as it can be without old
 
@@ -43,6 +45,9 @@ Options:
   --no-streams      diff codes the compressed streams of zip and gzip members as they are
   --no-map-old      apply reads old without a memory mapping (Linux only)
   --resume          apply keeps an unfinished new file as <new>.weld-partial and goes on from it
+  --scratch-budget MIB
+                    the most disk an in-place apply's journal may take, 0 for no limit (default 0)
+  --flush           apply flushes what it writes to disk before it reports success, and at each step in place
   --old PATH        verify also rebuilds the new file from this old file, keeping nothing
   --version         print the version
   --help            print this help
@@ -56,6 +61,8 @@ struct Arguments {
 	bool codec_given = false;
 	weld::ApplyOptions apply;
 	weld::FileOptions file;
+	bool in_place = false;
+	weld::InPlaceOptions in_place_options;
 };
 
 int usage(std::string_view problem)
@@ -178,6 +185,18 @@ int run(std::span<char *> argv)
 			arguments.file.map_old = false;
 		} else if (argument == "--resume") {
 			arguments.file.resume = true;
+		} else if (argument == "--in-place") {
+			arguments.in_place = true;
+		} else if (argument == "--flush") {
+			arguments.file.flush = true;
+			arguments.in_place_options.flush = true;
+		} else if (argument == "--scratch-budget") {
+			int mib = 0;
+			if (i + 1 == argv.size() || !parse_int(argv[i + 1], mib) || mib < 0) {
+				return usage("--scratch-budget needs a number of MiB");
+			}
+			arguments.in_place_options.scratch_budget = static_cast<std::uint64_t>(mib) << 20;
+			++i;
 		} else if (argument == "--no-exe") {
 			arguments.diff.executable_aware = false;
 		} else if (argument == "--no-streams") {
@@ -238,7 +257,15 @@ int run(std::span<char *> argv)
 		}
 	}
 
-	const std::size_t needed = arguments.command == "info" || arguments.command == "verify" ? 1 : 3;
+	std::size_t needed = 3;
+	if (arguments.command == "info" || arguments.command == "verify") {
+		needed = 1;
+	} else if (arguments.in_place) {
+		needed = 2;
+	}
+	if (arguments.in_place && arguments.command != "apply") {
+		return usage("--in-place is an option of apply");
+	}
 	if (arguments.command != "diff" && arguments.command != "apply" && arguments.command != "info" &&
 	    arguments.command != "verify") {
 		return usage(arguments.command.empty() ? "no command"
@@ -257,6 +284,11 @@ int run(std::span<char *> argv)
 	arguments.apply.threads = arguments.diff.threads;
 	if (arguments.command == "verify") {
 		return info(weld::verify_file(arguments.paths[0], arguments.old, arguments.apply));
+	}
+	if (arguments.in_place) {
+		const std::expected<void, weld::Error> result = weld::apply_in_place(
+			arguments.paths[0], arguments.paths[1], arguments.apply, arguments.in_place_options);
+		return result ? 0 : failure(result.error());
 	}
 	const std::expected<void, weld::Error> result =
 		arguments.command == "diff" ? weld::diff_file(arguments.paths[0], arguments.paths[1],

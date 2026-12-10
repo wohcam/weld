@@ -33,6 +33,7 @@ add_library(weld STATIC
 	engine/diff.cpp
 	engine/file.cpp
 	engine/parallel_apply.cpp
+	inplace/inplace.cpp
 	transform/deflate.cpp
 	transform/deflate_codes.cpp
 	transform/deflate_recipe.cpp

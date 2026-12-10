@@ -1,5 +1,6 @@
 #include <fcntl.h>
 #include <setjmp.h> // NOLINT(modernize-deprecated-headers): sigjmp_buf and sigsetjmp are POSIX, not in <csetjmp>.
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <ucontext.h>
@@ -26,6 +27,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #endif
@@ -54,7 +56,13 @@ Error out_of_memory() noexcept
 // Makes a rename into the folder of path survive a crash.
 std::expected<void, Error> flush_folder(const std::filesystem::path &path)
 {
-	const std::filesystem::path folder = path.has_parent_path() ? path.parent_path() : ".";
+	return sync_folder(path.has_parent_path() ? path.parent_path() : ".");
+}
+
+} // namespace
+
+std::expected<void, Error> sync_folder(const std::filesystem::path &folder) noexcept
+{
 	const int handle = ::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (handle < 0) {
 		return std::unexpected(system_error("cannot flush", folder, last_error()));
@@ -68,8 +76,6 @@ std::expected<void, Error> flush_folder(const std::filesystem::path &path)
 	}
 	return {};
 }
-
-} // namespace
 
 Error system_error(std::string_view what, const std::filesystem::path &path, std::error_code error) noexcept
 {
@@ -553,6 +559,150 @@ std::expected<void, Error> OutputFile::commit() noexcept
 Error OutputFile::error() const noexcept
 {
 	return system_error("cannot write", temporary_, error_);
+}
+
+UpdateFile::UpdateFile(std::intptr_t handle, std::uint64_t size, std::filesystem::path path) noexcept
+	: handle_(handle), size_(size), path_(std::move(path))
+{
+}
+
+UpdateFile::UpdateFile(UpdateFile &&other) noexcept
+	: handle_(std::exchange(other.handle_, kInvalid)),
+	  size_(other.size_),
+	  path_(std::move(other.path_)),
+	  error_(other.error_),
+	  mapped_(std::exchange(other.mapped_, {}))
+{
+}
+
+UpdateFile::~UpdateFile()
+{
+	unmap();
+	if (handle_ != kInvalid) {
+		close(native(handle_));
+	}
+}
+
+std::expected<UpdateFile, Error> UpdateFile::open(const std::filesystem::path &path, bool create) noexcept
+{
+	try {
+		const int handle = ::open(path.c_str(), O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), 0644);
+		if (handle < 0) {
+			return std::unexpected(system_error("cannot open", path, last_error()));
+		}
+		// Another process that rewrites the file in place holds the same lock.
+		struct stat status{};
+		if (flock(handle, LOCK_EX | LOCK_NB) != 0 || fstat(handle, &status) != 0) {
+			const std::error_code error = last_error();
+			close(handle);
+			return std::unexpected(system_error("cannot open", path, error));
+		}
+		return UpdateFile(handle, static_cast<std::uint64_t>(status.st_size), path);
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+bool UpdateFile::read(std::uint64_t offset, std::span<std::byte> buffer) noexcept
+{
+	while (!buffer.empty()) {
+		const ssize_t read = pread(native(handle_), buffer.data(), std::min(buffer.size(), kMaxIo),
+					   static_cast<off_t>(offset));
+		if (read < 0 && errno == EINTR) {
+			continue;
+		}
+		if (read <= 0) {
+			error_ = read < 0 ? last_error() : std::make_error_code(std::errc::io_error);
+			return false;
+		}
+		offset += static_cast<std::uint64_t>(read);
+		buffer = buffer.subspan(static_cast<std::size_t>(read));
+	}
+	return true;
+}
+
+bool UpdateFile::write(std::uint64_t offset, std::span<const std::byte> data) noexcept
+{
+	while (!data.empty()) {
+		const ssize_t written =
+			pwrite(native(handle_), data.data(), std::min(data.size(), kMaxIo), static_cast<off_t>(offset));
+		if (written < 0 && errno == EINTR) {
+			continue;
+		}
+		if (written <= 0) {
+			error_ = written < 0 ? last_error() : std::make_error_code(std::errc::io_error);
+			return false;
+		}
+		offset += static_cast<std::uint64_t>(written);
+		data = data.subspan(static_cast<std::size_t>(written));
+		size_ = std::max(size_, offset);
+	}
+	return true;
+}
+
+bool UpdateFile::resize(std::uint64_t size) noexcept
+{
+#ifdef __linux__
+	if (size > size_) {
+		const int result =
+			posix_fallocate(native(handle_), static_cast<off_t>(size_), static_cast<off_t>(size - size_));
+		if (result == 0) {
+			size_ = size;
+			return true;
+		}
+		if (result != EOPNOTSUPP && result != EINVAL) {
+			error_ = std::error_code(result, std::generic_category());
+			return false;
+		}
+	}
+#endif
+	if (ftruncate(native(handle_), static_cast<off_t>(size)) != 0) {
+		error_ = last_error();
+		return false;
+	}
+	size_ = size;
+	return true;
+}
+
+bool UpdateFile::sync() noexcept
+{
+	if (fsync(native(handle_)) != 0) {
+		error_ = last_error();
+		return false;
+	}
+	return true;
+}
+
+std::expected<std::span<const std::byte>, Error> UpdateFile::map() noexcept
+{
+	if (size_ == 0) {
+		return std::span<const std::byte>{};
+	}
+	void *view = mmap(nullptr, static_cast<std::size_t>(size_), PROT_READ, MAP_SHARED, native(handle_), 0);
+	if (view == MAP_FAILED) {
+		error_ = last_error();
+		return std::unexpected(error("map"));
+	}
+	mapped_ = {static_cast<const std::byte *>(view), static_cast<std::size_t>(size_)};
+	return mapped_;
+}
+
+void UpdateFile::unmap() noexcept
+{
+	if (mapped_.data() != nullptr) {
+		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): munmap takes the mapping's address as it was made.
+		munmap(const_cast<std::byte *>(mapped_.data()), mapped_.size());
+		mapped_ = {};
+	}
+}
+
+Error UpdateFile::error(std::string_view what) const noexcept
+{
+	try {
+		return system_error(std::string("cannot ") + std::string(what), path_, error_);
+	} catch (const std::exception &) {
+		return make_error(ErrorCode::kIo, 0, what);
+	}
 }
 
 } // namespace weld::detail

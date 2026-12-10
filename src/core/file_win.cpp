@@ -17,6 +17,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -446,6 +447,155 @@ std::expected<void, Error> OutputFile::commit() noexcept
 Error OutputFile::error() const noexcept
 {
 	return system_error("cannot write", temporary_, error_);
+}
+
+UpdateFile::UpdateFile(std::intptr_t handle, std::uint64_t size, std::filesystem::path path) noexcept
+	: handle_(handle), size_(size), path_(std::move(path))
+{
+}
+
+UpdateFile::UpdateFile(UpdateFile &&other) noexcept
+	: handle_(std::exchange(other.handle_, kInvalid)),
+	  size_(other.size_),
+	  path_(std::move(other.path_)),
+	  error_(other.error_),
+	  mapped_(std::exchange(other.mapped_, {}))
+{
+}
+
+UpdateFile::~UpdateFile()
+{
+	unmap();
+	if (handle_ != kInvalid) {
+		CloseHandle(native(handle_));
+	}
+}
+
+std::expected<UpdateFile, Error> UpdateFile::open(const std::filesystem::path &path, bool create) noexcept
+{
+	try {
+		HANDLE file = CreateFileW(long_path(path).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+					  create ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE) {
+			return std::unexpected(system_error("cannot open", path, last_error()));
+		}
+		LARGE_INTEGER size{};
+		if (GetFileSizeEx(file, &size) == FALSE) {
+			const std::error_code error = last_error();
+			CloseHandle(file);
+			return std::unexpected(system_error("cannot read the size of", path, error));
+		}
+		return UpdateFile(reinterpret_cast<std::intptr_t>(file), static_cast<std::uint64_t>(size.QuadPart),
+				  path);
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+bool UpdateFile::read(std::uint64_t offset, std::span<std::byte> buffer) noexcept
+{
+	while (!buffer.empty()) {
+		OVERLAPPED at{};
+		at.Offset = static_cast<DWORD>(offset);
+		at.OffsetHigh = static_cast<DWORD>(offset >> 32U);
+		DWORD read = 0;
+		const auto length = static_cast<DWORD>(std::min<std::size_t>(buffer.size(), kMaxIo));
+		if (ReadFile(native(handle_), buffer.data(), length, &read, &at) == FALSE || read == 0) {
+			error_ = read == 0 && GetLastError() == ERROR_HANDLE_EOF
+					 ? std::make_error_code(std::errc::io_error)
+					 : last_error();
+			return false;
+		}
+		offset += read;
+		buffer = buffer.subspan(read);
+	}
+	return true;
+}
+
+bool UpdateFile::write(std::uint64_t offset, std::span<const std::byte> data) noexcept
+{
+	while (!data.empty()) {
+		OVERLAPPED at{};
+		at.Offset = static_cast<DWORD>(offset);
+		at.OffsetHigh = static_cast<DWORD>(offset >> 32U);
+		DWORD written = 0;
+		const auto length = static_cast<DWORD>(std::min<std::size_t>(data.size(), kMaxIo));
+		if (WriteFile(native(handle_), data.data(), length, &written, &at) == FALSE || written == 0) {
+			error_ = last_error();
+			return false;
+		}
+		offset += written;
+		data = data.subspan(written);
+		size_ = std::max(size_, offset);
+	}
+	return true;
+}
+
+bool UpdateFile::resize(std::uint64_t size) noexcept
+{
+	LARGE_INTEGER end{};
+	end.QuadPart = static_cast<LONGLONG>(size);
+	if (SetFilePointerEx(native(handle_), end, nullptr, FILE_BEGIN) == FALSE ||
+	    SetEndOfFile(native(handle_)) == FALSE) {
+		error_ = last_error();
+		return false;
+	}
+	size_ = size;
+	return true;
+}
+
+bool UpdateFile::sync() noexcept
+{
+	if (FlushFileBuffers(native(handle_)) == FALSE) {
+		error_ = last_error();
+		return false;
+	}
+	return true;
+}
+
+std::expected<std::span<const std::byte>, Error> UpdateFile::map() noexcept
+{
+	if (size_ == 0) {
+		return std::span<const std::byte>{};
+	}
+	HANDLE mapping = CreateFileMappingW(native(handle_), nullptr, PAGE_READONLY, 0, 0, nullptr);
+	if (mapping == nullptr) {
+		error_ = last_error();
+		return std::unexpected(error("map"));
+	}
+	void *view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+	if (view == nullptr) {
+		error_ = last_error();
+	}
+	CloseHandle(mapping);
+	if (view == nullptr) {
+		return std::unexpected(error("map"));
+	}
+	mapped_ = {static_cast<const std::byte *>(view), static_cast<std::size_t>(size_)};
+	return mapped_;
+}
+
+void UpdateFile::unmap() noexcept
+{
+	if (mapped_.data() != nullptr) {
+		UnmapViewOfFile(mapped_.data());
+		mapped_ = {};
+	}
+}
+
+Error UpdateFile::error(std::string_view what) const noexcept
+{
+	try {
+		return system_error(std::string("cannot ") + std::string(what), path_, error_);
+	} catch (const std::exception &) {
+		return make_error(ErrorCode::kIo, 0, what);
+	}
+}
+
+// Windows flushes no folder on its own; a rename that must survive a crash is written through instead.
+std::expected<void, Error> sync_folder(const std::filesystem::path & /*folder*/) noexcept
+{
+	return {};
 }
 
 } // namespace weld::detail
