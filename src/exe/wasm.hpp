@@ -38,6 +38,9 @@ std::optional<std::uint64_t> instructions(Src &src, std::uint64_t at, std::uint6
 	std::uint64_t p = at;
 	bool ok = true;
 	const auto u = [&](unsigned most) -> std::optional<leb::Number> {
+		if (p < end && src.at(p) < std::byte{0x80}) {
+			return leb::Number{.value = std::to_integer<std::uint64_t>(src.at(p++)), .bytes = 1};
+		}
 		const std::optional<leb::Number> n = leb::read_unsigned(src, p, end, most);
 		if (!n) {
 			ok = false;
@@ -47,6 +50,10 @@ std::optional<std::uint64_t> instructions(Src &src, std::uint64_t at, std::uint6
 		return n;
 	};
 	const auto s = [&](unsigned most) -> std::optional<leb::Number> {
+		if (p < end && src.at(p) < std::byte{0x80}) {
+			const auto b = std::to_integer<std::uint64_t>(src.at(p++));
+			return leb::Number{.value = b < 0x40 ? b : b | ~std::uint64_t{0x7F}, .bytes = 1};
+		}
 		const std::optional<leb::Number> n = leb::read_signed(src, p, end, most);
 		if (!n) {
 			ok = false;

@@ -1251,25 +1251,55 @@ public:
 	bool wasm_module()
 	{
 		std::vector<Range> bodies;
-		std::vector<Segment> segments;
-		{
-			Batch out(found_);
-			TakenSlice taken(taken_, false);
-			const bool listed = wasm_sections(out, taken, bodies, segments);
-			out.flush();
-			if (!listed || file_.failed()) {
-				return false;
-			}
+		if (!wasm_bodies(bodies)) {
+			return false;
 		}
-		// A body's fields are words that may reach up to 7 bytes past its end.
-		each(
-			bodies.size(), [&](std::size_t i) { return bodies[i].offset; },
-			[&](std::size_t i) { return std::min(size_, bodies[i].offset + bodies[i].size + 7); },
-			[](std::size_t, const FileView &) { return true; },
-			[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
-				wasm_body(src, bodies[i], out, taken);
-			});
-		if (file_.failed()) {
+		std::vector<Segment> segments;
+		bool listed = true;
+		// The other sections are read on this thread while the workers read the bodies, whose bytes they do not share.
+		const auto others = [&] {
+			Batch out(found_);
+			TakenSlice taken(taken_, workers_ != nullptr, size_, 0);
+			listed = wasm_sections(out, taken, segments);
+			wasm_names(out, taken);
+			out.flush();
+		};
+		if (file_.in_memory() && workers_ != nullptr && !bodies.empty()) {
+			// Pieces of about as many bytes each: a module's bodies range from a few bytes to many KiB.
+			const FileView view = file_.view(0, size_);
+			const std::uint64_t total = bodies.back().offset + bodies.back().size - bodies.front().offset;
+			const std::size_t want = pieces_wanted();
+			const std::uint64_t grain = std::max<std::uint64_t>(kCodeGrain, total / want);
+			std::array<std::size_t, kMaxPieces + 1> cuts{};
+			std::size_t pieces = 0;
+			for (std::size_t i = 1; i < bodies.size() && pieces + 1 < want; ++i) {
+				if (bodies[i].offset - bodies[cuts[pieces]].offset >= grain) {
+					cuts[++pieces] = i;
+				}
+			}
+			cuts[++pieces] = bodies.size();
+			run(
+				pieces,
+				[&](std::size_t k, Batch &out) {
+					const Range &last = bodies[cuts[k + 1] - 1];
+					TakenSlice taken(taken_, true, bodies[cuts[k]].offset, last.offset + last.size);
+					for (std::size_t i = cuts[k]; i < cuts[k + 1]; ++i) {
+						wasm_body(view, bodies[i], out, taken);
+					}
+				},
+				others);
+		} else {
+			// A body's fields are words that may reach up to 7 bytes past its end.
+			each(
+				bodies.size(), [&](std::size_t i) { return bodies[i].offset; },
+				[&](std::size_t i) { return std::min(size_, bodies[i].offset + bodies[i].size + 7); },
+				[](std::size_t, const FileView &) { return true; },
+				[&](auto &src, std::size_t i, Batch &out, TakenSlice &taken) {
+					wasm_body(src, bodies[i], out, taken);
+				});
+			others();
+		}
+		if (!listed || file_.failed()) {
 			return false;
 		}
 		each(
@@ -1282,13 +1312,6 @@ public:
 					absolute(src, out, taken, g.offset + k, 4, Kind::kData32, 0);
 				}
 			});
-		if (file_.failed()) {
-			return false;
-		}
-		Batch out(found_);
-		TakenSlice taken(taken_, false);
-		wasm_names(out, taken);
-		out.flush();
 		return !file_.failed();
 	}
 
@@ -2238,10 +2261,33 @@ private:
 			 .bits = static_cast<std::uint8_t>(8 * n.bytes)});
 	}
 
-	// The sections of a WebAssembly module other than its code and names, read on this thread, and the lists of its
-	// function bodies and of the active segments of memory 0 placed by an i32.const. A section's reading ends where
-	// it stops making sense.
-	bool wasm_sections(Batch &out, TakenSlice &taken, std::vector<Range> &bodies, std::vector<Segment> &segments)
+	// The function bodies of a WebAssembly module's code section, as far as their sizes lie inside it.
+	bool wasm_bodies(std::vector<Range> &bodies)
+	{
+		const Range code = image_.wasm.code;
+		const std::uint64_t end = code.offset + code.size;
+		std::uint64_t p = code.offset;
+		const std::optional<leb::Number> count = code.size != 0 ? leb::read_unsigned(file_, p, end, 5)
+									: std::nullopt;
+		p += count ? count->bytes : 0;
+		for (std::uint64_t i = 0; count && i < count->value; ++i) {
+			const std::optional<leb::Number> size = leb::read_unsigned(file_, p, end, 5);
+			if (!size || size->value > end - p - size->bytes) {
+				break;
+			}
+			if (!budget_.take(1, TableBudget::kRange)) {
+				return false;
+			}
+			p += size->bytes;
+			bodies.push_back({.offset = p, .size = size->value});
+			p += size->value;
+		}
+		return true;
+	}
+
+	// The sections of a WebAssembly module other than its code and names, and the list of the active segments of
+	// memory 0 placed by an i32.const. A section's reading ends where it stops making sense.
+	bool wasm_sections(Batch &out, TakenSlice &taken, std::vector<Segment> &segments)
 	{
 		const WasmModule &m = image_.wasm;
 		std::uint64_t p = 0;
@@ -2388,17 +2434,6 @@ private:
 					expression();
 				}
 			}
-		}
-		for (std::uint64_t i = 0, n = open(m.code); i < n && ok; ++i) {
-			const std::uint64_t size = u(5);
-			if (!ok || size > end - p) {
-				break;
-			}
-			if (!budget_.take(1, TableBudget::kRange)) {
-				return false;
-			}
-			bodies.push_back({.offset = p, .size = size});
-			p += size;
 		}
 		for (std::uint64_t i = 0, n = open(m.data); i < n && ok; ++i) {
 			const std::uint64_t flags = u(5);
