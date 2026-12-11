@@ -34,6 +34,15 @@ else()
 	list(APPEND missing Python)
 endif()
 
+find_program(WELD_CARGO cargo)
+if(WELD_CARGO)
+	weld_binding_test(rust COMMAND "${WELD_CARGO}" test --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml"
+		ENVIRONMENT "WELD_LIB_DIR=$<TARGET_LINKER_FILE_DIR:weld_shared>"
+		"CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/rust")
+else()
+	list(APPEND missing Rust)
+endif()
+
 if(missing)
 	list(JOIN missing ", " missing)
 	message(STATUS "Binding tests left out for want of a toolchain: ${missing}")
