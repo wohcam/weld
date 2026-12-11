@@ -52,6 +52,15 @@ else()
 	list(APPEND missing "C#")
 endif()
 
+# cgo needs a C compiler of the GNU kind, which MSVC builds do not have.
+find_program(WELD_GO go)
+if(WELD_GO AND NOT MSVC)
+	weld_binding_test(go COMMAND "${WELD_GO}" test -count=1 ./... WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/go"
+		ENVIRONMENT "CGO_LDFLAGS=-L${library_dir}" "GOFLAGS=-modcacherw")
+else()
+	list(APPEND missing Go)
+endif()
+
 if(missing)
 	list(JOIN missing ", " missing)
 	message(STATUS "Binding tests left out for want of a toolchain: ${missing}")
