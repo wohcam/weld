@@ -1,0 +1,11 @@
+{
+  "name": "weld",
+  "version": "1.0.0",
+  "description": "Binary diff and patch through weld's C interface",
+  "license": "MIT",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "scripts": {
+    "test": "node --test test/"
+  }
+}
