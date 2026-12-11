@@ -78,8 +78,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Formatting check
         run: |
-          git ls-files -z -- "include/*.hpp" "src/*.cpp" "src/*.hpp" "src/*.cppm" "tests/*.cpp" "tests/*.hpp" "tools/*.cpp" \
-            | xargs -0 clang-format --dry-run --Werror
+          git ls-files -z -- "include/*.h" "include/*.hpp" "src/*.cpp" "src/*.hpp" "src/*.cppm" "tests/*.c" "tests/*.cpp" \
+            "tests/*.hpp" "tools/*.cpp" "bindings/*.c" "bindings/*.h" | xargs -0 clang-format --dry-run --Werror
       - name: Layout and header hygiene check
         run: cmake -DSOURCE_DIR="$PWD" -P tests/check_layout.cmake
       - name: Secret scan
@@ -163,3 +163,330 @@ jobs:
       - name: Coverage report
         if: matrix.preset == 'clang-coverage'
         run: cat build/clang-coverage/coverage/report.txt
+
+  bindings:
+    name: linux bindings
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:44
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: wohcam/setup-fedora-toolchain@6c9c386c74cebf0c6fa0f845c1241dc012a7daeb # v1
+        with:
+          packages: >-
+            gcc-c++ libstdc++-static git ninja-build curl zip unzip tar pkgconf python3 cargo golang
+            java-25-openjdk-devel dotnet-sdk-8.0 swift-lang nodejs nodejs-devel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: CMake 4.5.0
+        run: |
+          name="cmake-4.5.0-linux-x86_64"
+          rm -rf "$RUNNER_TEMP/$name" "$RUNNER_TEMP/cmake.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.tar.gz"
+          echo "81f0d5b0960fb6adc8197030ffc827fba937640d51e73e39e0e9e40d88c66f6f  $RUNNER_TEMP/cmake.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+      - name: vcpkg at the manifest baseline
+        run: |
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          root="$RUNNER_TEMP/vcpkg"
+          rm -rf "$root"
+          git clone --quiet https://github.com/microsoft/vcpkg "$root"
+          git -C "$root" checkout --quiet "$baseline"
+          "$root/bootstrap-vcpkg.sh" -disableMetrics
+          mkdir -p "$RUNNER_TEMP/vcpkg-cache"
+          echo "VCPKG_ROOT=$root" >> "$GITHUB_ENV"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$RUNNER_TEMP/vcpkg-cache" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-gcc-release-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-gcc-release-
+      - run: cmake --preset gcc-release -DWELD_BUILD_SHARED=ON -DWELD_TEST_BINDINGS=ON
+      - run: cmake --build build/gcc-release
+      - run: ctest --test-dir build/gcc-release -L bindings --output-on-failure
+
+  linux-arm64:
+    name: linux arm64 gcc-release
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: fedora:44
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Toolchain
+        run: dnf -y -q install gcc-c++ libstdc++-static git ninja-build curl zip unzip tar pkgconf perl-core python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: CMake 4.5.0
+        run: |
+          name="cmake-4.5.0-linux-aarch64"
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.tar.gz"
+          echo "0c8447e7bba9701467b5ac6155d157aa9e309e71af4981f78bd4b9176107f553  $RUNNER_TEMP/cmake.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+      - name: vcpkg at the manifest baseline
+        run: |
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          git clone --quiet https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          git -C "$RUNNER_TEMP/vcpkg" checkout --quiet "$baseline"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+          # vcpkg has no prebuilt CMake or Ninja for arm64 Linux.
+          echo "VCPKG_FORCE_SYSTEM_BINARIES=1" >> "$GITHUB_ENV"
+      - run: cmake --preset gcc-release -DVCPKG_TARGET_TRIPLET=arm64-linux -DVCPKG_HOST_TRIPLET=arm64-linux
+      - run: cmake --build build/gcc-release
+      - run: ctest --test-dir build/gcc-release --output-on-failure
+
+  linux-musl:
+    name: linux musl gcc-release
+    runs-on: ubuntu-24.04
+    container:
+      image: alpine:edge
+    timeout-minutes: 90
+    steps:
+      - name: Toolchain
+        run: apk add -q bash build-base linux-headers git curl zip unzip tar pkgconf perl python3 py3-pip samurai
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # PyPI has CMake 4.5.1 for musl but not 4.5.0.
+      - name: CMake 4.5.1
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" -q install cmake==4.5.1
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: vcpkg at the manifest baseline
+        shell: bash
+        run: |
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          root="$RUNNER_TEMP/vcpkg"
+          rm -rf "$root"
+          git clone --quiet https://github.com/microsoft/vcpkg "$root"
+          git -C "$root" checkout --quiet "$baseline"
+          "$root/bootstrap-vcpkg.sh" -disableMetrics -musl
+          echo "VCPKG_ROOT=$root" >> "$GITHUB_ENV"
+          echo "VCPKG_FORCE_SYSTEM_BINARIES=1" >> "$GITHUB_ENV"
+      - run: cmake --workflow --preset gcc-release
+        shell: bash
+
+  linux-riscv64:
+    name: linux riscv64 musl gcc-release (emulated)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: riscv64
+      # No hosted runner is RISC-V: an Alpine container runs under QEMU, with CMake from PyPI, which has riscv64
+      # wheels of 4.5.1 only.
+      - name: Build and test in an emulated Alpine container
+        run: |
+          docker run --rm --platform linux/riscv64 -v "$PWD:/weld" -w /weld alpine:edge sh -c '
+            set -e
+            apk add -q bash build-base linux-headers git curl zip unzip tar pkgconf perl python3 py3-pip samurai
+            python3 -m venv /venv && /venv/bin/pip -q install cmake==4.5.1
+            export PATH=/venv/bin:$PATH VCPKG_FORCE_SYSTEM_BINARIES=1 VCPKG_ROOT=/vcpkg
+            baseline=$(grep -o "\"builtin-baseline\": *\"[0-9a-f]*\"" vcpkg.json | grep -o "[0-9a-f]\{40\}")
+            git clone --quiet https://github.com/microsoft/vcpkg /vcpkg
+            git -C /vcpkg checkout --quiet "$baseline"
+            /vcpkg/bootstrap-vcpkg.sh -disableMetrics -musl
+            git config --global --add safe.directory /weld
+            cmake --preset gcc-release -DVCPKG_TARGET_TRIPLET=riscv64-linux -DVCPKG_HOST_TRIPLET=riscv64-linux
+            cmake --build build/gcc-release
+            ctest --test-dir build/gcc-release --output-on-failure -j 4'
+
+  android:
+    name: android arm64 (build only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        id: ndk
+        with:
+          ndk-version: r30
+      - name: CMake 4.5.0 and Ninja
+        run: |
+          name="cmake-4.5.0-linux-x86_64"
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.tar.gz"
+          echo "81f0d5b0960fb6adc8197030ffc827fba937640d51e73e39e0e9e40d88c66f6f  $RUNNER_TEMP/cmake.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y -q ninja-build
+      - name: vcpkg at the manifest baseline
+        run: |
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          git clone --quiet https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          git -C "$RUNNER_TEMP/vcpkg" checkout --quiet "$baseline"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+      - name: Build for arm64-v8a
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          cmake -S . -B build/android -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DVCPKG_TARGET_TRIPLET=arm64-android -DVCPKG_MANIFEST_FEATURES=tests -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 -DWELD_BUILD_SHARED=ON
+          cmake --build build/android
+
+  wasm:
+    name: webassembly wasm64 (diff, verify and apply under Node)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: mymindstorm/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
+        with:
+          version: 7.0.5
+      # 64-bit WebAssembly memory as Emscripten 7 emits it needs Node 24's V8.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: CMake 4.5.0 and Ninja
+        run: |
+          name="cmake-4.5.0-linux-x86_64"
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.tar.gz"
+          echo "81f0d5b0960fb6adc8197030ffc827fba937640d51e73e39e0e9e40d88c66f6f  $RUNNER_TEMP/cmake.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y -q ninja-build
+      - name: vcpkg at the manifest baseline
+        run: |
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          git clone --quiet https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          git -C "$RUNNER_TEMP/vcpkg" checkout --quiet "$baseline"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+      - name: Build the tool for wasm32
+        run: |
+          cmake -S . -B build/wasm -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$PWD/cmake/triplets/wasm64-emscripten-toolchain.cmake" \
+            -DVCPKG_TARGET_TRIPLET=wasm64-emscripten -DVCPKG_OVERLAY_TRIPLETS=cmake/triplets -DWELD_BUILD_TESTS=OFF \
+            "-DCMAKE_EXE_LINKER_FLAGS=-sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=16GB"
+          cmake --build build/wasm --target weld_tool
+      - name: Diff, verify and apply under Node
+        run: |
+          weld="node build/wasm/tools/weld/weld.js"
+          head -c 3000000 /dev/urandom | base64 > old
+          cp old new
+          printf 'an edit in the middle' | dd of=new bs=1 seek=1500000 conv=notrunc
+          $weld diff --threads 1 old new patch
+          $weld verify --threads 1 patch
+          $weld apply --threads 1 old patch rebuilt
+          cmp new rebuilt
+
+  windows-arm64:
+    name: windows arm64 msvc-release
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: arm64
+      - name: CMake 4.5.0
+        shell: pwsh
+        run: |
+          $name = 'cmake-4.5.0-windows-arm64'
+          $zip = "$env:RUNNER_TEMP\cmake.zip"
+          Invoke-WebRequest "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '7DBA95DB83EC1E8FA3F221C06454EBC692C8F06D93BF5FDF840113FA28018690') {
+            throw 'CMake archive checksum mismatch'
+          }
+          Expand-Archive -Force $zip "$env:RUNNER_TEMP\cmake"
+          "$env:RUNNER_TEMP\cmake\$name\bin" >> $env:GITHUB_PATH
+      - name: vcpkg at the manifest baseline
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git clone --quiet https://github.com/microsoft/vcpkg "$env:RUNNER_TEMP\vcpkg"
+          git -C "$env:RUNNER_TEMP\vcpkg" checkout --quiet $baseline
+          & "$env:RUNNER_TEMP\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+          "VCPKG_ROOT=$env:RUNNER_TEMP\vcpkg" >> $env:GITHUB_ENV
+      # The presets name ccache as the compiler launcher, which this runner does not have.
+      - run: >-
+          cmake --preset msvc-release -DVCPKG_TARGET_TRIPLET=arm64-windows-static
+          -DVCPKG_HOST_TRIPLET=arm64-windows-static -DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER=
+      - run: cmake --build build/msvc-release
+      - run: ctest --test-dir build/msvc-release --output-on-failure
+
+  macos:
+    name: macos ${{ matrix.triplet }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            triplet: arm64-osx
+          - runner: macos-15-intel
+            triplet: x64-osx
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Apple's Clang lags the C++ library features weld uses; Homebrew's LLVM brings a current libc++.
+      - name: LLVM, Ninja and CMake 4.5.0
+        run: |
+          brew install llvm ninja
+          name="cmake-4.5.0-macos-universal"
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.tar.gz"
+          echo "a645d69fd21e521759cc0c64e7c60462d43faf0c7214ac05f75c80f7c5037dde  $RUNNER_TEMP/cmake.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name/CMake.app/Contents/bin" >> "$GITHUB_PATH"
+      - name: vcpkg at the manifest baseline
+        run: |
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          git clone --quiet https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          git -C "$RUNNER_TEMP/vcpkg" checkout --quiet "$baseline"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+      - run: |
+          llvm="$(brew --prefix llvm)/bin"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DVCPKG_MANIFEST_FEATURES=tests \
+            -DCMAKE_C_COMPILER="$llvm/clang" -DCMAKE_CXX_COMPILER="$llvm/clang++" -DWELD_BUILD_SHARED=ON
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+
+  freebsd:
+    name: freebsd x64 clang
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          usesh: true
+          prepare: pkg install -y bash cmake-core ninja git curl zip unzip pkgconf python3 llvm21
+          run: |
+            # FreeBSD packages CMake 3.31 and Kitware ships no FreeBSD build, so CMake 4.5.0 is built from source.
+            curl -fsSL -o /tmp/cmake.tar.gz https://github.com/Kitware/CMake/releases/download/v4.5.0/cmake-4.5.0.tar.gz
+            test "$(sha256 -q /tmp/cmake.tar.gz)" = 424352d6133e8455e020da787008e8dc67abb18820af3532572ab35657e49213 || exit 1
+            tar -xzf /tmp/cmake.tar.gz -C /tmp
+            cmake -S /tmp/cmake-4.5.0 -B /tmp/cmake-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+            cmake --build /tmp/cmake-build || exit 1
+            export PATH="/tmp/cmake-build/bin:$PATH"
+            cmake --version
+            baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+            git clone --quiet https://github.com/microsoft/vcpkg /tmp/vcpkg
+            git -C /tmp/vcpkg checkout --quiet "$baseline"
+            VCPKG_FORCE_SYSTEM_BINARIES=1 /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+            export VCPKG_ROOT=/tmp/vcpkg VCPKG_FORCE_SYSTEM_BINARIES=1
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_TOOLCHAIN_FILE=/tmp/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-freebsd \
+              -DVCPKG_MANIFEST_FEATURES=tests -DCMAKE_C_COMPILER=clang21 -DCMAKE_CXX_COMPILER=clang++21
+            cmake --build build
+            ctest --test-dir build --output-on-failure

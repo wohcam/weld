@@ -286,6 +286,18 @@ TEST(Workers, StartWhileTheCallerGoesOn)
 // An address space limit that leaves room for about two thread stacks makes thread creation fail partway.
 TEST(Workers, RunOnTheThreadsThatStart)
 {
+	// QEMU's user-mode emulation accepts an address space limit but ignores it, as it would bind the emulator too.
+	rlimit before{};
+	getrlimit(RLIMIT_AS, &before);
+	rlimit probe = before;
+	probe.rlim_cur = before.rlim_cur == RLIM_INFINITY ? rlim_t{1} << 46 : before.rlim_cur - 1;
+	setrlimit(RLIMIT_AS, &probe);
+	rlimit seen{};
+	getrlimit(RLIMIT_AS, &seen);
+	setrlimit(RLIMIT_AS, &before);
+	if (seen.rlim_cur != probe.rlim_cur) {
+		GTEST_SKIP() << "address space limits have no effect here";
+	}
 	GTEST_FLAG_SET(death_test_style, "threadsafe");
 	for (const int how : {0, 1, 2}) {
 		EXPECT_EXIT(
