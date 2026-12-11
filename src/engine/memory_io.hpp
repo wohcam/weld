@@ -175,6 +175,9 @@ struct DiffLayout {
 	bool bounded = false;
 	// When given, gets stretches of old and new that a pass over them is done with.
 	Release release = nullptr;
+	// old and new are each files joined one after another: executables are looked for inside them, never read from
+	// their starts as one.
+	bool joined = false;
 };
 
 std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old_data,

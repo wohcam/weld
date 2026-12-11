@@ -723,8 +723,10 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	std::expected<Image, ImageError> old_image = std::unexpected(ImageError::kUnknownFormat);
 	std::expected<Image, ImageError> new_image = std::unexpected(ImageError::kUnknownFormat);
 	{
-		old_image = parse_image(old_exe_file, old_parse_budget);
-		new_image = parse_image(new_data);
+		if (!layout.joined) {
+			old_image = parse_image(old_exe_file, old_parse_budget);
+			new_image = parse_image(new_data);
+		}
 	}
 	// Between two executables of one format the literal index costs a large share of the search and saves nothing on
 	// average. The inputs alone decide, so the general patch is the same whether or not executable-aware candidates
@@ -1112,8 +1114,9 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 // Between files that hold the DEFLATE streams of zip or gzip members, codes the streams of new whose bytes old does
 // not hold inflated, each with the recipe that deflates it again, against old with its other streams inflated. No
 // patch when new has no such stream that a recipe rebuilds.
-std::optional<std::expected<std::vector<std::byte>, Error>>
-transformed_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data, const DiffOptions &options)
+std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(std::span<const std::byte> old_data,
+									      std::span<const std::byte> new_data,
+									      const DiffOptions &options, bool joined)
 {
 	constexpr std::uint64_t kMaxPlain = std::uint64_t{1} << 30;
 	// Starting the threads costs more than scanning a smaller file for streams on this one.
@@ -1222,7 +1225,10 @@ transformed_patch(std::span<const std::byte> old_data, std::span<const std::byte
 
 	DiffOptions inner_options = options;
 	inner_options.transform_streams = false;
-	std::expected<std::vector<std::byte>, Error> inner = best_patch(old_plain, new_plain, inner_options, {});
+	DiffLayout inner_layout;
+	inner_layout.joined = joined;
+	std::expected<std::vector<std::byte>, Error> inner =
+		best_patch(old_plain, new_plain, inner_options, inner_layout);
 	if (!inner) {
 		return inner;
 	}
@@ -1290,7 +1296,7 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 			return plain;
 		}
 		std::optional<std::expected<std::vector<std::byte>, Error>> transformed =
-			transformed_patch(old_data, new_data, chosen);
+			transformed_patch(old_data, new_data, chosen, layout.joined);
 		if (!transformed || !*transformed) {
 			if (transformed && transformed->error().code == ErrorCode::kCancelled) {
 				return std::move(*transformed);

@@ -406,6 +406,23 @@ TEST_F(Trees, KeepsTheHolesOfSparseFiles)
 	EXPECT_EQ(weld::detail::file_holes(work() / "sparse.bin").value(), *made);
 }
 
+TEST(TreeExecutables, AreReadInsideTheJoinedFiles)
+{
+	const fs::path folder =
+		fs::path(testing::TempDir()) / ("weld-tree-executables-" + std::to_string(std::random_device{}()));
+	const fs::path exe = fs::path(WELD_TEST_DATA_DIR) / "exe";
+	write_file(folder / "old" / "a.exe", read_file(exe / "pe-base.exe"));
+	write_file(folder / "old" / "b.elf", read_file(exe / "elf-pie-base.elf"));
+	write_file(folder / "new" / "a.exe", read_file(exe / "pe-inserted.exe"));
+	write_file(folder / "new" / "b.elf", read_file(exe / "elf-pie-inserted.elf"));
+	ASSERT_TRUE(weld::diff_tree(folder / "old", folder / "new", folder / "tree.weld"));
+	const std::expected<weld::TreeInfo, weld::Error> info = weld::inspect_tree(folder / "tree.weld");
+	ASSERT_TRUE(info);
+	EXPECT_TRUE(info->patch.executable_aware);
+	EXPECT_EQ(info->patch.executable_elements, 2U);
+	clear(folder);
+}
+
 TEST(TreePaths, StayInsideTheTree)
 {
 	using weld::detail::link_problem;

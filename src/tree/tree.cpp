@@ -6,6 +6,7 @@
 #include "core/memory.hpp"
 #include "core/parallel.hpp"
 #include "core/varint.hpp"
+#include "engine/memory_io.hpp"
 #include "format/format.hpp"
 #include "tree/manifest.hpp"
 
@@ -1628,7 +1629,9 @@ std::expected<void, Error> run_diff(const fs::path &old_tree, const fs::path &ne
 	if (std::expected<void, Error> read = read_files(made, made_sizes, new_files, workers); !read) {
 		return read;
 	}
-	std::expected<std::vector<std::byte>, Error> inner = weld::diff(old_files, new_files, options);
+	DiffLayout layout;
+	layout.joined = true;
+	std::expected<std::vector<std::byte>, Error> inner = diff(old_files, new_files, options, layout);
 	if (!inner) {
 		return std::unexpected(std::move(inner.error()));
 	}
