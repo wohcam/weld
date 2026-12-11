@@ -1,0 +1,252 @@
+package weld;
+
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Binary diff and patch through the C interface of the weld shared library, by way of the weld_jni library. Calls
+ * may run on any thread. A progress listener runs on weld's threads, never twice at once for one call; returning true
+ * from it stops the call, as does a {@link Cancel} requested from any thread.
+ */
+public final class Weld {
+    static {
+        String given = System.getenv("WELD_JNI_LIBRARY");
+        if (given != null && !given.isEmpty()) {
+            System.load(given);
+        } else {
+            System.loadLibrary("weld_jni");
+        }
+    }
+
+    private Weld() {}
+
+    public enum ErrorCode {
+        INVALID_PATCH, UNSUPPORTED, LIMITS, OLD_MISMATCH, NEW_MISMATCH, IO, EXISTS, CANCELLED, OUT_OF_MEMORY,
+        INVALID_ARGUMENT;
+
+        static ErrorCode of(int code) {
+            return code >= 1 && code <= values().length ? values()[code - 1] : INVALID_ARGUMENT;
+        }
+    }
+
+    public enum Phase { SEARCH, ENCODE, CHECK, REBUILD, WRITE, SCAN, STAGE, COMMIT }
+
+    public enum Profile { FAST, BALANCED, MAX }
+
+    public enum Codec { RAW, ZSTD, LZMA2, LZ4 }
+
+    public static final class WeldException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        public final ErrorCode code;
+        /** Bytes of the patch read when the error was found; 0 when the patch is not involved. */
+        public final long offset;
+        public final String detail;
+
+        WeldException(int code, long offset, String detail) {
+            super(ErrorCode.of(code) + ": " + detail);
+            this.code = ErrorCode.of(code);
+            this.offset = offset;
+            this.detail = detail;
+        }
+    }
+
+    @FunctionalInterface
+    public interface ProgressListener {
+        /** Returns true to stop the call. */
+        boolean report(Phase phase, long done, long total);
+    }
+
+    /** Stops the calls given it, from any thread. Once requested, it stays requested. */
+    public static final class Cancel implements AutoCloseable {
+        long handle = cancelCreate();
+
+        public void request() {
+            cancelRequest(handle);
+        }
+
+        @Override
+        public synchronized void close() {
+            if (handle != 0) {
+                cancelDestroy(handle);
+                handle = 0;
+            }
+        }
+    }
+
+    public static final class DiffOptions {
+        public Profile profile = Profile.BALANCED;
+        /** 1 to 22, or 0 for the profile's. */
+        public int level;
+        /** zstd unless set, or LZMA2 for the max profile, as the command line picks. */
+        public Codec codec;
+        /** 0 uses every core. */
+        public int threads;
+        public long memoryBudget;
+        public boolean executableAware = true;
+        public boolean transformStreams = true;
+        public ProgressListener progress;
+        public Cancel cancel;
+
+        int codecNumber() {
+            return codec != null ? codec.ordinal() : profile == Profile.MAX ? Codec.LZMA2.ordinal() : Codec.ZSTD.ordinal();
+        }
+    }
+
+    public static final class ApplyOptions {
+        /** 0 uses every core. */
+        public int threads;
+        /** Heap bytes apply may allocate, or 0 for a safe share of physical memory. */
+        public long memoryLimit;
+        public boolean verifyOld = true;
+        public ProgressListener progress;
+        public Cancel cancel;
+    }
+
+    public record PatchInfo(int version, long oldSize, long newSize, byte[] oldHash, byte[] newHash, int hashSize,
+            long chunks, long memory, boolean executableAware, int executableFormat, int instructionSet,
+            long executableElements, long mapBlocks, long changedFields, long executableRules,
+            long compressedStreams) {}
+
+    public record TreeInfo(long files, long folders, long links, long kept, long copied, long rebuilt, long removed,
+            long read, PatchInfo patch) {}
+
+    private static long[] diffSettings(DiffOptions o) {
+        return new long[] {o.profile.ordinal(), o.level, o.codecNumber(), o.threads, o.memoryBudget,
+            o.executableAware ? 1 : 0, o.transformStreams ? 1 : 0, o.cancel != null ? o.cancel.handle : 0};
+    }
+
+    // A path as the C interface takes it: UTF-8 with a zero byte at the end, or null.
+    private static byte[] utf8(String path) {
+        if (path == null) {
+            return null;
+        }
+        byte[] text = path.getBytes(StandardCharsets.UTF_8);
+        byte[] out = new byte[text.length + 1];
+        System.arraycopy(text, 0, out, 0, text.length);
+        return out;
+    }
+
+    // Called by weld_jni on weld's threads.
+    private static boolean report(ProgressListener listener, int phase, long done, long total) {
+        return listener.report(Phase.values()[phase], done, total);
+    }
+
+    private static long[] applySettings(ApplyOptions o) {
+        return new long[] {o.threads, o.memoryLimit, o.verifyOld ? 1 : 0, o.cancel != null ? o.cancel.handle : 0};
+    }
+
+    public static native String version();
+
+    /** A patch that turns oldData into newData. */
+    public static byte[] diff(byte[] oldData, byte[] newData, DiffOptions options) {
+        DiffOptions o = options != null ? options : new DiffOptions();
+        return diffBuffer(oldData, newData, diffSettings(o), o.progress);
+    }
+
+    public static PatchInfo inspect(byte[] patch) {
+        return inspectBuffer(patch);
+    }
+
+    /** Checks what of the patch does not need the old file. */
+    public static PatchInfo verify(byte[] patch) {
+        return verifyBuffer(patch);
+    }
+
+    /** The new file that the patch makes from oldData. */
+    public static byte[] apply(byte[] oldData, byte[] patch, ApplyOptions options) {
+        ApplyOptions o = options != null ? options : new ApplyOptions();
+        byte[] out = new byte[Math.toIntExact(inspect(patch).newSize())];
+        applyBuffer(oldData, patch, out, applySettings(o), o.progress);
+        return out;
+    }
+
+    public static void diffFile(String oldPath, String newPath, String patchPath, boolean overwrite,
+            DiffOptions options) {
+        DiffOptions o = options != null ? options : new DiffOptions();
+        diffFile(utf8(oldPath), utf8(newPath), utf8(patchPath), overwrite, diffSettings(o), o.progress);
+    }
+
+    public static void applyFile(String oldPath, String patchPath, String newPath, boolean overwrite,
+            ApplyOptions options) {
+        ApplyOptions o = options != null ? options : new ApplyOptions();
+        applyFile(utf8(oldPath), utf8(patchPath), utf8(newPath), overwrite, applySettings(o), o.progress);
+    }
+
+    /** Rebuilds the new file over path, journaled so that a call after a crash goes on. */
+    public static void applyInPlace(String path, String patchPath, ApplyOptions options) {
+        ApplyOptions o = options != null ? options : new ApplyOptions();
+        applyInPlace(utf8(path), utf8(patchPath), applySettings(o), o.progress);
+    }
+
+    public static void diffTree(String oldTree, String newTree, String patchPath, boolean overwrite,
+            DiffOptions options) {
+        DiffOptions o = options != null ? options : new DiffOptions();
+        diffTree(utf8(oldTree), utf8(newTree), utf8(patchPath), overwrite, diffSettings(o), o.progress);
+    }
+
+    public static void applyTree(String tree, String patchPath, boolean backup, ApplyOptions options) {
+        ApplyOptions o = options != null ? options : new ApplyOptions();
+        applyTree(utf8(tree), utf8(patchPath), backup, applySettings(o), o.progress);
+    }
+
+    public static PatchInfo inspectFile(String patchPath) {
+        return inspectFile(utf8(patchPath));
+    }
+
+    /** With an old file (or null), also rebuilds the new file without keeping it. */
+    public static PatchInfo verifyFile(String patchPath, String oldPath) {
+        return verifyFile(utf8(patchPath), utf8(oldPath));
+    }
+
+    public static void rollbackTree(String tree) {
+        rollbackTree(utf8(tree));
+    }
+
+    public static TreeInfo inspectTree(String patchPath) {
+        return inspectTree(utf8(patchPath));
+    }
+
+    /** With an old tree (or null), also rebuilds what applyTree would without writing it. */
+    public static TreeInfo verifyTree(String patchPath, String oldTree) {
+        return verifyTree(utf8(patchPath), utf8(oldTree));
+    }
+
+    private static native PatchInfo inspectFile(byte[] patchPath);
+
+    private static native PatchInfo verifyFile(byte[] patchPath, byte[] oldPath);
+
+    private static native void rollbackTree(byte[] tree);
+
+    private static native TreeInfo inspectTree(byte[] patchPath);
+
+    private static native TreeInfo verifyTree(byte[] patchPath, byte[] oldTree);
+
+    private static native long cancelCreate();
+
+    private static native void cancelRequest(long handle);
+
+    private static native void cancelDestroy(long handle);
+
+    private static native byte[] diffBuffer(byte[] oldData, byte[] newData, long[] settings, ProgressListener progress);
+
+    private static native PatchInfo inspectBuffer(byte[] patch);
+
+    private static native PatchInfo verifyBuffer(byte[] patch);
+
+    private static native void applyBuffer(byte[] oldData, byte[] patch, byte[] out, long[] settings,
+            ProgressListener progress);
+
+    private static native void diffFile(byte[] oldPath, byte[] newPath, byte[] patchPath, boolean overwrite,
+            long[] settings, ProgressListener progress);
+
+    private static native void applyFile(byte[] oldPath, byte[] patchPath, byte[] newPath, boolean overwrite,
+            long[] settings, ProgressListener progress);
+
+    private static native void applyInPlace(byte[] path, byte[] patchPath, long[] settings,
+            ProgressListener progress);
+
+    private static native void diffTree(byte[] oldTree, byte[] newTree, byte[] patchPath, boolean overwrite,
+            long[] settings, ProgressListener progress);
+
+    private static native void applyTree(byte[] tree, byte[] patchPath, boolean backup, long[] settings,
+            ProgressListener progress);
+}

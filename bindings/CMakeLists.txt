@@ -61,6 +61,22 @@ else()
 	list(APPEND missing Go)
 endif()
 
+find_package(Java COMPONENTS Development)
+find_package(JNI COMPONENTS JVM)
+if(Java_FOUND AND JNI_FOUND)
+	include(UseJava)
+	add_library(weld_jni MODULE java/src/main/c/weld_jni.c)
+	target_include_directories(weld_jni PRIVATE ${JNI_INCLUDE_DIRS})
+	target_link_libraries(weld_jni PRIVATE weld_shared)
+	add_jar(weld_java SOURCES java/src/main/java/weld/Weld.java java/src/test/java/weld/WeldTest.java
+		OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/java")
+	get_target_property(jar weld_java JAR_FILE)
+	weld_binding_test(java COMMAND "${Java_JAVA_EXECUTABLE}" -cp "${jar}" weld.WeldTest
+		ENVIRONMENT "WELD_JNI_LIBRARY=$<TARGET_FILE:weld_jni>")
+else()
+	list(APPEND missing Java)
+endif()
+
 if(missing)
 	list(JOIN missing ", " missing)
 	message(STATUS "Binding tests left out for want of a toolchain: ${missing}")
