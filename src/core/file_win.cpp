@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <winioctl.h>
 
 #include <cstddef>
 
@@ -596,6 +597,292 @@ Error UpdateFile::error(std::string_view what) const noexcept
 std::expected<void, Error> sync_folder(const std::filesystem::path & /*folder*/) noexcept
 {
 	return {};
+}
+
+namespace {
+
+constexpr DWORD kStyles = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+// What SetFileAttributesW accepts besides kStyles, kept as they are.
+constexpr DWORD kKept = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE |
+			FILE_ATTRIBUTE_TEMPORARY;
+
+std::expected<DWORD, Error> attributes_of(const std::filesystem::path &path)
+{
+	const DWORD attributes = GetFileAttributesW(long_path(path).c_str());
+	if (attributes == INVALID_FILE_ATTRIBUTES) {
+		return std::unexpected(system_error("cannot read the attributes of", path, last_error()));
+	}
+	return attributes;
+}
+
+bool set_attributes(const std::filesystem::path &path, DWORD attributes)
+{
+	return SetFileAttributesW(long_path(path).c_str(), attributes == 0 ? FILE_ATTRIBUTE_NORMAL : attributes) !=
+	       FALSE;
+}
+
+} // namespace
+
+std::expected<std::uint64_t, Error> entry_attributes(const std::filesystem::path &path) noexcept
+{
+	try {
+		const std::expected<DWORD, Error> attributes = attributes_of(path);
+		if (!attributes) {
+			return std::unexpected(attributes.error());
+		}
+		if ((*attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+			return 0;
+		}
+		std::uint64_t out = kWindowsStated;
+		out |= (*attributes & FILE_ATTRIBUTE_READONLY) != 0 ? kReadOnly : 0;
+		out |= (*attributes & FILE_ATTRIBUTE_HIDDEN) != 0 ? kHidden : 0;
+		out |= (*attributes & FILE_ATTRIBUTE_SYSTEM) != 0 ? kSystem : 0;
+		return out;
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<void, Error> set_entry_attributes(const std::filesystem::path &path, std::uint64_t attributes) noexcept
+{
+	try {
+		if ((attributes & kWindowsStated) == 0) {
+			return {};
+		}
+		const std::expected<DWORD, Error> now = attributes_of(path);
+		if (!now) {
+			return std::unexpected(now.error());
+		}
+		if ((*now & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+			return {};
+		}
+		DWORD wanted = *now & kKept;
+		wanted |= (attributes & kReadOnly) != 0 ? FILE_ATTRIBUTE_READONLY : 0;
+		wanted |= (attributes & kHidden) != 0 ? FILE_ATTRIBUTE_HIDDEN : 0;
+		wanted |= (attributes & kSystem) != 0 ? FILE_ATTRIBUTE_SYSTEM : 0;
+		if ((*now & (kKept | kStyles)) != wanted && !set_attributes(path, wanted)) {
+			return std::unexpected(system_error("cannot set the attributes of", path, last_error()));
+		}
+		return {};
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<EntryType, Error> entry_type(const std::filesystem::path &path) noexcept
+{
+	try {
+		WIN32_FIND_DATAW data{};
+		HANDLE found = FindFirstFileW(long_path(path).c_str(), &data);
+		if (found == INVALID_HANDLE_VALUE) {
+			const DWORD error = GetLastError();
+			if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+				return EntryType::kNone;
+			}
+			return std::unexpected(system_error("cannot read", path, last_error()));
+		}
+		FindClose(found);
+		const bool folder = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+		if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+			if (data.dwReserved0 == IO_REPARSE_TAG_SYMLINK) {
+				return EntryType::kLink;
+			}
+			if (folder) {
+				return EntryType::kOther;
+			}
+		}
+		return folder ? EntryType::kFolder : EntryType::kFile;
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<std::uint64_t, Error> file_size_at(const std::filesystem::path &path) noexcept
+{
+	try {
+		WIN32_FILE_ATTRIBUTE_DATA data{};
+		if (GetFileAttributesExW(long_path(path).c_str(), GetFileExInfoStandard, &data) == FALSE) {
+			return std::unexpected(system_error("cannot read the size of", path, last_error()));
+		}
+		return (std::uint64_t{data.nFileSizeHigh} << 32U) | data.nFileSizeLow;
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+namespace {
+
+// The symbolic link form of REPARSE_DATA_BUFFER, which the user-mode headers do not declare.
+struct LinkReparse {
+	ULONG tag;
+	USHORT data_length;
+	USHORT reserved;
+	USHORT substitute_offset;
+	USHORT substitute_length;
+	USHORT print_offset;
+	USHORT print_length;
+	ULONG flags;
+};
+
+class Handle {
+public:
+	explicit Handle(HANDLE handle) noexcept : handle_(handle) {}
+	Handle(const Handle &) = delete;
+	Handle &operator=(const Handle &) = delete;
+	~Handle()
+	{
+		if (handle_ != INVALID_HANDLE_VALUE) {
+			CloseHandle(handle_);
+		}
+	}
+	HANDLE get() const noexcept { return handle_; }
+
+private:
+	HANDLE handle_;
+};
+
+// Opens the entry at path itself, a link or a folder too, for access.
+HANDLE open_entry(const std::filesystem::path &path, DWORD access)
+{
+	return CreateFileW(long_path(path).c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			   nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+}
+
+// 100-nanosecond ticks from 1601 to 1970.
+constexpr std::int64_t kEpochTicks = 116'444'736'000'000'000;
+
+} // namespace
+
+std::expected<std::string, Error> link_target(const std::filesystem::path &path) noexcept
+{
+	try {
+		const Handle link(open_entry(path, FILE_READ_ATTRIBUTES));
+		if (link.get() == INVALID_HANDLE_VALUE) {
+			return std::unexpected(system_error("cannot open", path, last_error()));
+		}
+		std::vector<std::byte> buffer(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+		DWORD size = 0;
+		if (DeviceIoControl(link.get(), FSCTL_GET_REPARSE_POINT, nullptr, 0, buffer.data(),
+				    static_cast<DWORD>(buffer.size()), &size, nullptr) == FALSE) {
+			return std::unexpected(system_error("cannot read the link", path, last_error()));
+		}
+		LinkReparse head{};
+		if (size < sizeof(head)) {
+			return std::unexpected(
+				make_error(ErrorCode::kIo, 0, path.string() + " is not a symbolic link"));
+		}
+		std::memcpy(&head, buffer.data(), sizeof(head));
+		const bool print = head.print_length != 0;
+		const std::size_t offset = print ? head.print_offset : head.substitute_offset;
+		const std::size_t length = print ? head.print_length : head.substitute_length;
+		if (head.tag != IO_REPARSE_TAG_SYMLINK || sizeof(head) + offset + length > size) {
+			return std::unexpected(
+				make_error(ErrorCode::kIo, 0, path.string() + " is not a symbolic link"));
+		}
+		std::wstring target(length / sizeof(wchar_t), L'\0');
+		std::memcpy(target.data(), buffer.data() + sizeof(head) + offset, target.size() * sizeof(wchar_t));
+		std::ranges::replace(target, L'\\', L'/');
+		const std::u8string text = std::filesystem::path(target).u8string();
+		std::string out(text.size(), '\0');
+		std::ranges::transform(text, out.begin(), [](char8_t c) { return static_cast<char>(c); });
+		return out;
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<void, Error> make_link(const std::filesystem::path &path, std::string_view target, bool folder) noexcept
+{
+	try {
+		std::u8string text(target.size(), u8'\0');
+		std::ranges::transform(target, text.begin(), [](char c) { return static_cast<char8_t>(c); });
+		std::wstring native = std::filesystem::path(text).wstring();
+		std::ranges::replace(native, L'/', L'\\');
+		const DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE |
+				    (folder ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0);
+		if (CreateSymbolicLinkW(long_path(path).c_str(), native.c_str(), flags) == FALSE) {
+			return std::unexpected(system_error("cannot make the link", path, last_error()));
+		}
+		return {};
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<std::int64_t, Error> modified_time(const std::filesystem::path &path) noexcept
+{
+	try {
+		const Handle file(open_entry(path, FILE_READ_ATTRIBUTES));
+		FILETIME written{};
+		if (file.get() == INVALID_HANDLE_VALUE ||
+		    GetFileTime(file.get(), nullptr, nullptr, &written) == FALSE) {
+			return std::unexpected(system_error("cannot read the time of", path, last_error()));
+		}
+		const auto ticks = static_cast<std::int64_t>((std::uint64_t{written.dwHighDateTime} << 32U) |
+							     written.dwLowDateTime);
+		return (ticks - kEpochTicks) * 100;
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<void, Error> set_modified_time(const std::filesystem::path &path, std::int64_t nanoseconds) noexcept
+{
+	try {
+		const Handle file(open_entry(path, FILE_WRITE_ATTRIBUTES));
+		const std::int64_t ticks = kEpochTicks + (nanoseconds / 100) - (nanoseconds % 100 < 0 ? 1 : 0);
+		FILETIME written{};
+		written.dwLowDateTime = static_cast<DWORD>(static_cast<std::uint64_t>(ticks));
+		written.dwHighDateTime = static_cast<DWORD>(static_cast<std::uint64_t>(ticks) >> 32U);
+		if (file.get() == INVALID_HANDLE_VALUE ||
+		    SetFileTime(file.get(), nullptr, nullptr, &written) == FALSE) {
+			return std::unexpected(system_error("cannot set the time of", path, last_error()));
+		}
+		return {};
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<void, Error> rename_entry(const std::filesystem::path &from, const std::filesystem::path &to,
+					bool flush) noexcept
+{
+	try {
+		if (MoveFileExW(long_path(from).c_str(), long_path(to).c_str(), flush ? MOVEFILE_WRITE_THROUGH : 0) ==
+		    FALSE) {
+			if (GetLastError() == ERROR_ALREADY_EXISTS || GetLastError() == ERROR_FILE_EXISTS) {
+				return std::unexpected(
+					make_error(ErrorCode::kExists, 0, to.string() + " already exists"));
+			}
+			return std::unexpected(system_error("cannot rename to", to, last_error()));
+		}
+		return {};
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<void, Error> remove_entry(const std::filesystem::path &path) noexcept
+{
+	try {
+		const std::expected<DWORD, Error> attributes = attributes_of(path);
+		if (!attributes) {
+			return std::unexpected(attributes.error());
+		}
+		const std::wstring name = long_path(path);
+		if ((*attributes & FILE_ATTRIBUTE_READONLY) != 0) {
+			set_attributes(path, *attributes & (kKept | kStyles) & ~DWORD{FILE_ATTRIBUTE_READONLY});
+		}
+		const bool removed = (*attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+					     ? RemoveDirectoryW(name.c_str()) != FALSE
+					     : DeleteFileW(name.c_str()) != FALSE;
+		if (!removed) {
+			return std::unexpected(system_error("cannot remove", path, last_error()));
+		}
+		return {};
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
 }
 
 } // namespace weld::detail

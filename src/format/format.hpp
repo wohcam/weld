@@ -67,6 +67,8 @@ inline constexpr std::uint64_t kMaxElements = std::uint64_t{1} << 16;
 // flags bit 6: the header ends after the hashes; a transform, the recipes' frame and an inner patch from old with its
 // compressed streams inflated to new with them inflated follow.
 inline constexpr std::uint64_t kTransformed = 64;
+// flags bit 7, alone: the patch turns one folder into another, which a patch of one file never does.
+inline constexpr std::uint64_t kTreePatch = 128;
 // A map block is two LEB128 values.
 inline constexpr std::uint64_t kMinMapBlock = 2;
 // What the applier holds per map block, per overlay field and per table unit.

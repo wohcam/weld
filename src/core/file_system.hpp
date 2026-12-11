@@ -158,6 +158,39 @@ private:
 // Makes the files created in folder, renamed into it or out of it survive a crash, where the system needs that.
 std::expected<void, Error> sync_folder(const std::filesystem::path &folder) noexcept;
 
+// An entry's attributes as a tree patch records them: POSIX permission bits, or Windows' read-only, hidden and system
+// attributes, each set with the bit that says which system stated them.
+inline constexpr std::uint64_t kPermissions = 0x1FF;
+inline constexpr std::uint64_t kPermissionsStated = std::uint64_t{1} << 9;
+inline constexpr std::uint64_t kReadOnly = std::uint64_t{1} << 10;
+inline constexpr std::uint64_t kHidden = std::uint64_t{1} << 11;
+inline constexpr std::uint64_t kSystem = std::uint64_t{1} << 12;
+inline constexpr std::uint64_t kWindowsStated = std::uint64_t{1} << 13;
+
+// The attributes of the entry at path as this system states them, without following a link; 0 for a link.
+std::expected<std::uint64_t, Error> entry_attributes(const std::filesystem::path &path) noexcept;
+// Gives the entry at path the attributes stated for this system, keeping its others; does nothing to a link or when
+// this system's attributes are not stated.
+std::expected<void, Error> set_entry_attributes(const std::filesystem::path &path, std::uint64_t attributes) noexcept;
+// What is at path, without following a link. A Windows junction, or any other folder that redirects elsewhere, is
+// kOther, as is anything that is neither a file, a folder nor a symbolic link.
+enum class EntryType : std::uint8_t { kNone, kFile, kFolder, kLink, kOther };
+std::expected<EntryType, Error> entry_type(const std::filesystem::path &path) noexcept;
+// The size of the file at path, without following a link.
+std::expected<std::uint64_t, Error> file_size_at(const std::filesystem::path &path) noexcept;
+// The target of the symbolic link at path, '/' between its components.
+std::expected<std::string, Error> link_target(const std::filesystem::path &path) noexcept;
+// Makes a symbolic link at path to target, '/' between its components; on Windows, folder makes it a folder's link.
+std::expected<void, Error> make_link(const std::filesystem::path &path, std::string_view target, bool folder) noexcept;
+// A file's modification time in nanoseconds since 1970 UTC, and setting it.
+std::expected<std::int64_t, Error> modified_time(const std::filesystem::path &path) noexcept;
+std::expected<void, Error> set_modified_time(const std::filesystem::path &path, std::int64_t nanoseconds) noexcept;
+// Renames the entry from to to, where there must be none. With flush, the rename survives a crash once this returns.
+std::expected<void, Error> rename_entry(const std::filesystem::path &from, const std::filesystem::path &to,
+					bool flush) noexcept;
+// Removes a file, a link or an empty folder, a read-only one too.
+std::expected<void, Error> remove_entry(const std::filesystem::path &path) noexcept;
+
 Error system_error(std::string_view what, const std::filesystem::path &path, std::error_code error) noexcept;
 
 #if defined(__linux__) || defined(_WIN32)

@@ -308,6 +308,60 @@ smaller than old and new together, `diff_file` cuts smaller chunks and may leave
 the executable-aware patches. None of this is part of the format: an applier accepts any
 `chunk_size`, any grouping of the chunks, any valid runs and any valid map.
 
+## Tree patches
+
+A tree patch turns one folder, the *old tree*, into another, the *new tree*: their files, folders and links. It is
+`magic` and `version` as above, then:
+
+```
+tree     = flags tree_rules manifest_codec manifest_frame_size manifest_size manifest_hash manifest_frame inner
+manifest = manifest_flags old_count old_entry{old_count} new_count new_entry{new_count} copies_hash
+old_entry = path kind attributes roles size?
+new_entry = path kind attributes source (size from? time? | target_length target)?
+path     = shared rest_length rest
+```
+
+| Field | Encoding | Meaning |
+|---|---|---|
+| `flags` | uleb | 128 exactly: bit 7 marks a tree patch, which no patch of one file sets |
+| `tree_rules` | uleb | 1: the manifest and the update are the ones below |
+| `manifest_codec`, `manifest_frame_size` | uleb, uleb | 0: `manifest_frame` is the manifest as it is; 1: one zstd frame of it, without restrictions on its window beyond its size; and the frame's size in bytes |
+| `manifest_size` | uleb | Bytes of the manifest |
+| `manifest_hash` | 32 bytes | The hash of the manifest, as a file's hash is defined |
+| `inner` | patch | A patch of one file, to the end of the tree patch: from the *old files*, the bytes of the old entries with role 1 one after another in manifest order, to the *new files*, the bytes of the new files of source 1 one after another in manifest order |
+| `manifest_flags` | uleb | Bit 0: new files of a source other than 0 state a `time`. All other bits are reserved |
+| `old_count`, `new_count` | uleb | Entries of each list; each list is sorted by path, byte by byte, with no path twice |
+| `shared`, `rest_length`, `rest` | uleb, uleb, bytes | The path is the first `shared` bytes of the path before it in the list (none for the first) followed by `rest`. Paths are UTF-8, `/` between components, relative to the tree, at most 4096 bytes and each component at most 255 |
+| `kind` | uleb | 0 a file, 1 a folder, 2 a symbolic link |
+| `attributes` | uleb | Bits 0 to 8: POSIX permissions, stated when bit 9 is set; bits 10, 11 and 12: Windows' read-only, hidden and system attributes, stated when bit 13 is set. Below 2^14 |
+| `roles` | uleb | Of an old entry: bit 0, its bytes are part of the old files (files only); bit 1, the update removes it; bit 2, it stays but its attributes change to its new entry's. Bits 1 and 2 are never set together |
+| `size` | uleb | Bytes of a file |
+| `source` | uleb | Of a new entry: 0, the old tree holds it at its place as it is; 1, a file is the next `size` bytes of the new files, a folder or a link is made; 2, a file is a copy of old entry `from`; 3, a file is a copy of new entry `from`, an earlier one. Folders and links are 0 or 1 |
+| `from` | uleb | The entry a copy copies: a file of the same size |
+| `time` | sleb | Nanoseconds since 1970-01-01 UTC: the file's modification time |
+| `target_length`, `target` | uleb, bytes | A link's target, for a link of source 1 |
+| `copies_hash` | 32 bytes | The hash, as a file's hash is defined, of the 32-byte hashes of the old files that new files of source 2 copy, one after another in the order of those new files |
+
+The old list names only the old entries an update touches: those it removes, those whose bytes it reads and those
+whose attributes change; every other entry of the old tree that the new tree holds is a new entry of source 0. An old
+entry that stays must be a new entry of its kind with source 0, and a new entry of another source may take the place
+of an old entry only when that one is removed. Every new entry inside a folder follows a new entry for that folder.
+No path is empty, absolute or has an empty, `.` or `..` component, a backslash or a control character, or a first
+component that starts with `.weld-update-`; a link's target is relative, holds no backslash or NUL, and does not
+leave the tree when it is followed from the link's folder. An applier on Windows also refuses `:`, `*`, `?`, `"`,
+`<`, `>` and `|`, components that end in a dot or a space, the names of Windows devices, and two new paths that
+differ in ASCII case alone. A manifest that breaks any of this makes the patch invalid, as does an inner patch whose
+`old_size` or `new_size` is not the size of the old files or the new files.
+
+weld's updater builds every new file other than kept ones in `<tree>/.weld-update-<id>`, `<id>` being the first 8
+bytes of `manifest_hash` in lowercase hexadecimal, checking the hash of the old files, the new files and the copies.
+It then removes the old entries with role bit 1, children before their folders, keeping files and links in that
+folder's `backup` when asked; makes the new folders and links and moves the new files into place, folders before
+what they hold; and sets changed attributes. It never follows a link or a Windows junction inside the tree. That
+folder's `manifest` and `journal` record how far it got, so that it can go on or be undone after a crash; none of
+this is part of the format. weld's differ makes a new file a copy when another file of either tree has its bytes,
+preferring an old one, and its old files are those the update removes and does not copy whole.
+
 ## Appendix: Executable rules 1
 
 Rules 1 turn the old file and the map into old'. The differ and the applier must follow them to

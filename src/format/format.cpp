@@ -346,6 +346,10 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 	if (!field(header.flags)) {
 		return std::unexpected(input_error(input, "the patch header has a bad flags field"));
 	}
+	if ((header.flags & kTreePatch) != 0) {
+		return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(),
+						  "the patch turns a folder, not a file: apply it with apply_tree"));
+	}
 	if ((header.flags & ~(kExecutableAware | kCompactHashes | kCodecFlags | kExeElements | kTransformed)) != 0) {
 		return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(), "unknown patch flags"));
 	}

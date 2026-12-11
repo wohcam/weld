@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
+#include <ctime>
 
 #include "core/error.hpp"
 #include "core/file_system.hpp"
@@ -17,6 +18,7 @@
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -703,6 +705,163 @@ Error UpdateFile::error(std::string_view what) const noexcept
 	} catch (const std::exception &) {
 		return make_error(ErrorCode::kIo, 0, what);
 	}
+}
+
+std::expected<std::uint64_t, Error> entry_attributes(const std::filesystem::path &path) noexcept
+{
+	struct stat status{};
+	if (lstat(path.c_str(), &status) != 0) {
+		return std::unexpected(system_error("cannot read the attributes of", path, last_error()));
+	}
+	if (S_ISLNK(status.st_mode)) {
+		return 0;
+	}
+	return kPermissionsStated | (static_cast<std::uint64_t>(status.st_mode) & kPermissions);
+}
+
+std::expected<void, Error> set_entry_attributes(const std::filesystem::path &path, std::uint64_t attributes) noexcept
+{
+	if ((attributes & kPermissionsStated) == 0) {
+		return {};
+	}
+	struct stat status{};
+	if (lstat(path.c_str(), &status) != 0) {
+		return std::unexpected(system_error("cannot read the attributes of", path, last_error()));
+	}
+	if (S_ISLNK(status.st_mode) ||
+	    (static_cast<std::uint64_t>(status.st_mode) & kPermissions) == (attributes & kPermissions)) {
+		return {};
+	}
+	if (chmod(path.c_str(), static_cast<mode_t>(attributes & kPermissions)) != 0) {
+		return std::unexpected(system_error("cannot set the permissions of", path, last_error()));
+	}
+	return {};
+}
+
+std::expected<EntryType, Error> entry_type(const std::filesystem::path &path) noexcept
+{
+	struct stat status{};
+	if (lstat(path.c_str(), &status) != 0) {
+		if (errno == ENOENT || errno == ENOTDIR) {
+			return EntryType::kNone;
+		}
+		return std::unexpected(system_error("cannot read", path, last_error()));
+	}
+	if (S_ISLNK(status.st_mode)) {
+		return EntryType::kLink;
+	}
+	if (S_ISDIR(status.st_mode)) {
+		return EntryType::kFolder;
+	}
+	return S_ISREG(status.st_mode) ? EntryType::kFile : EntryType::kOther;
+}
+
+std::expected<std::uint64_t, Error> file_size_at(const std::filesystem::path &path) noexcept
+{
+	struct stat status{};
+	if (lstat(path.c_str(), &status) != 0) {
+		return std::unexpected(system_error("cannot read the size of", path, last_error()));
+	}
+	return static_cast<std::uint64_t>(status.st_size);
+}
+
+std::expected<std::string, Error> link_target(const std::filesystem::path &path) noexcept
+{
+	try {
+		std::string target(256, '\0');
+		for (;;) {
+			const ssize_t length = readlink(path.c_str(), target.data(), target.size());
+			if (length < 0) {
+				return std::unexpected(system_error("cannot read the link", path, last_error()));
+			}
+			if (static_cast<std::size_t>(length) < target.size()) {
+				target.resize(static_cast<std::size_t>(length));
+				return target;
+			}
+			target.resize(target.size() * 2);
+		}
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<void, Error> make_link(const std::filesystem::path &path, std::string_view target,
+				     bool /*folder*/) noexcept
+{
+	try {
+		if (symlink(std::string(target).c_str(), path.c_str()) != 0) {
+			return std::unexpected(system_error("cannot make the link", path, last_error()));
+		}
+		return {};
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<std::int64_t, Error> modified_time(const std::filesystem::path &path) noexcept
+{
+	struct stat status{};
+	if (lstat(path.c_str(), &status) != 0) {
+		return std::unexpected(system_error("cannot read the time of", path, last_error()));
+	}
+	return (static_cast<std::int64_t>(status.st_mtim.tv_sec) * 1'000'000'000) + status.st_mtim.tv_nsec;
+}
+
+std::expected<void, Error> set_modified_time(const std::filesystem::path &path, std::int64_t nanoseconds) noexcept
+{
+	constexpr std::int64_t kSecond = 1'000'000'000;
+	const std::int64_t below = nanoseconds % kSecond < 0 ? 1 : 0;
+	std::array<timespec, 2> times{};
+	times[0].tv_nsec = UTIME_OMIT;
+	times[1].tv_sec = static_cast<std::time_t>((nanoseconds / kSecond) - below);
+	times[1].tv_nsec = static_cast<long>((nanoseconds % kSecond) + (below * kSecond));
+	if (utimensat(AT_FDCWD, path.c_str(), times.data(), AT_SYMLINK_NOFOLLOW) != 0) {
+		return std::unexpected(system_error("cannot set the time of", path, last_error()));
+	}
+	return {};
+}
+
+std::expected<void, Error> rename_entry(const std::filesystem::path &from, const std::filesystem::path &to,
+					bool flush) noexcept
+{
+	try {
+		int result = renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE);
+		// Some file systems cannot rename without replacing; check first there.
+		if (result != 0 && (errno == EINVAL || errno == ENOSYS)) {
+			struct stat status{};
+			if (lstat(to.c_str(), &status) == 0) {
+				errno = EEXIST;
+			} else {
+				result = rename(from.c_str(), to.c_str());
+			}
+		}
+		if (result != 0) {
+			if (errno == EEXIST) {
+				return std::unexpected(
+					make_error(ErrorCode::kExists, 0, to.string() + " already exists"));
+			}
+			return std::unexpected(system_error("cannot rename to", to, last_error()));
+		}
+		if (flush) {
+			if (std::expected<void, Error> synced = flush_folder(from); !synced) {
+				return synced;
+			}
+			return flush_folder(to);
+		}
+		return {};
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<void, Error> remove_entry(const std::filesystem::path &path) noexcept
+{
+	struct stat status{};
+	if (lstat(path.c_str(), &status) != 0 ||
+	    (S_ISDIR(status.st_mode) ? rmdir(path.c_str()) : unlink(path.c_str())) != 0) {
+		return std::unexpected(system_error("cannot remove", path, last_error()));
+	}
+	return {};
 }
 
 } // namespace weld::detail

@@ -8,6 +8,7 @@ set(expected_public_headers
 	"file.hpp"
 	"io.hpp"
 	"patch.hpp"
+	"tree.hpp"
 	"version.hpp"
 	"weld.hpp"
 )

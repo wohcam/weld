@@ -1,6 +1,7 @@
 #include <weld/file.hpp>
 #include <weld/weld.hpp>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstddef>
@@ -30,6 +31,11 @@ constexpr std::string_view kHelp = R"(Usage:
                                    rebuild new over old in its place, journaled so that it can go on after a crash
   weld info <patch>                show what a patch holds
   weld verify <patch>              check a patch as far as it can be without old
+  weld tree-diff <old> <new> <patch>
+                                   write a patch that turns the folder old into the folder new
+  weld tree-apply <folder> <patch> update the folder, journaled so that it can go on or be rolled back after a crash
+  weld tree-verify <patch>         check a tree patch as far as it can be without the old folder
+  weld rollback <folder>           undo the folder's unfinished update, or its finished one kept with --backup
 
 Options:
   --force           replace an existing output file
@@ -48,7 +54,10 @@ Options:
   --scratch-budget MIB
                     the most disk an in-place apply's journal may take, 0 for no limit (default 0)
   --flush           apply flushes what it writes to disk before it reports success, and at each step in place
-  --old PATH        verify also rebuilds the new file from this old file, keeping nothing
+  --old PATH        verify also rebuilds the new file from this old file, keeping nothing; tree-verify also checks
+                    this old folder
+  --backup          tree-apply keeps what it replaces until rollback undoes the update or its folder is deleted
+  --times           tree-diff records the modification times of the files it adds or changes, and tree-apply sets them
   --version         print the version
   --help            print this help
 )";
@@ -63,6 +72,7 @@ struct Arguments {
 	weld::FileOptions file;
 	bool in_place = false;
 	weld::InPlaceOptions in_place_options;
+	weld::TreeOptions tree;
 };
 
 int usage(std::string_view problem)
@@ -135,34 +145,56 @@ std::string_view instruction_set_name(weld::InstructionSet set)
 	return "none";
 }
 
+void print_patch(const weld::PatchInfo &info)
+{
+	std::println("version           {}", info.version);
+	std::println("old size          {}", info.old_size);
+	std::println("old BLAKE3-{}    {}", info.hash_size * 8, hex(std::span(info.old_hash).first(info.hash_size)));
+	std::println("new size          {}", info.new_size);
+	std::println("new BLAKE3-{}    {}", info.hash_size * 8, hex(std::span(info.new_hash).first(info.hash_size)));
+	std::println("chunks            {}", info.chunks);
+	std::println("apply memory      {}", info.memory);
+	std::println("executable-aware  {}", info.executable_aware ? "yes" : "no");
+	if (info.executable_aware) {
+		std::println("executable rules  {}", info.executable_rules);
+		if (info.executable_elements > 1) {
+			std::println("executables       {} inside old, the first {} {}", info.executable_elements,
+				     format_name(info.executable_format), instruction_set_name(info.instruction_set));
+		} else {
+			std::println("old format        {} {}", format_name(info.executable_format),
+				     instruction_set_name(info.instruction_set));
+		}
+		std::println("map blocks        {}", info.map_blocks);
+		std::println("changed fields    {}", info.changed_fields);
+	}
+	if (info.compressed_streams != 0) {
+		std::println("rebuilt streams   {}", info.compressed_streams);
+	}
+}
+
 int info(const std::expected<weld::PatchInfo, weld::Error> &info)
 {
 	if (!info) {
 		return failure(info.error());
 	}
-	std::println("version           {}", info->version);
-	std::println("old size          {}", info->old_size);
-	std::println("old BLAKE3-{}    {}", info->hash_size * 8, hex(std::span(info->old_hash).first(info->hash_size)));
-	std::println("new size          {}", info->new_size);
-	std::println("new BLAKE3-{}    {}", info->hash_size * 8, hex(std::span(info->new_hash).first(info->hash_size)));
-	std::println("chunks            {}", info->chunks);
-	std::println("apply memory      {}", info->memory);
-	std::println("executable-aware  {}", info->executable_aware ? "yes" : "no");
-	if (info->executable_aware) {
-		std::println("executable rules  {}", info->executable_rules);
-		if (info->executable_elements > 1) {
-			std::println("executables       {} inside old, the first {} {}", info->executable_elements,
-				     format_name(info->executable_format), instruction_set_name(info->instruction_set));
-		} else {
-			std::println("old format        {} {}", format_name(info->executable_format),
-				     instruction_set_name(info->instruction_set));
-		}
-		std::println("map blocks        {}", info->map_blocks);
-		std::println("changed fields    {}", info->changed_fields);
+	print_patch(*info);
+	return 0;
+}
+
+int tree_info(const std::expected<weld::TreeInfo, weld::Error> &info)
+{
+	if (!info) {
+		return failure(info.error());
 	}
-	if (info->compressed_streams != 0) {
-		std::println("rebuilt streams   {}", info->compressed_streams);
-	}
+	std::println("tree patch        yes");
+	std::println("new files         {} ({} kept, {} copied, {} rebuilt)", info->files, info->kept, info->copied,
+		     info->rebuilt);
+	std::println("new folders       {}", info->folders);
+	std::println("new links         {}", info->links);
+	std::println("removed entries   {}", info->removed);
+	std::println("old files read    {}", info->read);
+	std::println("inner patch:");
+	print_patch(info->patch);
 	return 0;
 }
 
@@ -181,15 +213,21 @@ int run(std::span<char *> argv)
 		}
 		if (argument == "--force") {
 			arguments.file.overwrite = true;
+			arguments.tree.overwrite = true;
 		} else if (argument == "--no-map-old") {
 			arguments.file.map_old = false;
 		} else if (argument == "--resume") {
 			arguments.file.resume = true;
 		} else if (argument == "--in-place") {
 			arguments.in_place = true;
+		} else if (argument == "--backup") {
+			arguments.tree.backup = true;
+		} else if (argument == "--times") {
+			arguments.tree.times = true;
 		} else if (argument == "--flush") {
 			arguments.file.flush = true;
 			arguments.in_place_options.flush = true;
+			arguments.tree.flush = true;
 		} else if (argument == "--scratch-budget") {
 			int mib = 0;
 			if (i + 1 == argv.size() || !parse_int(argv[i + 1], mib) || mib < 0) {
@@ -258,16 +296,18 @@ int run(std::span<char *> argv)
 	}
 
 	std::size_t needed = 3;
-	if (arguments.command == "info" || arguments.command == "verify") {
+	if (arguments.command == "info" || arguments.command == "verify" || arguments.command == "tree-verify" ||
+	    arguments.command == "rollback") {
 		needed = 1;
-	} else if (arguments.in_place) {
+	} else if (arguments.in_place || arguments.command == "tree-apply") {
 		needed = 2;
 	}
 	if (arguments.in_place && arguments.command != "apply") {
 		return usage("--in-place is an option of apply");
 	}
-	if (arguments.command != "diff" && arguments.command != "apply" && arguments.command != "info" &&
-	    arguments.command != "verify") {
+	constexpr std::array<std::string_view, 8> kCommands{"diff",      "apply",      "info",        "verify",
+							    "tree-diff", "tree-apply", "tree-verify", "rollback"};
+	if (std::ranges::find(kCommands, arguments.command) == kCommands.end()) {
 		return usage(arguments.command.empty() ? "no command"
 						       : std::format("unknown command {}", arguments.command));
 	}
@@ -276,7 +316,14 @@ int run(std::span<char *> argv)
 			std::format("{} takes {} file {}", arguments.command, needed, needed == 1 ? "name" : "names"));
 	}
 	if (arguments.command == "info") {
-		return info(weld::inspect_file(arguments.paths[0]));
+		std::expected<weld::PatchInfo, weld::Error> file = weld::inspect_file(arguments.paths[0]);
+		if (!file && file.error().code == weld::ErrorCode::kUnsupported) {
+			std::expected<weld::TreeInfo, weld::Error> tree = weld::inspect_tree(arguments.paths[0]);
+			if (tree) {
+				return tree_info(tree);
+			}
+		}
+		return info(file);
 	}
 	if (arguments.diff.profile == weld::Profile::kMax && !arguments.codec_given) {
 		arguments.diff.codec = weld::Codec::kLzma2;
@@ -284,6 +331,22 @@ int run(std::span<char *> argv)
 	arguments.apply.threads = arguments.diff.threads;
 	if (arguments.command == "verify") {
 		return info(weld::verify_file(arguments.paths[0], arguments.old, arguments.apply));
+	}
+	if (arguments.command == "tree-verify") {
+		return tree_info(weld::verify_tree(arguments.paths[0], arguments.old, arguments.apply));
+	}
+	if (arguments.command == "tree-diff" || arguments.command == "tree-apply" || arguments.command == "rollback") {
+		std::expected<void, weld::Error> result;
+		if (arguments.command == "tree-diff") {
+			result = weld::diff_tree(arguments.paths[0], arguments.paths[1], arguments.paths[2],
+						 arguments.diff, arguments.tree);
+		} else if (arguments.command == "tree-apply") {
+			result = weld::apply_tree(arguments.paths[0], arguments.paths[1], arguments.apply,
+						  arguments.tree);
+		} else {
+			result = weld::rollback_tree(arguments.paths[0], arguments.tree);
+		}
+		return result ? 0 : failure(result.error());
 	}
 	if (arguments.in_place) {
 		const std::expected<void, weld::Error> result = weld::apply_in_place(

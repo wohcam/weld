@@ -1,0 +1,467 @@
+#include "core/file_system.hpp"
+#include "tree/manifest.hpp"
+#include "tree/tree.hpp"
+#include "test_data.hpp"
+
+#include <weld/weld.hpp>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <iterator>
+#include <map>
+#include <random>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace {
+
+using weld::ErrorCode;
+using weld_test::Bytes;
+namespace fs = std::filesystem;
+
+using weld::detail::EntryType;
+
+EntryType type_of(const fs::path &place)
+{
+	return weld::detail::entry_type(place).value_or(EntryType::kOther);
+}
+
+void make_folders(const fs::path &path)
+{
+	if (type_of(path) == EntryType::kNone) {
+		make_folders(path.parent_path());
+		fs::create_directory(path);
+	}
+}
+
+void write_file(const fs::path &path, const Bytes &bytes)
+{
+	make_folders(path.parent_path());
+	std::ofstream file(path, std::ios::binary | std::ios::trunc);
+	file.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+Bytes read_file(const fs::path &path)
+{
+	std::ifstream file(path, std::ios::binary);
+	const std::vector<char> chars{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+	Bytes bytes(chars.size());
+	std::ranges::transform(chars, bytes.begin(), [](char c) { return static_cast<std::byte>(c); });
+	return bytes;
+}
+
+std::vector<fs::path> children(const fs::path &folder)
+{
+	std::vector<fs::path> out;
+	for (const fs::directory_entry &entry : fs::directory_iterator(folder)) {
+		out.push_back(entry.path());
+	}
+	return out;
+}
+
+// Makes every entry under path writable, so that it can be deleted.
+void unlock(const fs::path &path)
+{
+	const EntryType type = type_of(path);
+	if (type == EntryType::kNone || type == EntryType::kLink) {
+		return;
+	}
+	const std::uint64_t attributes = weld::detail::entry_attributes(path).value_or(0);
+	const std::uint64_t writable = (attributes & weld::detail::kPermissionsStated) != 0 ? 0200U : 0U;
+	ASSERT_TRUE(weld::detail::set_entry_attributes(path, (attributes & ~weld::detail::kReadOnly) | writable));
+	if (type == EntryType::kFolder) {
+		for (const fs::path &child : children(path)) {
+			unlock(child);
+		}
+	}
+}
+
+void erase(const fs::path &path)
+{
+	const EntryType type = type_of(path);
+	if (type == EntryType::kNone) {
+		return;
+	}
+	if (type == EntryType::kFolder) {
+		for (const fs::path &child : children(path)) {
+			erase(child);
+		}
+	}
+	fs::remove(path);
+}
+
+void clear(const fs::path &path)
+{
+	unlock(path);
+	erase(path);
+}
+
+void copy_entries(const fs::path &from, const fs::path &to)
+{
+	fs::create_directory(to);
+	for (const fs::path &child : children(from)) {
+		const fs::path target = to / child.filename();
+		const EntryType type = type_of(child);
+		if (type == EntryType::kFolder) {
+			copy_entries(child, target);
+		} else if (type == EntryType::kLink) {
+			ASSERT_TRUE(weld::detail::make_link(target, weld::detail::link_target(child).value(), false));
+		} else {
+			fs::copy_file(child, target);
+		}
+		ASSERT_TRUE(weld::detail::set_entry_attributes(target, weld::detail::entry_attributes(child).value()));
+	}
+}
+
+void copy_tree(const fs::path &from, const fs::path &to)
+{
+	clear(to);
+	copy_entries(from, to);
+}
+
+// What a tree holds, entry by entry: its kind, its bytes or link target, and its attributes.
+using Snapshot = std::map<std::string, std::tuple<EntryType, Bytes, std::uint64_t>>;
+
+void add_entries(const fs::path &root, const fs::path &folder, Snapshot &entries)
+{
+	for (const fs::path &child : children(folder)) {
+		const std::string path = child.lexically_relative(root).generic_string();
+		if (path.starts_with(".weld-update-")) {
+			continue;
+		}
+		const EntryType type = type_of(child);
+		const std::uint64_t attributes = weld::detail::entry_attributes(child).value_or(~std::uint64_t{0});
+		if (type == EntryType::kLink) {
+			entries[path] = {type, weld_test::from_string(weld::detail::link_target(child).value_or("?")),
+					 attributes};
+		} else if (type == EntryType::kFolder) {
+			entries[path] = {type, {}, attributes};
+			add_entries(root, child, entries);
+		} else {
+			entries[path] = {type, read_file(child), attributes};
+		}
+	}
+}
+
+Snapshot snapshot(const fs::path &root)
+{
+	Snapshot entries;
+	add_entries(root, root, entries);
+	return entries;
+}
+
+bool has_update_folder(const fs::path &root)
+{
+	return std::ranges::any_of(children(root), [](const fs::path &child) {
+		return child.filename().string().starts_with(".weld-update-");
+	});
+}
+
+class Trees : public testing::Test {
+protected:
+	void SetUp() override
+	{
+		const testing::TestInfo *info = testing::UnitTest::GetInstance()->current_test_info();
+		// Unique to the process, as builds of other compilers can run the same tests at once.
+		folder_ = fs::path(testing::TempDir()) /
+			  (std::string("weld-tree-") + info->name() + "-" + std::to_string(std::random_device{}()));
+		clear(folder_);
+		make_folders(folder_);
+		make_trees();
+		ASSERT_TRUE(weld::diff_tree(old_tree(), new_tree(), patch(), {.threads = 2}));
+		old_ = snapshot(old_tree());
+		new_ = snapshot(new_tree());
+	}
+
+	void TearDown() override { clear(folder_); }
+
+	fs::path old_tree() const { return folder_ / "old"; }
+	fs::path new_tree() const { return folder_ / "new"; }
+	fs::path work() const { return folder_ / "work"; }
+	fs::path patch() const { return folder_ / "tree.weld"; }
+
+	void make_trees()
+	{
+		const Bytes text = weld_test::random_bytes(3000, 11, 30);
+		const Bytes data = weld_test::random_bytes(60000, 12, 64);
+		const Bytes deep = weld_test::random_bytes(30000, 13);
+		const Bytes moved = weld_test::random_bytes(20000, 14, 64);
+		const Bytes same = weld_test::random_bytes(5000, 15, 64);
+		write_file(old_tree() / "a.txt", text);
+		write_file(old_tree() / "b.bin", data);
+		write_file(old_tree() / "sub" / "c.txt", same);
+		write_file(old_tree() / "sub" / "deep" / "d.bin", deep);
+		write_file(old_tree() / "same.txt", same);
+		write_file(old_tree() / "gone.txt", weld_test::random_bytes(700, 16, 30));
+		write_file(old_tree() / "gone_dir" / "x.txt", weld_test::random_bytes(900, 17, 30));
+		write_file(old_tree() / "moved_src.bin", moved);
+		write_file(old_tree() / "kind_change", weld_test::random_bytes(400, 18, 30));
+		write_file(old_tree() / "attr.txt", weld_test::random_bytes(300, 19, 30));
+		make_folders(old_tree() / "old_empty");
+
+		write_file(new_tree() / "a.txt", weld_test::mutate(text, 1));
+		write_file(new_tree() / "b.bin", weld_test::mutate(data, 2));
+		write_file(new_tree() / "sub" / "c.txt", same);
+		write_file(new_tree() / "sub" / "deep" / "d.bin", weld_test::mutate(deep, 3));
+		write_file(new_tree() / "same.txt", same);
+		write_file(new_tree() / "moved" / "dst.bin", moved);
+		const Bytes twin = weld_test::random_bytes(8000, 20, 64);
+		write_file(new_tree() / "dup1.bin", twin);
+		write_file(new_tree() / "dup2.bin", twin);
+		write_file(new_tree() / "copy_of_same.txt", same);
+		write_file(new_tree() / "kind_change" / "inner.txt", weld_test::random_bytes(500, 21, 30));
+		make_folders(new_tree() / "new_dir" / "empty_dir");
+		write_file(new_tree() / "empty.txt", {});
+		write_file(new_tree() / "attr.txt", read_file(old_tree() / "attr.txt"));
+		make_folders(new_tree() / "old_empty");
+		const std::uint64_t attributes = weld::detail::entry_attributes(new_tree() / "attr.txt").value();
+		ASSERT_TRUE(weld::detail::set_entry_attributes(new_tree() / "attr.txt",
+							       attributes | weld::detail::kReadOnly | 0100U));
+#ifndef _WIN32
+		fs::create_symlink("sub/c.txt", new_tree() / "link_to_c");
+		fs::create_symlink("../a.txt", new_tree() / "sub" / "link_up");
+#endif
+	}
+
+	Snapshot old_;
+	Snapshot new_;
+	fs::path folder_;
+};
+
+TEST_F(Trees, RoundTrip)
+{
+	copy_tree(old_tree(), work());
+	const std::expected<void, weld::Error> applied = weld::apply_tree(work(), patch());
+	ASSERT_TRUE(applied) << applied.error().detail;
+	EXPECT_EQ(snapshot(work()), new_);
+	EXPECT_FALSE(has_update_folder(work()));
+
+	const std::expected<weld::TreeInfo, weld::Error> info = weld::inspect_tree(patch());
+	ASSERT_TRUE(info);
+	EXPECT_EQ(info->kept, 3U);
+	EXPECT_EQ(info->copied, 3U);
+	EXPECT_GE(info->rebuilt, 4U);
+	EXPECT_GE(info->removed, 5U);
+}
+
+TEST_F(Trees, BacksUpAndRollsBack)
+{
+	copy_tree(old_tree(), work());
+	ASSERT_TRUE(weld::apply_tree(work(), patch(), {}, {.backup = true}));
+	EXPECT_EQ(snapshot(work()), new_);
+	EXPECT_TRUE(has_update_folder(work()));
+	ASSERT_TRUE(weld::apply_tree(work(), patch(), {}, {.backup = true}));
+	const std::expected<void, weld::Error> rolled = weld::rollback_tree(work());
+	ASSERT_TRUE(rolled) << rolled.error().detail;
+	EXPECT_EQ(snapshot(work()), old_);
+	EXPECT_FALSE(has_update_folder(work()));
+	EXPECT_EQ(weld::rollback_tree(work()).error().code, ErrorCode::kInvalidArgument);
+}
+
+TEST_F(Trees, GoesOnFromEveryCutPoint)
+{
+	for (const bool flush : {false, true}) {
+		for (std::uint64_t steps = 0;; ++steps) {
+			copy_tree(old_tree(), work());
+			weld::detail::TreeFaults faults{.steps = steps};
+			const std::expected<void, weld::Error> first =
+				weld::detail::apply_tree(work(), patch(), {}, {.flush = flush}, &faults);
+			if (!faults.hit) {
+				ASSERT_TRUE(first) << first.error().detail;
+				EXPECT_GT(steps, 10U);
+				break;
+			}
+			const std::expected<void, weld::Error> resumed = weld::apply_tree(work(), patch());
+			ASSERT_TRUE(resumed) << "cut at " << steps << ": " << resumed.error().detail;
+			ASSERT_EQ(snapshot(work()), new_) << "cut at " << steps;
+			ASSERT_FALSE(has_update_folder(work())) << "cut at " << steps;
+		}
+	}
+}
+
+TEST_F(Trees, RollsBackFromEveryCutPoint)
+{
+	for (std::uint64_t steps = 0;; ++steps) {
+		copy_tree(old_tree(), work());
+		weld::detail::TreeFaults faults{.steps = steps};
+		const std::expected<void, weld::Error> first =
+			weld::detail::apply_tree(work(), patch(), {}, {.backup = true}, &faults);
+		ASSERT_EQ(static_cast<bool>(first), !faults.hit);
+		if (has_update_folder(work())) {
+			// A rollback cut short is rolled back again; one that found no whole update has nothing to undo.
+			weld::detail::TreeFaults again{.steps = steps % 5};
+			const std::expected<void, weld::Error> cut = weld::detail::rollback_tree(work(), {}, &again);
+			ASSERT_TRUE(cut || again.hit || cut.error().code == ErrorCode::kInvalidArgument)
+				<< "cut at " << steps << ": " << cut.error().detail;
+			const std::expected<void, weld::Error> rolled = weld::rollback_tree(work());
+			ASSERT_TRUE(rolled || rolled.error().code == ErrorCode::kInvalidArgument)
+				<< "cut at " << steps << ": " << rolled.error().detail;
+		}
+		ASSERT_EQ(snapshot(work()), old_) << "cut at " << steps;
+		ASSERT_FALSE(has_update_folder(work())) << "cut at " << steps;
+		if (!faults.hit) {
+			break;
+		}
+	}
+}
+
+TEST_F(Trees, WithoutABackupOnlyGoesOn)
+{
+	copy_tree(old_tree(), work());
+	weld::detail::TreeFaults faults{.steps = 25};
+	ASSERT_FALSE(weld::detail::apply_tree(work(), patch(), {}, {}, &faults));
+	ASSERT_TRUE(faults.hit);
+	const std::expected<void, weld::Error> rolled = weld::rollback_tree(work());
+	ASSERT_FALSE(rolled);
+	EXPECT_EQ(rolled.error().code, ErrorCode::kUnsupported);
+	ASSERT_TRUE(weld::apply_tree(work(), patch()));
+	EXPECT_EQ(snapshot(work()), new_);
+}
+
+TEST_F(Trees, RefusesAnotherUpdateUntilTheFirstIsDone)
+{
+	copy_tree(old_tree(), work());
+	weld::detail::TreeFaults faults{.steps = 3};
+	ASSERT_FALSE(weld::detail::apply_tree(work(), patch(), {}, {}, &faults));
+	const fs::path other = folder_ / "other.weld";
+	ASSERT_TRUE(weld::diff_tree(old_tree(), old_tree(), other));
+	const std::expected<void, weld::Error> refused = weld::apply_tree(work(), other);
+	ASSERT_FALSE(refused);
+	EXPECT_EQ(refused.error().code, ErrorCode::kExists);
+	ASSERT_TRUE(weld::apply_tree(work(), patch()));
+	EXPECT_EQ(snapshot(work()), new_);
+}
+
+TEST_F(Trees, VerifiesAgainstTheOldTree)
+{
+	ASSERT_TRUE(weld::verify_tree(patch()));
+	const std::expected<weld::TreeInfo, weld::Error> checked = weld::verify_tree(patch(), old_tree());
+	ASSERT_TRUE(checked) << checked.error().detail;
+	const std::expected<weld::TreeInfo, weld::Error> wrong = weld::verify_tree(patch(), new_tree());
+	ASSERT_FALSE(wrong);
+	EXPECT_EQ(wrong.error().code, ErrorCode::kOldMismatch);
+
+	copy_tree(old_tree(), work());
+	write_file(work() / "b.bin", weld_test::random_bytes(60000, 99, 64));
+	const std::expected<void, weld::Error> refused = weld::apply_tree(work(), patch());
+	ASSERT_FALSE(refused);
+	EXPECT_EQ(refused.error().code, ErrorCode::kOldMismatch);
+	ASSERT_TRUE(weld::rollback_tree(work()));
+	EXPECT_FALSE(has_update_folder(work()));
+}
+
+TEST_F(Trees, KeepsFilesAndPatchesApart)
+{
+	const fs::path file_patch = folder_ / "file.weld";
+	ASSERT_TRUE(weld::diff_file(old_tree() / "a.txt", new_tree() / "a.txt", file_patch));
+	copy_tree(old_tree(), work());
+	const std::expected<void, weld::Error> refused = weld::apply_tree(work(), file_patch);
+	ASSERT_FALSE(refused);
+	EXPECT_EQ(refused.error().code, ErrorCode::kInvalidArgument);
+	EXPECT_EQ(weld::inspect_file(patch()).error().code, ErrorCode::kUnsupported);
+}
+
+TEST_F(Trees, SetsTimesWhenAsked)
+{
+	const fs::path timed = folder_ / "timed.weld";
+	const std::int64_t when =
+		weld::detail::modified_time(new_tree() / "a.txt").value() - (std::int64_t{48} * 3600 * 1'000'000'000);
+	ASSERT_TRUE(weld::detail::set_modified_time(new_tree() / "a.txt", when));
+	ASSERT_TRUE(weld::diff_tree(old_tree(), new_tree(), timed, {}, {.times = true}));
+	copy_tree(old_tree(), work());
+	ASSERT_TRUE(weld::apply_tree(work(), timed));
+	EXPECT_EQ(weld::detail::modified_time(work() / "a.txt").value(),
+		  weld::detail::modified_time(new_tree() / "a.txt").value());
+}
+
+TEST(TreePaths, StayInsideTheTree)
+{
+	using weld::detail::link_problem;
+	using weld::detail::path_problem;
+	for (const char *bad : {"", "/a", "a//b", "a/", "../a", "a/../b", "./a", "a\\b", ".weld-update-1/x", "a\tb"}) {
+		EXPECT_NE(path_problem(bad, false), nullptr) << bad;
+	}
+	for (const char *good : {"a", "a/b.c", ".hidden/x", "a b/c", "weld-update-1"}) {
+		EXPECT_EQ(path_problem(good, false), nullptr) << good;
+	}
+	for (const char *windows : {"a:b", "con", "Aux.txt", "com1", "a/b.", "a /b", "a|b"}) {
+		EXPECT_EQ(path_problem(windows, false), nullptr) << windows;
+		EXPECT_NE(path_problem(windows, true), nullptr) << windows;
+	}
+	EXPECT_EQ(link_problem("a/b", "c"), nullptr);
+	EXPECT_EQ(link_problem("a/b", "../c/d"), nullptr);
+	EXPECT_NE(link_problem("a/b", "../../c"), nullptr);
+	EXPECT_NE(link_problem("a", "/etc/passwd"), nullptr);
+	EXPECT_NE(link_problem("a", "C:/x"), nullptr);
+	EXPECT_NE(link_problem("a", "b/../../c"), nullptr);
+	EXPECT_NE(link_problem("a", ""), nullptr);
+}
+
+TEST(TreePaths, ManifestRefusesPathsThatLeaveTheTree)
+{
+	using weld::detail::EntryKind;
+	using weld::detail::Manifest;
+	using weld::detail::NewEntry;
+	using weld::detail::Source;
+	for (const char *bad : {"../x", "/x", "a//b", "a\\b", ".weld-update-x"}) {
+		Manifest manifest;
+		manifest.new_entries.push_back(
+			NewEntry{.path = bad, .kind = EntryKind::kFile, .source = Source::kMake, .size = 0});
+		const std::expected<Manifest, weld::Error> decoded =
+			weld::detail::decode_manifest(weld::detail::encode_manifest(manifest));
+		ASSERT_FALSE(decoded) << bad;
+		EXPECT_EQ(decoded.error().code, ErrorCode::kInvalidPatch);
+	}
+	Manifest manifest;
+	manifest.new_entries.push_back(
+		NewEntry{.path = "x", .kind = EntryKind::kLink, .source = Source::kMake, .target = "../y"});
+	EXPECT_FALSE(weld::detail::decode_manifest(weld::detail::encode_manifest(manifest)));
+	manifest.new_entries.front().target = "y";
+	EXPECT_TRUE(weld::detail::decode_manifest(weld::detail::encode_manifest(manifest)));
+}
+
+TEST(TreePaths, FuzzSeedsDecode)
+{
+	for (const fs::directory_entry &seed : fs::directory_iterator(fs::path(WELD_TEST_EXE_DIR) / "tree_manifest")) {
+		const Bytes bytes = read_file(seed.path());
+		const std::expected<weld::detail::Manifest, weld::Error> decoded = weld::detail::decode_manifest(bytes);
+		ASSERT_TRUE(decoded) << seed.path().string() << ": " << decoded.error().detail;
+		EXPECT_EQ(weld::detail::encode_manifest(*decoded), bytes) << seed.path().string();
+	}
+}
+
+#ifndef _WIN32
+TEST_F(Trees, NeverFollowsALinkOutOfTheTree)
+{
+	copy_tree(old_tree(), work());
+	const fs::path outside = folder_ / "outside";
+	make_folders(outside / "deep");
+	write_file(outside / "deep" / "d.bin", weld_test::random_bytes(10, 1));
+	const Snapshot before = snapshot(outside);
+	fs::remove_all(work() / "sub");
+	fs::create_directory_symlink(outside, work() / "sub");
+	const std::expected<void, weld::Error> refused = weld::apply_tree(work(), patch());
+	ASSERT_FALSE(refused);
+	EXPECT_EQ(snapshot(outside), before);
+	ASSERT_TRUE(weld::rollback_tree(work()));
+	EXPECT_EQ(snapshot(outside), before);
+}
+
+TEST_F(Trees, RefusesALinkThatLeavesTheTree)
+{
+	fs::create_symlink("../../outside", new_tree() / "sub" / "escape");
+	const std::expected<void, weld::Error> refused = weld::diff_tree(old_tree(), new_tree(), folder_ / "x.weld");
+	ASSERT_FALSE(refused);
+	EXPECT_EQ(refused.error().code, ErrorCode::kUnsupported);
+}
+#endif
+
+} // namespace

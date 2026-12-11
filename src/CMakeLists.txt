@@ -38,7 +38,9 @@ add_library(weld STATIC
 	transform/deflate_codes.cpp
 	transform/deflate_recipe.cpp
 	transform/deflate_trees.cpp
-	transform/transform.cpp)
+	transform/transform.cpp
+	tree/manifest.cpp
+	tree/tree.cpp)
 add_library(weld::weld ALIAS weld)
 target_include_directories(weld PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
@@ -72,6 +74,7 @@ target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/inc
 	"${PROJECT_SOURCE_DIR}/include/weld/file.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/io.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/patch.hpp"
+	"${PROJECT_SOURCE_DIR}/include/weld/tree.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/version.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/weld.hpp")
 target_compile_features(weld PUBLIC cxx_std_23 PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,cxx_std_23,cxx_std_26>)
