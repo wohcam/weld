@@ -3,6 +3,7 @@
 #include "core/error.hpp"
 #include "core/hash.hpp"
 #include "core/parallel.hpp"
+#include "core/progress.hpp"
 #include "core/types.hpp"
 #include "engine/memory_io.hpp"
 #include "exe/elements.hpp"
@@ -143,6 +144,7 @@ std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<con
 			      std::uint64_t base_held, LiteralPricing pricing, bool bounded = false,
 			      Release release = nullptr)
 {
+	report(options.progress, Phase::kSearch, 0, new_data.size());
 	std::vector<Copy> blocks;
 	{
 		blocks = match_blocks(old_data, new_data, workers, release);
@@ -172,7 +174,9 @@ std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<con
 				 : search_copies<std::uint64_t>(packed, held, workers, options, pricing);
 	}
 	{
-		return unpack(std::move(copies), packed, blocks, old_data, new_data);
+		std::vector<Copy> found = unpack(std::move(copies), packed, blocks, old_data, new_data);
+		report(options.progress, Phase::kSearch, new_data.size(), new_data.size());
+		return found;
 	}
 }
 
@@ -285,6 +289,7 @@ template<class Index>
 std::vector<Copy> search_hashed(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 				Workers &workers, const DiffOptions &options)
 {
+	report(options.progress, Phase::kSearch, 0, new_data.size());
 	std::optional<HashIndex<Index>> index;
 	{
 		index.emplace(old_data, workers);
@@ -325,6 +330,7 @@ std::vector<Copy> search_hashed(std::span<const std::byte> old_data, std::span<c
 		copies.insert(copies.end(), part.begin(), part.end());
 	}
 	link_collinear(copies, old_data, new_data);
+	report(options.progress, Phase::kSearch, new_data.size(), new_data.size());
 	return copies;
 }
 
@@ -332,6 +338,7 @@ std::expected<void, Error> check_patch(std::span<const std::byte> old_data, std:
 				       std::span<const std::byte> patch, const DiffOptions &options,
 				       const DiffLayout &layout, unsigned requested_workers) noexcept
 {
+	report(options.progress, Phase::kEncode, new_data.size(), new_data.size());
 	std::expected<void, Error> applied;
 	{
 		SpanSource source{patch};
@@ -340,6 +347,11 @@ std::expected<void, Error> check_patch(std::span<const std::byte> old_data, std:
 		check.memory_limit = std::numeric_limits<std::uint64_t>::max();
 		check.verify_old = false;
 		check.stop = options.stop;
+		if (options.progress) {
+			check.progress = [&options](const Progress &progress) {
+				report(options.progress, Phase::kCheck, progress.done, progress.total);
+			};
+		}
 		ApplyThreads threads = apply_threads(patch.size());
 		threads.finder = std::min(threads.finder, requested_workers);
 		SpanOld old_file{old_data};
@@ -616,6 +628,7 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
+	report(options.progress, Phase::kEncode, 0, new_data.size());
 	PreparedPatch prepared = prepare_patch(predicted->old_prime_span(), new_data, copies, chunk_size, &workers);
 	predicted->release_old_prime();
 	release(copies);
@@ -665,6 +678,7 @@ std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byt
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
+	report(options.progress, Phase::kEncode, 0, new_data.size());
 	PreparedPatch prepared = prepare_patch(old_data, new_data, copies, chunk_size, &workers);
 	release(copies);
 	PatchHashes hashes;
@@ -739,6 +753,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
+	report(options.progress, Phase::kEncode, 0, new_data.size());
 	PreparedPatch c0_prep = prepare_patch(old_data, new_data, copies, chunk_size, &workers, layout.release);
 	const std::uint64_t c0_raw = prepared_size(c0_prep);
 
@@ -929,6 +944,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
+		report(options.progress, Phase::kEncode, 0, new_data.size());
 		PreparedPatch cand_prep =
 			prepare_patch(predicted->old_prime_span(), new_data, copies, chunk_size, &workers);
 		predicted->release_old_prime();

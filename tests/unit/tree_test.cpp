@@ -18,6 +18,7 @@
 #include <map>
 #include <span>
 #include <random>
+#include <ranges>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -251,6 +252,42 @@ TEST_F(Trees, RoundTrip)
 	EXPECT_EQ(info->copied, 3U);
 	EXPECT_GE(info->rebuilt, 4U);
 	EXPECT_GE(info->removed, 5U);
+}
+
+TEST_F(Trees, ReportsProgress)
+{
+	std::vector<weld::Progress> seen;
+	const weld::ProgressCallback record = [&seen](const weld::Progress &p) {
+		seen.push_back(p);
+	};
+	const fs::path again = folder_ / "again.weld";
+	ASSERT_TRUE(weld::diff_tree(old_tree(), new_tree(), again, {.threads = 2, .progress = record}));
+	EXPECT_EQ(read_file(again), read_file(patch()));
+	ASSERT_FALSE(seen.empty());
+	EXPECT_EQ(seen.front().phase, weld::Phase::kScan);
+	EXPECT_EQ(seen.front().done, 0U);
+	const auto scanned = std::ranges::find_if(seen, [](const weld::Progress &p) {
+		return p.phase == weld::Phase::kScan && p.done == p.total;
+	});
+	ASSERT_NE(scanned, seen.end());
+	EXPECT_GE(scanned->total, 20U);
+
+	seen.clear();
+	copy_tree(old_tree(), work());
+	ASSERT_TRUE(weld::apply_tree(work(), patch(), {.progress = record}));
+	EXPECT_EQ(snapshot(work()), new_);
+	const auto last_of = [&](weld::Phase phase) {
+		const auto it = std::ranges::find_if(std::views::reverse(seen),
+						     [phase](const weld::Progress &p) { return p.phase == phase; });
+		return it == std::views::reverse(seen).end() ? weld::Progress{} : *it;
+	};
+	for (const weld::Phase phase : {weld::Phase::kRebuild, weld::Phase::kStage, weld::Phase::kCommit}) {
+		const weld::Progress last = last_of(phase);
+		EXPECT_EQ(last.phase, phase);
+		EXPECT_GT(last.total, 0U);
+		EXPECT_EQ(last.done, last.total);
+	}
+	EXPECT_EQ(seen.back().phase, weld::Phase::kCommit);
 }
 
 TEST_F(Trees, BacksUpAndRollsBack)

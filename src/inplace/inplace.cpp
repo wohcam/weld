@@ -5,6 +5,7 @@
 #include "core/hash.hpp"
 #include "core/memory.hpp"
 #include "core/parallel.hpp"
+#include "core/progress.hpp"
 #include "core/types.hpp"
 #include "core/varint.hpp"
 #include "engine/chunk_reader.hpp"
@@ -973,6 +974,7 @@ private:
 		const Header &header = decoded_->header;
 		const std::uint64_t count = header.chunk_count();
 		const Sources from = sources();
+		report(options_.progress, Phase::kRebuild, 0, header.new_size);
 		if (add(decoded_->memory, header.new_size) <= memory_limit()) {
 			built_ = std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(header.new_size));
 			const std::span<std::byte> all(built_.get(), static_cast<std::size_t>(header.new_size));
@@ -987,6 +989,7 @@ private:
 			if (std::optional<Error> failed = rebuild_all(*decoded_, chunks, outs, from, from, workers_)) {
 				return std::unexpected(std::move(*failed));
 			}
+			report(options_.progress, Phase::kRebuild, header.new_size, header.new_size);
 			if (!header.matches(header.new_hash, hash_of(all, &workers_))) {
 				return std::unexpected(make_error(ErrorCode::kNewMismatch, patch_.size(),
 								  "the new file's hash does not match the patch"));
@@ -1014,6 +1017,8 @@ private:
 			for (const std::span<std::byte> out : outs) {
 				hasher.update(out);
 			}
+			report(options_.progress, Phase::kRebuild,
+			       std::min(header.new_size, (first + size) * header.chunk_size), header.new_size);
 		}
 		if (!header.matches(header.new_hash, hasher.digest())) {
 			return std::unexpected(make_error(ErrorCode::kNewMismatch, patch_.size(),
@@ -1145,6 +1150,11 @@ private:
 		journal_.slot.reset();
 		const std::size_t step = built_ ? 1 : batch();
 		std::vector<std::unique_ptr<std::byte[]>> buffers(built_ ? 0 : step);
+		std::uint64_t written = 0;
+		for (std::uint64_t i = 0; i < journal_.done; ++i) {
+			written += header.chunk_length(journal_.order[static_cast<std::size_t>(i)]);
+		}
+		report(options_.progress, Phase::kWrite, written, header.new_size);
 		for (std::uint64_t at = journal_.done; at < journal_.order.size();) {
 			if (options_.stop.stop_requested()) {
 				return std::unexpected(make_error(ErrorCode::kCancelled, 0, "cancelled"));
@@ -1178,12 +1188,14 @@ private:
 				}
 			}
 			for (std::size_t i = 0; i < size; ++i, ++at) {
-				if (std::expected<void, Error> written =
+				if (std::expected<void, Error> chunk_written =
 					    write_chunk(chunks[i], outs[i], pending_slot.has_value());
-				    !written) {
-					return written;
+				    !chunk_written) {
+					return chunk_written;
 				}
 				pending_slot.reset();
+				written += header.chunk_length(chunks[i]);
+				report(options_.progress, Phase::kWrite, written, header.new_size);
 			}
 		}
 		return finish();

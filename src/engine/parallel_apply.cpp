@@ -4,6 +4,7 @@
 #include "core/hash.hpp"
 #include "core/memory.hpp"
 #include "core/parallel.hpp"
+#include "core/progress.hpp"
 #include "core/types.hpp"
 #include "engine/chunk_reader.hpp"
 #include "engine/memory_io.hpp"
@@ -27,6 +28,7 @@
 #include <expected>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
@@ -457,6 +459,7 @@ public:
 		}
 		out_ = *made;
 		reuse_ = target.reuse && header_.chunk_hashes();
+		report(options_.progress, Phase::kRebuild, 0, header_.new_size);
 		std::optional<Overlay> overlay;
 		if (header_.executable_aware()) {
 			// The frames do not depend on old as the map predicts it, so they decode on threads of their own
@@ -728,6 +731,7 @@ private:
 		}
 		if (reuse_ && chunk_hash(c, chunk_bytes(c)) == plan_.chunks[c].hash) {
 			hash_leaves(c);
+			rebuilt(c);
 			return;
 		}
 		const std::optional<std::array<std::span<const std::byte>, kSections>> parts = chunk_parts(c);
@@ -737,7 +741,19 @@ private:
 		if (std::optional<Error> error = rebuild_content(c, *parts)) {
 			chunk_errors_[c] = std::move(error);
 			failed_.store(true, std::memory_order_relaxed);
+			return;
 		}
+		rebuilt(c);
+	}
+
+	void rebuilt(std::size_t c)
+	{
+		if (!options_.progress) {
+			return;
+		}
+		const std::scoped_lock lock(progress_lock_);
+		rebuilt_ += header_.chunk_length(c);
+		report(options_.progress, Phase::kRebuild, rebuilt_, header_.new_size);
 	}
 
 	std::optional<Error> rebuild_content(std::size_t c,
@@ -845,6 +861,8 @@ private:
 	std::optional<Error> old_error_;
 	std::atomic<bool> failed_{false};
 	std::atomic<bool> cancelled_{false};
+	std::mutex progress_lock_;
+	std::uint64_t rebuilt_ = 0;
 	bool reuse_ = false;
 	std::vector<std::size_t> coded_frames_;
 	// How many of coded_frames_, from the first, decode on threads of their own. They join before the members they

@@ -3,6 +3,7 @@
 #include "core/hash.hpp"
 #include "core/memory.hpp"
 #include "core/parallel.hpp"
+#include "core/progress.hpp"
 #include "core/types.hpp"
 #include "engine/chunk_reader.hpp"
 #include "engine/memory_io.hpp"
@@ -1789,6 +1790,30 @@ std::expected<void, Error> apply_transformed(OldReader old_file, const std::span
 	}
 }
 
+// Passes what apply writes on to out and reports it as rebuilt, at least every kStep bytes and at the end.
+struct ProgressOut {
+	static constexpr std::uint64_t kStep = std::uint64_t{1} << 20;
+
+	bool operator()(std::span<const std::byte> data)
+	{
+		if (!out.write(out.context, data)) {
+			return false;
+		}
+		done += data.size();
+		if (done >= next || done == total) {
+			report(*progress, Phase::kRebuild, done, total);
+			next = done + kStep;
+		}
+		return true;
+	}
+
+	Writer out;
+	const ProgressCallback *progress = nullptr;
+	std::uint64_t total = 0;
+	std::uint64_t done = 0;
+	std::uint64_t next = kStep;
+};
+
 std::expected<void, Error> run_apply(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard,
 				     PatchReader patch, Writer out, const ApplyOptions &options,
 				     const ApplyThreads &threads, const BufferSizes &sizes) noexcept
@@ -1819,6 +1844,11 @@ std::expected<void, Error> run_apply(OldReader old_file, const std::span<const s
 			return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
 							  "the patch needs more memory than allowed"));
 		}
+	}
+	ProgressOut progress_out{.out = out, .progress = &options.progress, .total = header->new_size};
+	if (options.progress) {
+		out = writer(progress_out);
+		report(options.progress, Phase::kRebuild, 0, header->new_size);
 	}
 
 	const std::size_t workspace_size =

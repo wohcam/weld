@@ -12,6 +12,7 @@ import std;
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <span>
 #include <stop_token>
 #include <vector>
@@ -37,6 +38,22 @@ WELD_EXPORT enum class Profile : std::uint8_t { kFast, kBalanced, kMax };
 WELD_EXPORT enum class ExecutableFormat : std::uint8_t { kNone, kPe, kElf, kMachO, kWasm, kDex };
 // kArm is ARM code read as Thumb-2.
 WELD_EXPORT enum class InstructionSet : std::uint8_t { kNone, kX64, kArm64, kX86, kArm, kRiscV64, kWasm, kDalvik };
+
+// What a call is doing when it reports progress. diff runs kSearch, kEncode and kCheck for each patch it tries;
+// apply, verify and apply_file run kRebuild, which apply_in_place follows with kWrite; diff_tree runs kScan before
+// its diff, and apply_tree kRebuild, kStage and kCommit.
+WELD_EXPORT enum class Phase : std::uint8_t { kSearch, kEncode, kCheck, kRebuild, kWrite, kScan, kStage, kCommit };
+
+// done of total counts bytes of the new file, or of the new files a tree patch rebuilds, except for kScan, kStage and
+// kCommit, which count entries of the trees. done rises within a phase and is total when the phase ends.
+WELD_EXPORT struct Progress {
+	Phase phase = Phase::kSearch;
+	std::uint64_t done = 0;
+	std::uint64_t total = 0;
+};
+
+// Called from weld's threads, never twice at once for one call. An exception it throws is ignored.
+WELD_EXPORT using ProgressCallback = std::function<void(const Progress &)>;
 
 WELD_EXPORT struct PatchInfo {
 	std::uint32_t version = 0;
@@ -77,6 +94,8 @@ WELD_EXPORT struct ApplyOptions {
 	int threads = 0;
 	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};
+	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
+	ProgressCallback progress{};
 };
 
 WELD_EXPORT struct DiffOptions {
@@ -104,6 +123,8 @@ WELD_EXPORT struct DiffOptions {
 	bool transform_streams = true;
 	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};
+	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
+	ProgressCallback progress{};
 };
 
 namespace detail {

@@ -5,6 +5,7 @@
 #include "core/hash.hpp"
 #include "core/memory.hpp"
 #include "core/parallel.hpp"
+#include "core/progress.hpp"
 #include "core/varint.hpp"
 #include "engine/memory_io.hpp"
 #include "format/format.hpp"
@@ -786,11 +787,17 @@ public:
 			return std::unexpected(std::move(new_files.error()));
 		}
 		old_files = {};
+		const auto staged_file = [](const NewEntry &entry) {
+			return entry.kind == EntryKind::kFile && entry.source != Source::kKeep;
+		};
+		const auto files = static_cast<std::uint64_t>(std::ranges::count_if(manifest.new_entries, staged_file));
+		std::uint64_t staged_files = 0;
+		report(options.progress, weld::Phase::kStage, 0, files);
 		std::uint64_t made = 0;
 		std::vector<std::byte> copies;
 		for (std::size_t i = 0; i < manifest.new_entries.size(); ++i) {
 			const NewEntry &entry = manifest.new_entries[i];
-			if (entry.kind != EntryKind::kFile || entry.source == Source::kKeep) {
+			if (!staged_file(entry)) {
 				continue;
 			}
 			std::vector<std::byte> bytes;
@@ -825,6 +832,7 @@ public:
 			if (std::expected<void, Error> styled = style(staged, entry); !styled) {
 				return styled;
 			}
+			report(options.progress, weld::Phase::kStage, ++staged_files, files);
 		}
 		if (options.verify_old && hash_of(copies) != manifest.copies) {
 			return std::unexpected(make_error(ErrorCode::kOldMismatch, 0,
@@ -836,15 +844,21 @@ public:
 		return record(Phase::kStaged);
 	}
 
-	std::expected<void, Error> commit()
+	std::expected<void, Error> commit(const ProgressCallback &progress)
 	{
 		const std::span<const OldEntry> olds = manifest_.old_entries;
 		const std::span<const NewEntry> news = manifest_.new_entries;
+		const auto steps = static_cast<std::uint64_t>(
+			std::ranges::count_if(olds, [](const OldEntry &old) { return (old.roles & kRemoved) != 0; }) +
+			std::ranges::count_if(news,
+					      [](const NewEntry &entry) { return entry.source != Source::kKeep; }));
+		std::uint64_t done = 0;
 		std::set<fs::path> touched;
 		for (const OldEntry &old : std::views::reverse(olds)) {
 			if ((old.roles & kRemoved) == 0) {
 				continue;
 			}
+			report(progress, weld::Phase::kCommit, done++, steps);
 			std::expected<fs::path, Error> place = places_.at(old.path);
 			if (!place) {
 				return std::unexpected(std::move(place.error()));
@@ -878,6 +892,7 @@ public:
 			if (entry.source == Source::kKeep) {
 				continue;
 			}
+			report(progress, weld::Phase::kCommit, done++, steps);
 			std::expected<fs::path, Error> place = places_.at(entry.path);
 			if (!place) {
 				return std::unexpected(std::move(place.error()));
@@ -917,6 +932,7 @@ public:
 				return synced;
 			}
 		}
+		report(progress, weld::Phase::kCommit, steps, steps);
 		return record(Phase::kCommitted);
 	}
 
@@ -1392,7 +1408,7 @@ std::expected<void, Error> run_apply(const fs::path &tree, const fs::path &patch
 		}
 	}
 	if (update.phase() < Phase::kCommitted) {
-		if (std::expected<void, Error> committed = update.commit(); !committed) {
+		if (std::expected<void, Error> committed = update.commit(options.progress); !committed) {
 			return committed;
 		}
 	}
@@ -1505,12 +1521,16 @@ std::expected<void, Error> run_diff(const fs::path &old_tree, const fs::path &ne
 	if (!news) {
 		return std::unexpected(std::move(news.error()));
 	}
+	const std::uint64_t scanned = olds->size() + news->size();
+	report(options.progress, weld::Phase::kScan, 0, scanned);
 	if (std::expected<void, Error> hashed = hash_files(old_tree, *olds, workers); !hashed) {
 		return hashed;
 	}
+	report(options.progress, weld::Phase::kScan, olds->size(), scanned);
 	if (std::expected<void, Error> hashed = hash_files(new_tree, *news, workers); !hashed) {
 		return hashed;
 	}
+	report(options.progress, weld::Phase::kScan, scanned, scanned);
 	const auto at = [](std::span<const Scanned> entries, std::string_view path) -> std::optional<std::size_t> {
 		const auto it = std::ranges::lower_bound(entries, path, {},
 							 [](const Scanned &e) { return std::string_view(e.path); });

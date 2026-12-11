@@ -153,6 +153,33 @@ TEST_F(InPlace, RoundTrips)
 	round_trip({}, {}, *weld::diff({}, {}));
 }
 
+TEST_F(InPlace, ReportsTheBytesItRebuildsThenWrites)
+{
+	const Bytes old_data = weld_test::random_bytes(60000, 1, 64);
+	const Bytes new_data = swapped(old_data);
+	write_file(file(), old_data);
+	write_file(patch_path(), small_chunks(old_data, new_data));
+	std::vector<weld::Progress> seen;
+	const weld::ApplyOptions options{.progress = [&seen](const weld::Progress &p) { seen.push_back(p); }};
+	const std::expected<void, weld::Error> applied = weld::apply_in_place(file(), patch_path(), options);
+	ASSERT_TRUE(applied) << applied.error().detail;
+	EXPECT_EQ(read_file(file()), new_data);
+	const auto writes =
+		std::ranges::find_if(seen, [](const weld::Progress &p) { return p.phase == weld::Phase::kWrite; });
+	ASSERT_NE(writes, seen.begin());
+	ASSERT_NE(writes, seen.end());
+	EXPECT_TRUE(std::all_of(seen.begin(), writes,
+				[](const weld::Progress &p) { return p.phase == weld::Phase::kRebuild; }));
+	EXPECT_TRUE(std::all_of(writes, seen.end(),
+				[](const weld::Progress &p) { return p.phase == weld::Phase::kWrite; }));
+	EXPECT_EQ(std::prev(writes)->done, new_data.size());
+	EXPECT_EQ(writes->done, 0U);
+	EXPECT_EQ(seen.back().done, new_data.size());
+	EXPECT_EQ(seen.back().total, new_data.size());
+	EXPECT_TRUE(std::is_sorted(writes, seen.end(),
+				   [](const weld::Progress &a, const weld::Progress &b) { return a.done < b.done; }));
+}
+
 TEST_F(InPlace, ExecutableAwarePatches)
 {
 	const fs::path exe = fs::path(WELD_TEST_DATA_DIR) / "exe";
