@@ -51,7 +51,7 @@ chunk_entry = control_length runs_length others_length literals_length chunk_has
 |---|---|---|
 | `magic` | 4 bytes | `57 45 4C 44`, `WELD` in ASCII |
 | `version` | uleb | 1 |
-| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `group_size`. Bit 1 (value 2): the file hashes are 16 bytes instead of 32, and the chunks state no hash. Bits 2, 3 and 4 (values 4, 8 and 16): frames of codec 1, 2 and 3 may follow, so the applier holds a decoder for each. Bit 5 (value 32), only with bit 0: `exe` lists the executables inside old that the rules read, each an *element* with its own map, instead of reading old as one. Bit 6 (value 64), never with bits 0 and 5: the patch is *transformed* (section "Transformed patches"), and the header ends after `new_hash`. All other bits are reserved |
+| `flags` | uleb | Bit 0 (value 1): the patch is executable-aware and `exe` follows `group_size`. Bit 1 (value 2): the file hashes are 16 bytes instead of 32, and the chunks state no hash. Bits 2, 3 and 4 (values 4, 8 and 16): frames of codec 1, 2 and 3 may follow, so the applier holds a decoder for each. Bit 5 (value 32), only with bit 0: `exe` lists the executables inside old that the rules read, each an *element* with its own map, instead of reading old as one. Bit 6 (value 64), never with bit 0 or bit 5: the patch is *transformed* (section "Transformed patches"), and the header ends after `new_hash`. All other bits are reserved |
 | `old_size` | uleb | Size of the old file in bytes |
 | `new_size` | uleb | Size of the new file in bytes |
 | `old_hash` | 32 or 16 bytes | Hash of the old file |
@@ -66,7 +66,7 @@ chunk_entry = control_length runs_length others_length literals_length chunk_has
 | `map_blocks` | uleb | Blocks in `map`; at most `map_size / 2` |
 | `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size` |
 | `element_count` | uleb | With flags bit 5: the elements, from 1 to 65536 |
-| `offset_gap`, `length` | uleb, uleb | An element is `length` bytes of old, at least 1, from its offset: `offset_gap` bytes after the end of the element before it, or after the start of old for the first. It lies inside old. Its `exe_format`, `map_size`, `map_blocks`, `overlay_fields` (at most `length`) and `table_entries` are as above, for the element read as a file of its own |
+| `offset_gap`, `length` | uleb, uleb | An element is `length` bytes of old, at least 1, from its offset: `offset_gap` bytes after the end of the element before it, or after the start of old for the first. It lies inside old. Its `exe_format`, `map_size`, `map_blocks`, `overlay_fields` (at most `length`) and `table_entries` are as above, for the element read as a file of its own. The elements' `map_size` values add up to less than 2^64, and so do their `table_entries` |
 | `table_entries` | uleb | 8-byte units of memory the rules hold for old's headers and tables, counted as the appendix says |
 | `map_codec`, `map_frame_size` | uleb, uleb | The codec and size of `map_frame`, as for a group's frame |
 | `group_count` | uleb | Groups the chunks fall into: from 1 to the number of chunks, or 0 when there are none |
@@ -90,7 +90,11 @@ streams and then rebuilds its chunks.
 
 An applier reads `magic`, `version` and `flags` first, and `exe_rules` before the rest of `exe`.
 A different `magic` makes the patch invalid; a `version`, `flags`, `exe_rules` or codec value it
-does not know makes it unsupported. Either way it stops there.
+does not know makes it unsupported, as do a `stream_rules` value (section "Transformed patches") and,
+in a tree patch, a `flags` value other than 128 or a `tree_rules` or `manifest_codec` value (section
+"Tree patches") it does not know. Flags bits together that the table above rules out, an
+`exe_format` it does not know and reserved `manifest_flags` bits make the patch invalid. Either way
+it stops there.
 
 `inspect` and `weld info` report the wire version, old and new sizes and hashes as far as the patch
 states them, the number of chunks, the computed apply memory bound and whether bit 0 is set. For
@@ -203,12 +207,13 @@ new_stream = gap compressed_size plain_size recipe_size
 | `compressed_size` | uleb | The stream's bytes in the file, at least 1; the stream lies inside the file |
 | `plain_size` | uleb | Bytes the stream inflates to |
 | `recipe_size` | uleb | Bytes of the stream's recipe, at least 1 |
-| `recipes_codec`, `recipes_frame_size` | uleb, uleb | The codec and size of `recipes_frame`, as for a group's frame; its content is every recipe in order |
+| `recipes_codec`, `recipes_frame_size` | uleb, uleb | The codec and size of `recipes_frame`, as for a group's frame, its codec's bit set in the header's `flags`; its content is every recipe in order |
 | `inner` | patch | A patch whose flags bit 6 is clear, from old' to new' |
 
 Each stream is a raw DEFLATE stream ([RFC 1951](https://www.rfc-editor.org/rfc/rfc1951)). old' is old with each old
 stream replaced by what it inflates to, which must be exactly `plain_size` bytes from exactly `compressed_size`
-bytes. new' is new with each new stream replaced by what it inflates to; the inner patch rebuilds new' from old'. new
+bytes, with the bits that pad a stored block's header to a byte all 0; an old stream that does not inflate so means
+the old file is not the one the patch was made from. new' is new with each new stream replaced by what it inflates to; the inner patch rebuilds new' from old'. new
 is new' with each new stream's plaintext, `plain_size` bytes at its place in new', replaced by the stream its recipe
 rebuilds from it, which must be exactly `compressed_size` bytes; new must then hash to `new_hash`. An applier holds
 old, old', new', new and the recipes, besides what the inner patch needs, and refuses a patch whose sizes exceed its
@@ -216,22 +221,24 @@ memory limit before it allocates them; `inspect` reports their sum with the inne
 chunks and executables, and the count of new streams.
 
 A recipe of rules 1 is `level token_fixes block_fixes tail`: a byte from 1 to 9, then a uleb count of fixes and each
-fix as `gap length distance?` (ulebs: `length` 0 for a literal, else 3 to 258 followed by the distance less 1), then a
-uleb count of block fixes and each as `gap kind value? header?` (a uleb, a byte, then a uleb when the kind's low 2
-bits are 1 or 2, then a uleb count and as many bytes when its high 2 bits are 2), and a byte of tail bits. The stream
-is what zlib 1.3.1's deflate makes of the plaintext at `level`, with 15 window bits, memory level 8 and the default
-strategy, in one call that finishes it, but for the fixes. Counting the tokens deflate emits from 0, a token fix
-replaces the token emitted `gap` tokens after the one the fix before replaced (after the start for the first) with
-its own token; deflate then goes on after that token with no literal pending, its hash chains holding the positions
-it would have inserted had it chosen that token itself. Counting blocks from 0, a block fix applies to the block
-`gap` blocks after the one the fix before applied to, and the other blocks end and are coded as deflate decides. The
-low 2 bits of `kind` say where the block ends: 0 as deflate decides; 1 after `value` tokens; 2 after `value` bytes of
-plaintext, a token that would cross that end being cut there, to a literal when under 3 bytes are left; 3 only at
-the end of the plaintext, as the last block. Its high 2 bits say how it is coded: 0 as deflate decides; 1 with the
-fixed codes; 2 with dynamic codes, the header given as its numbers in order (HLIT, HDIST, HCLEN, the HCLEN + 4 code
-length code lengths, then each code length symbol followed, for 16, 17 and 18, by the value of its extra bits); 3
-stored. The bits after the last block, up to a byte boundary, are the low bits of `tail`. A recipe that names no
-token or block of the stream, or a stream that does not come out of it, makes the patch invalid.
+fix as `gap length distance?` (ulebs: `length` 0 for a literal, else 3 to 258 followed by the distance less 1, below
+2^15), then a uleb count of block fixes and each as `gap kind value? header?` (a uleb, a byte, then a uleb when the
+kind's low 2 bits are 1 or 2, then a uleb count of at most 400 and as many bytes when its bits 2 and 3 are 2), and a
+byte of tail bits. The stream is what zlib 1.3.1's deflate makes of the plaintext at `level`, with 15 window bits,
+memory level 8 and the default strategy, in one call that finishes it, but for the fixes. Counting the tokens deflate
+emits from 0, a token fix replaces the token emitted `gap` tokens after the one the fix before replaced (after the
+start for the first) with its own token; deflate then goes on after that token with no literal pending, its hash
+chains holding the positions it would have inserted had it chosen that token itself. Counting blocks from 0, a block
+fix applies to the block `gap` blocks after the one the fix before applied to, and the other blocks end and are coded
+as deflate decides. The low 2 bits of `kind` say where the block ends: 0 as deflate decides; 1 after `value` tokens;
+2 after `value` bytes of plaintext, a token that would cross that end being cut there, to a literal when under 3
+bytes are left; 3 only at the end of the plaintext, as the last block. Its bits 2 and 3 say how it is coded, and its
+bits 4 to 7 are 0: 0 as deflate decides; 1 with the fixed codes; 2 with dynamic codes, the header given as its
+numbers in order (HLIT, HDIST, HCLEN, the HCLEN + 4 code length code lengths, then each code length symbol followed,
+for 16, 17 and 18, by the value of its extra bits); 3 stored. The bits after the last block, up to a byte boundary,
+are the low bits of `tail`. A recipe that names no token or block of the stream, a recipe with bytes left over after
+its last field, a new stream whose `plain_size` is 2^31 or more, or a stream that does not come out of the recipe,
+makes the patch invalid.
 
 A uleb count of checkpoints follows `tail`, each `step back flags match_length match_back base emissions blocks`
 (ulebs but `flags`, a byte), only at levels 4 to 9. A checkpoint is a point where deflate is about to look at its
@@ -243,7 +250,8 @@ and the tokens emitted and blocks begun before it (each counted from the checkpo
 it, or up to it with bit 1, is then in the hash chains, as deflate's slow levels insert them all, so the chains are
 those of the last 32768 of them inserted in order. An applier may rebuild the stream from its start or from any
 checkpoint up to the next, side by side, and join the pieces' bits; a stream that does not come out the same either
-way makes the patch invalid.
+way makes the patch invalid, as does a checkpoint whose `step` or `blocks` is 0, whose `back` is above 1, `flags`
+above 31 or `match_length` above 258, or whose `match_back`, or `base` times 32768, goes past its position.
 
 ## Checks
 
@@ -263,8 +271,8 @@ not match. `old_hash` is the hash of the old file itself, not of old'. It never 
 
 ## Memory
 
-An applier can know everything it must hold from the header alone, and refuse a patch before it
-allocates: a decoder for each codec that `flags` states, for the window or dictionary that
+An applier can know everything it must hold from the header alone (from the header and the
+transform, for a transformed patch), and refuse a patch before it allocates: a decoder for each codec that `flags` states, for the window or dictionary that
 `window_log` gives; one group's streams, at most `group_size` bytes; the index; plus whatever it
 needs of its own. weld may read a chunk's copies
 from the old file in old order before it writes the chunk, so it also holds the old bytes they
@@ -273,16 +281,21 @@ possible control entry (one per 3 bytes of `control_size`). It adds, for flags b
 `ZSTD_estimateDStreamSize(2^window_log)`; for bit 3, `lzma_raw_decoder_memusage` of the LZMA2
 dictionary plus 4 KiB; for bit 4, 400 KiB; then `group_size`, `chunk_size`,
 `36 * (control_size / 3 + 1)`, 128 bytes per chunk for the index, a 64 KiB patch buffer, the 1 MiB
-window, a 1 MiB output buffer and 4 KiB for starting threads: up to 16 that find old's reference
+window, a 1 MiB output buffer and 4 KiB for starting threads: up to 32 that find old's reference
 fields or start those, and end before the first chunk, then those that decompress ahead of the
 copies and write behind them. For an executable-aware patch it adds 16 bytes per map block, 16
 bytes per overlay field, 8 bytes per unit of `table_entries` and 128 bytes per listed element; while it works old' out it also
 holds one bit per byte of old and a 1 MiB window it reads old through, in the source buffers it does
 not use yet, and adds only what does not fit in them: `ceil(old_size / 8)` plus 1 MiB, less
 `chunk_size` and 1 MiB, when that is more than 0. A sum or product above
-2^64 - 1 counts as 2^64 - 1. It reports the total as the patch's memory need, and refuses a patch
-that needs more than `ApplyOptions::memory_limit` (or a safe share of physical memory when
-`memory_limit` is 0).
+2^64 - 1 counts as 2^64 - 1. For a transformed patch, weld adds to the inner patch's total
+`old_size`, `new_size`, the sizes of old' and new' (each file's size with its streams'
+`compressed_size` replaced by their `plain_size`), `recipes_frame_size`, the sum of the
+`recipe_size` values, the decoder of `recipes_codec` for the transform's `window_log` as above
+(nothing for codec 0), and 64 bytes per old and new stream; the inner patch then gets the limit less
+those. It reports the total as the patch's memory
+need, and refuses a patch that needs more than `ApplyOptions::memory_limit` (or a safe share of
+physical memory when `memory_limit` is 0).
 
 ## What weld writes
 
@@ -297,8 +310,10 @@ of the three, the earlier on a tie. Otherwise it looks inside old and new for ex
 formats the rules read, each as long as its headers say, pairs each of new with the one of old of its
 format that the general patch copies the most bytes from (one of new per one of old), and writes the
 executable-aware patches with an element per pair whose map is not empty. When new holds the DEFLATE streams of zip
-or gzip members, it also writes a transformed patch whose new streams are those whose bytes old does not hold as a
-stream and whose recipe rebuilds them, and whose old streams are the others of old, and keeps it when it is smaller. Each map comes from votes: in each copy of the patch before it,
+or gzip members, the general patch is at least a thousandth of new and no memory budget bounds the diff, it also
+writes a transformed patch whose new streams are those whose bytes old does not hold as a
+stream and whose recipe rebuilds them, and whose old streams are the others of old, leaving as they are streams that inflate to more than 2^30 bytes,
+and keeps it when it is smaller. Each map comes from votes: in each copy of the patch before it,
 a reference field of old and the bytes at the same place in new name an old and a new target; each
 old target moves to the new target named most often, targets in a row that move alike form a block,
 and a block named fewer than twice is left out. With `DiffOptions::profile` set to fast it finds
@@ -326,13 +341,13 @@ path     = shared rest_length rest
 |---|---|---|
 | `flags` | uleb | 128 exactly: bit 7 marks a tree patch, which no patch of one file sets |
 | `tree_rules` | uleb | 1: the manifest and the update are the ones below |
-| `manifest_codec`, `manifest_frame_size` | uleb, uleb | 0: `manifest_frame` is the manifest as it is; 1: one zstd frame of it, without restrictions on its window beyond its size; and the frame's size in bytes |
+| `manifest_codec`, `manifest_frame_size` | uleb, uleb | 0: `manifest_frame` is the manifest as it is; 1: exactly one zstd frame of it, with its magic number, without restrictions on its window beyond its size; and the frame's size in bytes |
 | `manifest_size` | uleb | Bytes of the manifest |
 | `manifest_hash` | 32 bytes | The hash of the manifest, as a file's hash is defined |
 | `inner` | patch | A patch of one file, to the end of the tree patch: from the *old files*, the bytes of the old entries with role 1 one after another in manifest order, to the *new files*, the bytes of the new files of source 1 one after another in manifest order |
 | `manifest_flags` | uleb | Bit 0: new files of a source other than 0 state a `time`; bit 1: they state their `holes`. All other bits are reserved |
 | `old_count`, `new_count` | uleb | Entries of each list; each list is sorted by path, byte by byte, with no path twice |
-| `shared`, `rest_length`, `rest` | uleb, uleb, bytes | The path is the first `shared` bytes of the path before it in the list (none for the first) followed by `rest`. Paths are UTF-8, `/` between components, relative to the tree, at most 4096 bytes and each component at most 255 |
+| `shared`, `rest_length`, `rest` | uleb, uleb, bytes | The path is the first `shared` bytes of the path before it in the list (none for the first) followed by `rest`. Paths are UTF-8, which an applier does not check, with `/` between components, relative to the tree, at most 4096 bytes and each component at most 255 |
 | `kind` | uleb | 0 a file, 1 a folder, 2 a symbolic link |
 | `attributes` | uleb | Bits 0 to 8: POSIX permissions, stated when bit 9 is set; bits 10, 11 and 12: Windows' read-only, hidden and system attributes, stated when bit 13 is set. Below 2^14 |
 | `roles` | uleb | Of an old entry: bit 0, its bytes are part of the old files (files only); bit 1, the update removes it; bit 2, it stays but its attributes change to its new entry's. Bits 1 and 2 are never set together |
@@ -346,14 +361,17 @@ path     = shared rest_length rest
 
 The old list names only the old entries an update touches: those it removes, those whose bytes it reads and those
 whose attributes change; every other entry of the old tree that the new tree holds is a new entry of source 0. An old
-entry that stays must be a new entry of its kind with source 0, and a new entry of another source may take the place
-of an old entry only when that one is removed. Every new entry inside a folder follows a new entry for that folder.
-No path is empty, absolute or has an empty, `.` or `..` component, a backslash or a control character, or a first
-component that starts with `.weld-update-`; a link's target is relative, holds no backslash or NUL, and does not
-leave the tree when it is followed from the link's folder. An applier on Windows also refuses `:`, `*`, `?`, `"`,
-`<`, `>` and `|`, components that end in a dot or a space, the names of Windows devices, and two new paths that
-differ in ASCII case alone. A manifest that breaks any of this makes the patch invalid, as does an inner patch whose
-`old_size` or `new_size` is not the size of the old files or the new files.
+entry that stays must be a new entry of its kind with source 0, one that is removed must not be, and a new entry of
+another source may take the place of an old entry only when that one is removed. Every new entry inside a folder follows a new entry for that folder.
+No path is empty, absolute or has an empty, `.` or `..` component, a backslash or a control character (a byte below
+0x20, or 0x7F), or a first component that starts with `.weld-update-`; a link's target is 1 to 4096 bytes, relative
+(it does not start with `/`, and its second byte is not `:`), holds no backslash or NUL and no empty component but
+after a final `/`, and does not leave the tree when it is followed from the link's folder. A manifest that breaks any
+of this makes the patch invalid, as does an inner patch whose `old_size` or `new_size` is not the size of the old
+files or the new files. An applier on Windows also refuses paths with `:`, `*`, `?`, `"`, `<`, `>` or `|`, with a
+component that ends in a dot or a space or whose part before its first dot is, in any ASCII case, the name of a
+Windows device (`con`, `prn`, `aux`, `nul`, `conin$`, `conout$`, `com1` to `com9`, `lpt1` to `lpt9`), and two new
+paths that differ in ASCII case alone: such a patch is unsupported there.
 
 weld's updater builds every new file other than kept ones in `<tree>/.weld-update-<id>`, `<id>` being the first 8
 bytes of `manifest_hash` in lowercase hexadecimal, checking the hash of the old files, the new files and the copies.
@@ -924,7 +942,7 @@ field.
 `table_entries` counts what the rules hold while they read old: 5 units per section header, 2 per
 program header (2 for a PE file's target range, even when it is empty), 1 per possible relocated
 place, whether it maps or not (every `DIR64` entry of a PE file, `HIGHLOW` in PE32; every place an ELF `SHT_RELR`
-entry relocates and every RELATIVE entry), 2 per x86-64 PE function entry and 1 per ARM64 one, and
+entry relocates and every RELATIVE entry), 1 per PE function entry, x86-64 or ARM64, and
 for ELF 2 per
 CIE, 1 per FDE, and 1 per `pc_begin` read above whose own offset maps back to an address, counted
 before repeated starts and starts that map to no offset are dropped. A PE file whose base
