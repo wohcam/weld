@@ -24,7 +24,7 @@ int main(int argc, char **argv)
 		for (const auto &fixture : weld_test::kFixtures) {
 			const auto old_data = weld_test::read_fixture(fixture.old_file);
 			const auto new_data = weld_test::read_fixture(fixture.new_file);
-			const weld::DiffOptions options{.threads = threads};
+			const weld::DiffOptions options{.codec = fixture.codec, .threads = threads};
 			const auto patch =
 				fixture.chunked
 					? weld::detail::diff(old_data, new_data, options,

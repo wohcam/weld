@@ -5,8 +5,10 @@
 - Frozen patch format v1, including executable prediction rules 1. Weld 1.0 reports
   `kUnsupported` for v0 patches. Apply an old patch with its original Weld build or run
   `weld diff` on the original inputs to regenerate it.
-- Permanent reader fixtures for four general pairs at two chunk sizes and three executable
-  pairs. Separate writer checks cover pinned zstd across compilers and thread counts.
+- Permanent reader fixtures for every part of the format: general pairs at two chunk sizes, with
+  whole and compact hashes, every codec and an empty new file; an executable of each format and
+  instruction set; executables inside another file; a zip archive coded inflated; and a tree patch.
+  A writer check compares the single-file patches across compilers and thread counts.
 
 - Executable-aware patches for x64 Windows PE32+ images and Linux ELF64 files. `diff` also codes
   new against old with old's reference fields rewritten by an address map that the patch carries:

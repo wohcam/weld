@@ -1,7 +1,12 @@
-"""Writes the small old/new file pairs in this folder. Run with Python 3.12 or newer; the output is the same everywhere."""
+"""Writes the small old/new file pairs and folder pair in this folder. Run with Python 3.12 or newer after
+make_exe_cases.py. The output is the same everywhere, except the archive pair's DEFLATE streams, which are what the
+zlib Python links writes."""
 
+import io
 import random
+import shutil
 import struct
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -58,7 +63,64 @@ def sparse_pair(rng):
     return bytes(old), bytes(new)
 
 
-PAIRS = {"text": text_pair, "table": table_pair, "random": random_pair, "sparse": sparse_pair}
+def noise_pair(rng):
+    # Enough fresh bytes that the patch states whole hashes and a hash for each chunk.
+    old = rng.randbytes(16384)
+    blocks = [old[i:i + 1024] for i in range(0, len(old), 1024)]
+    rng.shuffle(blocks)
+    blocks[5] = rng.randbytes(5000)
+    return old, b"".join(blocks)
+
+
+def exe(name):
+    return (HERE / "exe" / name).read_bytes()
+
+
+def filler(rng, size):
+    # Lowercase letters, like a tar header's text, hold no executable format's magic number.
+    return bytes(rng.choice(b"abcdefghijklmnopqrstuvwxyz") for _ in range(size))
+
+
+def bundle_pair(rng):
+    # Executables one after another between filler, as an archive that stores them uncompressed holds them.
+    files = (("pe-base.exe", "pe-shifted.exe"), ("arm64-elf-pie-base.elf", "arm64-elf-pie-shifted.elf"),
+             ("dex-base.dex", "dex-shifted.dex"))
+    pads = [filler(rng, rng.randint(100, 500)) for _ in files]
+    tail = filler(rng, 1000)
+    old = b"".join(pad + exe(base) for pad, (base, _) in zip(pads, files)) + tail
+    new = b"".join(pad + exe(edited) for pad, (_, edited) in zip(pads, files)) + tail
+    return old, new
+
+
+def zip_of(members):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        for name, data in members:
+            info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            archive.writestr(info, data, zipfile.ZIP_DEFLATED, 6)
+    return out.getvalue()
+
+
+def archive_pair(rng):
+    notes_old, notes_new = text_pair(rng)
+    return (zip_of([("notes.txt", notes_old), ("app.exe", exe("pe-base.exe"))]),
+            zip_of([("notes.txt", notes_new), ("app.exe", exe("pe-shifted.exe"))]))
+
+
+def tree_pair(rng):
+    readme_old, readme_new = text_pair(rng)
+    table_old, table_new = table_pair(rng)
+    same = filler(rng, 3000)
+    old = {"readme.txt": readme_old, "lib/table.bin": table_old, "bin/app.exe": exe("pe-base.exe"),
+           "same.txt": same, "gone.txt": filler(rng, 700)}
+    new = {"readme.txt": readme_new, "lib/table.bin": table_new, "bin/app.exe": exe("pe-shifted.exe"),
+           "same.txt": same, "docs/readme-before.txt": readme_old, "added/data.bin": rng.randbytes(2000)}
+    return old, new
+
+
+PAIRS = {"text": text_pair, "table": table_pair, "random": random_pair, "sparse": sparse_pair, "noise": noise_pair,
+         "bundle": bundle_pair, "archive": archive_pair}
 
 
 def main():
@@ -66,6 +128,12 @@ def main():
         old, new = make(random.Random(name))
         (HERE / f"{name}.old").write_bytes(old)
         (HERE / f"{name}.new").write_bytes(new)
+    (HERE / "empty.new").write_bytes(b"")
+    for side, files in zip(("old", "new"), tree_pair(random.Random("tree"))):
+        shutil.rmtree(HERE / "tree" / side, ignore_errors=True)
+        for path, data in files.items():
+            (HERE / "tree" / side / path).parent.mkdir(parents=True, exist_ok=True)
+            (HERE / "tree" / side / path).write_bytes(data)
 
 
 if __name__ == "__main__":
