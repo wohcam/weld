@@ -3,6 +3,9 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -54,6 +57,24 @@ std::error_code last_error() noexcept
 Error out_of_memory() noexcept
 {
 	return make_error(ErrorCode::kOutOfMemory, 0, "out of memory");
+}
+
+// Renames from to to, failing with EEXIST when to exists, in one step where the system has a call for it; elsewhere it
+// fails with ENOSYS and the caller checks first. Linux's renameat2 is reached through syscall, which every C library
+// there has, where Android declares its wrapper only from API level 30.
+int rename_new(const char *from, const char *to) noexcept
+{
+#if defined(__linux__) && defined(SYS_renameat2)
+	constexpr unsigned kNoReplace = 1; // RENAME_NOREPLACE
+	return static_cast<int>(syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, kNoReplace));
+#elifdef __APPLE__
+	return renameatx_np(AT_FDCWD, from, AT_FDCWD, to, RENAME_EXCL);
+#else
+	static_cast<void>(from);
+	static_cast<void>(to);
+	errno = ENOSYS;
+	return -1;
+#endif
 }
 
 // Makes a rename into the folder of path survive a crash.
@@ -197,8 +218,13 @@ std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &p
 	if (file->size() == 0) {
 		return MappedFile({});
 	}
-	void *view = mmap(nullptr, file->size(), PROT_READ, MAP_PRIVATE | (ahead ? MAP_POPULATE : 0),
-			  native(file->handle()), 0);
+#ifdef MAP_POPULATE
+	const int populate = ahead ? MAP_POPULATE : 0;
+#else
+	static_cast<void>(ahead);
+	const int populate = 0;
+#endif
+	void *view = mmap(nullptr, file->size(), PROT_READ, MAP_PRIVATE | populate, native(file->handle()), 0);
 	if (view == MAP_FAILED) {
 		return std::unexpected(system_error("cannot map", path, last_error()));
 	}
@@ -530,8 +556,7 @@ std::expected<void, Error> OutputFile::commit() noexcept
 		if (overwrite_) {
 			result = rename(temporary_.c_str(), destination_.c_str());
 		} else {
-			result = renameat2(AT_FDCWD, temporary_.c_str(), AT_FDCWD, destination_.c_str(),
-					   RENAME_NOREPLACE);
+			result = rename_new(temporary_.c_str(), destination_.c_str());
 			// Some file systems cannot rename without replacing; check first there.
 			if (result != 0 && (errno == EINVAL || errno == ENOSYS)) {
 				std::error_code error;
@@ -900,7 +925,7 @@ std::expected<void, Error> rename_entry(const std::filesystem::path &from, const
 					bool flush) noexcept
 {
 	try {
-		int result = renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE);
+		int result = rename_new(from.c_str(), to.c_str());
 		// Some file systems cannot rename without replacing; check first there.
 		if (result != 0 && (errno == EINVAL || errno == ENOSYS)) {
 			struct stat status{};

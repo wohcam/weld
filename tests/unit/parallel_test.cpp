@@ -282,7 +282,7 @@ TEST(Workers, StartWhileTheCallerGoesOn)
 	EXPECT_EQ(done.load(), 5);
 }
 
-#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 // An address space limit that leaves room for about two thread stacks makes thread creation fail partway.
 TEST(Workers, RunOnTheThreadsThatStart)
 {

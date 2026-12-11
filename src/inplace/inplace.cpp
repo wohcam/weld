@@ -810,7 +810,11 @@ private:
 			return std::unexpected(std::move(mapped.error()));
 		}
 		mapping_ = *mapped;
+#if defined(__linux__) || defined(_WIN32)
 		guard_ = !mapping_.empty() && install_read_guard() ? guard_mapped_read : nullptr;
+#else
+		guard_ = nullptr;
+#endif
 		return {};
 	}
 
