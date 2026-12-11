@@ -69,6 +69,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
 	target_sources(weld PRIVATE $<TARGET_OBJECTS:weld_zstd_bmi2>)
 endif()
 target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" FILES
+	"${PROJECT_SOURCE_DIR}/include/weld/c.h"
 	"${PROJECT_SOURCE_DIR}/include/weld/config.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/error.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/file.hpp"
@@ -89,6 +90,60 @@ if(WELD_IPO_ENABLED)
 	set_property(TARGET weld PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 endif()
 
+# The C interface, for linking statically.
+add_library(weld_c STATIC capi/c_api.cpp)
+add_library(weld::c ALIAS weld_c)
+target_include_directories(weld_c PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(weld_c PUBLIC weld)
+set_target_properties(weld_c PROPERTIES EXPORT_NAME c)
+weld_target_defaults(weld_c)
+
+# The C interface as a shared library that exports nothing else, for other languages to load.
+if(WELD_BUILD_SHARED)
+	# The shared library routes all allocations through its replacement operator new.
+	set_property(SOURCE match/matcher.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_SHARED_ALLOCATOR=1)
+	set_target_properties(weld PROPERTIES POSITION_INDEPENDENT_CODE ON)
+	if(TARGET weld_zstd_bmi2)
+		set_target_properties(weld_zstd_bmi2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+	endif()
+	add_library(weld_shared SHARED capi/c_api.cpp)
+	add_library(weld::shared ALIAS weld_shared)
+	target_include_directories(weld_shared PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" PUBLIC
+		"$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+	target_compile_definitions(weld_shared PRIVATE WELD_C_EXPORTS)
+	target_link_libraries(weld_shared PRIVATE weld)
+	set_target_properties(weld_shared PROPERTIES OUTPUT_NAME weld EXPORT_NAME shared CXX_VISIBILITY_PRESET hidden
+		VISIBILITY_INLINES_HIDDEN ON VERSION "${PROJECT_VERSION}" SOVERSION "${PROJECT_VERSION_MAJOR}")
+	if(WIN32)
+		# The import library and the debug information would otherwise take the static library's names.
+		set_target_properties(weld_shared PROPERTIES ARCHIVE_OUTPUT_NAME weld_shared PDB_NAME weld_shared)
+	else()
+		# The functions weld/c.h declares, by name: a pattern would also catch the renamed zstd of the BMI2 build.
+		set(header "${PROJECT_SOURCE_DIR}/include/weld/c.h")
+		set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${header}")
+		file(STRINGS "${header}" declarations REGEX "^WELD_C_API ")
+		set(version_script "{\n\tglobal:\n")
+		set(exported_list "")
+		foreach(line IN LISTS declarations)
+			if(line MATCHES "(weld_[a-z_0-9]+)[(]")
+				string(APPEND version_script "\t\t${CMAKE_MATCH_1};\n")
+				string(APPEND exported_list "_${CMAKE_MATCH_1}\n")
+			endif()
+		endforeach()
+		string(APPEND version_script "\tlocal:\n\t\t*;\n};\n")
+		if(APPLE)
+			file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/weld_exports.txt" "${exported_list}")
+			target_link_options(weld_shared PRIVATE
+				"LINKER:-exported_symbols_list,${CMAKE_CURRENT_BINARY_DIR}/weld_exports.txt")
+		else()
+			file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/weld_exports.map" "${version_script}")
+			target_link_options(weld_shared PRIVATE
+				"LINKER:--version-script=${CMAKE_CURRENT_BINARY_DIR}/weld_exports.map")
+		endif()
+	endif()
+	weld_target_defaults(weld_shared)
+endif()
+
 if(WELD_BUILD_MODULE)
 	add_library(weld_module STATIC)
 	add_library(weld::module ALIAS weld_module)
@@ -99,13 +154,13 @@ if(WELD_BUILD_MODULE)
 	weld_target_defaults(weld_module)
 endif()
 
-foreach(target IN ITEMS weld weld_module)
+foreach(target IN ITEMS weld weld_c weld_shared weld_module)
 	if(NOT TARGET ${target})
 		continue()
 	endif()
 	if(WELD_IMPORT_STD)
 		target_compile_definitions(${target} PRIVATE WELD_IMPORT_STD=1)
-	elseif(target STREQUAL "weld")
+	elseif(NOT target STREQUAL "weld_module")
 		set_target_properties(${target} PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 	endif()
 endforeach()
@@ -114,6 +169,13 @@ set(config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/weld")
 install(TARGETS weld EXPORT weld-targets
 	ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
 	FILE_SET HEADERS DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(TARGETS weld_c EXPORT weld-targets ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+if(WELD_BUILD_SHARED)
+	install(TARGETS weld_shared EXPORT weld-targets
+		RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+		LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+		ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+endif()
 set(module_export "")
 if(WELD_BUILD_MODULE)
 	install(TARGETS weld_module EXPORT weld-targets

@@ -1,0 +1,730 @@
+#include "core/parallel.hpp"
+#include "engine/memory_io.hpp"
+
+#include <weld/c.h>
+#include <weld/error.hpp>
+#include <weld/file.hpp>
+#include <weld/patch.hpp>
+#include <weld/tree.hpp>
+#include <weld/version.hpp>
+
+#if !WELD_IMPORT_STD
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <expected>
+#include <filesystem>
+#include <new>
+#include <optional>
+#include <span>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <vector>
+#endif
+
+struct weld_cancel { // NOLINT(readability-identifier-naming): a C name.
+	std::stop_source source;
+};
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// The caller's options with the defaults for what its struct, of the size it states, does not hold.
+template<class T> T read_options(const T *in, void (*init)(T *)) noexcept
+{
+	T out{};
+	init(&out);
+	if (in != nullptr) {
+		std::memcpy(static_cast<void *>(&out), in, std::min(in->size, sizeof(T)));
+		out.size = sizeof(T);
+	}
+	return out;
+}
+
+int fail(weld_error *error, int code, std::uint64_t offset, std::string_view detail) noexcept
+{
+	if (error != nullptr) {
+		error->code = code;
+		error->offset = offset;
+		const std::size_t length = std::min(detail.size(), sizeof(error->detail) - 1);
+		std::memcpy(error->detail, detail.data(), length);
+		error->detail[length] = '\0';
+	}
+	return code;
+}
+
+int fail(weld_error *error, const weld::Error &cause) noexcept
+{
+	return fail(error, static_cast<int>(cause.code), cause.offset, cause.detail);
+}
+
+int done(weld_error *error) noexcept
+{
+	if (error != nullptr) {
+		error->code = WELD_OK;
+		error->offset = 0;
+		error->detail[0] = '\0';
+	}
+	return WELD_OK;
+}
+
+template<class T> int result(const std::expected<T, weld::Error> &outcome, weld_error *error) noexcept
+{
+	return outcome ? done(error) : fail(error, outcome.error());
+}
+
+std::optional<fs::path> path_of(const char *utf8)
+{
+	if (utf8 == nullptr) {
+		return std::nullopt;
+	}
+	const std::string_view text(utf8);
+	std::u8string chars(text.size(), u8'\0');
+	std::ranges::transform(text, chars.begin(), [](char c) { return static_cast<char8_t>(c); });
+	return fs::path(chars);
+}
+
+// The stop a call's options ask for: the caller's cancel, or a progress callback that returns nonzero. It must
+// outlive the call.
+class CallStop {
+public:
+	CallStop(weld_cancel *cancel, weld_progress_fn progress, void *context) : progress_(progress), context_(context)
+	{
+		if (cancel != nullptr) {
+			link_.emplace(cancel->source.get_token(), Request{&source_});
+		}
+	}
+
+	std::stop_token token() const noexcept { return source_.get_token(); }
+
+	weld::ProgressCallback callback() const
+	{
+		if (progress_ == nullptr) {
+			return {};
+		}
+		return [this](const weld::Progress &progress) {
+			const weld_progress reported{.phase = static_cast<int>(progress.phase),
+						     .done = progress.done,
+						     .total = progress.total};
+			if (progress_(context_, &reported) != 0) {
+				source_.request_stop();
+			}
+		};
+	}
+
+private:
+	struct Request {
+		std::stop_source *source;
+		void operator()() const noexcept { source->request_stop(); }
+	};
+
+	// The progress callback asks for a stop through a const call.
+	mutable std::stop_source source_;
+	weld_progress_fn progress_;
+	void *context_;
+	std::optional<std::stop_callback<Request>> link_;
+};
+
+weld::DiffOptions diff_options(const weld_diff_options &in, const CallStop &stop)
+{
+	weld::DiffOptions out;
+	out.profile = static_cast<weld::Profile>(in.profile);
+	out.level = in.level;
+	out.window_log = in.window_log;
+	out.codec = static_cast<weld::Codec>(in.codec);
+	out.threads = in.threads;
+	out.memory_budget = in.memory_budget;
+	out.executable_aware = in.executable_aware != 0;
+	out.transform_streams = in.transform_streams != 0;
+	out.stop = stop.token();
+	out.progress = stop.callback();
+	return out;
+}
+
+weld::ApplyOptions apply_options(const weld_apply_options &in, const CallStop &stop)
+{
+	weld::ApplyOptions out;
+	out.memory_limit = in.memory_limit;
+	out.verify_old = in.verify_old != 0;
+	out.threads = in.threads;
+	out.stop = stop.token();
+	out.progress = stop.callback();
+	return out;
+}
+
+weld::FileOptions file_options(const weld_file_options *given)
+{
+	const weld_file_options in = read_options(given, weld_file_options_init);
+	return {.overwrite = in.overwrite != 0,
+		.flush = in.flush != 0,
+		.map_old = in.map_old != 0,
+		.resume = in.resume != 0};
+}
+
+weld::TreeOptions tree_options(const weld_tree_options *given)
+{
+	const weld_tree_options in = read_options(given, weld_tree_options_init);
+	return {.backup = in.backup != 0,
+		.flush = in.flush != 0,
+		.times = in.times != 0,
+		.overwrite = in.overwrite != 0};
+}
+
+// Copies what fits of info into out, whose size field says how much the caller has.
+void put_info(const weld::PatchInfo &info, weld_patch_info *out) noexcept
+{
+	if (out == nullptr) {
+		return;
+	}
+	weld_patch_info all{};
+	all.size = out->size;
+	all.version = info.version;
+	all.hash_size = info.hash_size;
+	all.old_size = info.old_size;
+	all.new_size = info.new_size;
+	std::memcpy(all.old_hash, info.old_hash.data(), sizeof(all.old_hash));
+	std::memcpy(all.new_hash, info.new_hash.data(), sizeof(all.new_hash));
+	all.chunks = info.chunks;
+	all.memory = info.memory;
+	all.executable_aware = info.executable_aware ? 1 : 0;
+	all.executable_format = static_cast<int>(info.executable_format);
+	all.instruction_set = static_cast<int>(info.instruction_set);
+	all.executable_elements = info.executable_elements;
+	all.map_blocks = info.map_blocks;
+	all.changed_fields = info.changed_fields;
+	all.executable_rules = info.executable_rules;
+	all.compressed_streams = info.compressed_streams;
+	std::memcpy(static_cast<void *>(out), &all, std::min(out->size, sizeof(all)));
+}
+
+void put_tree_info(const weld::TreeInfo &info, weld_tree_info *out) noexcept
+{
+	if (out == nullptr) {
+		return;
+	}
+	weld_tree_info all{};
+	all.size = out->size;
+	all.files = info.files;
+	all.folders = info.folders;
+	all.links = info.links;
+	all.kept = info.kept;
+	all.copied = info.copied;
+	all.rebuilt = info.rebuilt;
+	all.removed = info.removed;
+	all.read = info.read;
+	all.patch.size = sizeof(all.patch);
+	put_info(info.patch, &all.patch);
+	std::memcpy(static_cast<void *>(out), &all, std::min(out->size, sizeof(all)));
+}
+
+std::span<const std::byte> bytes_of(const std::uint8_t *data, std::size_t size) noexcept
+{
+	return data == nullptr ? std::span<const std::byte>() : std::as_bytes(std::span(data, size));
+}
+
+int null_argument(weld_error *error, std::string_view what) noexcept
+{
+	return fail(error, WELD_ERROR_INVALID_ARGUMENT, 0, what);
+}
+
+int out_of_memory(weld_error *error) noexcept
+{
+	return fail(error, WELD_ERROR_OUT_OF_MEMORY, 0, "out of memory");
+}
+
+} // namespace
+
+extern "C" {
+
+WELD_C_API const char *weld_version(void)
+{
+	return weld::version().data();
+}
+
+WELD_C_API const char *weld_error_name(int code)
+{
+	switch (code) {
+	case WELD_OK:
+		return "success";
+	case WELD_ERROR_INVALID_PATCH:
+		return "invalid patch";
+	case WELD_ERROR_UNSUPPORTED:
+		return "unsupported";
+	case WELD_ERROR_LIMITS:
+		return "over the limits";
+	case WELD_ERROR_OLD_MISMATCH:
+		return "old file mismatch";
+	case WELD_ERROR_NEW_MISMATCH:
+		return "new file mismatch";
+	case WELD_ERROR_IO:
+		return "input or output error";
+	case WELD_ERROR_EXISTS:
+		return "already exists";
+	case WELD_ERROR_CANCELLED:
+		return "cancelled";
+	case WELD_ERROR_OUT_OF_MEMORY:
+		return "out of memory";
+	case WELD_ERROR_INVALID_ARGUMENT:
+		return "invalid argument";
+	default:
+		return "unknown error";
+	}
+}
+
+WELD_C_API void weld_diff_options_init(weld_diff_options *options)
+{
+	if (options == nullptr) {
+		return;
+	}
+	const weld::DiffOptions defaults;
+	*options = {.size = sizeof(weld_diff_options),
+		    .profile = static_cast<int>(defaults.profile),
+		    .level = defaults.level,
+		    .window_log = defaults.window_log,
+		    .codec = static_cast<int>(defaults.codec),
+		    .threads = defaults.threads,
+		    .memory_budget = defaults.memory_budget,
+		    .executable_aware = defaults.executable_aware ? 1 : 0,
+		    .transform_streams = defaults.transform_streams ? 1 : 0,
+		    .progress = nullptr,
+		    .progress_context = nullptr,
+		    .cancel = nullptr};
+}
+
+WELD_C_API void weld_apply_options_init(weld_apply_options *options)
+{
+	if (options == nullptr) {
+		return;
+	}
+	const weld::ApplyOptions defaults;
+	*options = {.size = sizeof(weld_apply_options),
+		    .memory_limit = defaults.memory_limit,
+		    .verify_old = defaults.verify_old ? 1 : 0,
+		    .threads = defaults.threads,
+		    .progress = nullptr,
+		    .progress_context = nullptr,
+		    .cancel = nullptr};
+}
+
+WELD_C_API void weld_file_options_init(weld_file_options *options)
+{
+	if (options == nullptr) {
+		return;
+	}
+	const weld::FileOptions defaults;
+	*options = {.size = sizeof(weld_file_options),
+		    .overwrite = defaults.overwrite ? 1 : 0,
+		    .flush = defaults.flush ? 1 : 0,
+		    .map_old = defaults.map_old ? 1 : 0,
+		    .resume = defaults.resume ? 1 : 0};
+}
+
+WELD_C_API void weld_in_place_options_init(weld_in_place_options *options)
+{
+	if (options == nullptr) {
+		return;
+	}
+	const weld::InPlaceOptions defaults;
+	*options = {.size = sizeof(weld_in_place_options),
+		    .scratch_budget = defaults.scratch_budget,
+		    .flush = defaults.flush ? 1 : 0,
+		    .journal = nullptr};
+}
+
+WELD_C_API void weld_tree_options_init(weld_tree_options *options)
+{
+	if (options == nullptr) {
+		return;
+	}
+	const weld::TreeOptions defaults;
+	*options = {.size = sizeof(weld_tree_options),
+		    .backup = defaults.backup ? 1 : 0,
+		    .flush = defaults.flush ? 1 : 0,
+		    .times = defaults.times ? 1 : 0,
+		    .overwrite = defaults.overwrite ? 1 : 0};
+}
+
+WELD_C_API weld_cancel *weld_cancel_create(void)
+{
+	return new (std::nothrow) weld_cancel;
+}
+
+WELD_C_API void weld_cancel_request(weld_cancel *cancel)
+{
+	if (cancel != nullptr) {
+		cancel->source.request_stop();
+	}
+}
+
+WELD_C_API void weld_cancel_destroy(weld_cancel *cancel)
+{
+	delete cancel;
+}
+
+WELD_C_API void weld_free(void *buffer)
+{
+	std::free(buffer); // NOLINT(cppcoreguidelines-no-malloc): weld_diff_buffer allocates with malloc.
+}
+
+WELD_C_API int weld_inspect(const std::uint8_t *patch, std::size_t patch_size, weld_patch_info *info, weld_error *error)
+{
+	if (patch == nullptr && patch_size != 0) {
+		return null_argument(error, "the patch is null");
+	}
+	const std::expected<weld::PatchInfo, weld::Error> inspected = weld::inspect(bytes_of(patch, patch_size));
+	if (inspected) {
+		put_info(*inspected, info);
+	}
+	return result(inspected, error);
+}
+
+WELD_C_API int weld_verify(const std::uint8_t *patch, std::size_t patch_size, const weld_apply_options *options,
+			   weld_patch_info *info, weld_error *error)
+{
+	if (patch == nullptr && patch_size != 0) {
+		return null_argument(error, "the patch is null");
+	}
+	try {
+		const weld_apply_options given = read_options(options, weld_apply_options_init);
+		const CallStop stop(given.cancel, given.progress, given.progress_context);
+		const std::expected<weld::PatchInfo, weld::Error> verified =
+			weld::verify(bytes_of(patch, patch_size), apply_options(given, stop));
+		if (verified) {
+			put_info(*verified, info);
+		}
+		return result(verified, error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_apply(const std::uint8_t *old_data, std::size_t old_size, const std::uint8_t *patch,
+			  std::size_t patch_size, std::uint8_t *out, std::size_t out_size,
+			  const weld_apply_options *options, weld_error *error)
+{
+	if ((old_data == nullptr && old_size != 0) || (patch == nullptr && patch_size != 0) ||
+	    (out == nullptr && out_size != 0)) {
+		return null_argument(error, "a buffer is null");
+	}
+	try {
+		const std::span<const std::byte> old_bytes = bytes_of(old_data, old_size);
+		const std::span<const std::byte> patch_bytes = bytes_of(patch, patch_size);
+		const std::expected<weld::PatchInfo, weld::Error> info = weld::inspect(patch_bytes);
+		if (!info) {
+			return fail(error, info.error());
+		}
+		if (info->new_size != out_size) {
+			return fail(error, WELD_ERROR_INVALID_ARGUMENT, 0,
+				    "out holds " + std::to_string(out_size) + " bytes, and the new file " +
+					    std::to_string(info->new_size));
+		}
+		const weld_apply_options given = read_options(options, weld_apply_options_init);
+		const CallStop stop(given.cancel, given.progress, given.progress_context);
+		const weld::ApplyOptions apply = apply_options(given, stop);
+		if (apply.threads < 0) {
+			return fail(error, WELD_ERROR_INVALID_ARGUMENT, 0, "the thread count is negative");
+		}
+		std::span<std::byte> room = std::as_writable_bytes(std::span(out, out_size));
+		const weld::detail::OutputTarget target{.context = &room,
+							.make = [](void *context, std::uint64_t) noexcept
+								-> std::expected<std::span<std::byte>, weld::Error> {
+								return *static_cast<std::span<std::byte> *>(context);
+							},
+							.reuse = false};
+		const std::expected<bool, weld::Error> parallel = weld::detail::apply_parallel(
+			old_bytes, nullptr, patch_bytes, target, apply, weld::detail::thread_count(apply.threads));
+		if (!parallel) {
+			return fail(error, parallel.error());
+		}
+		if (*parallel) {
+			return done(error);
+		}
+		struct Old {
+			std::span<const std::byte> bytes;
+			std::uint64_t size() const noexcept { return bytes.size(); }
+			bool read(std::uint64_t offset, std::span<std::byte> buffer) const noexcept
+			{
+				if (offset > bytes.size() || buffer.size() > bytes.size() - offset) {
+					return false;
+				}
+				std::ranges::copy(bytes.subspan(static_cast<std::size_t>(offset), buffer.size()),
+						  buffer.begin());
+				return true;
+			}
+		} old_file{old_bytes};
+		std::span<const std::byte> unread = patch_bytes;
+		auto source = [&unread](std::span<std::byte> buffer) -> std::optional<std::size_t> {
+			const std::size_t count = std::min(buffer.size(), unread.size());
+			std::ranges::copy(unread.first(count), buffer.begin());
+			unread = unread.subspan(count);
+			return count;
+		};
+		std::size_t written = 0;
+		auto sink = [&room, &written](std::span<const std::byte> data) {
+			if (data.size() > room.size() - written) {
+				return false;
+			}
+			std::ranges::copy(data, room.begin() + static_cast<std::ptrdiff_t>(written));
+			written += data.size();
+			return true;
+		};
+		return result(weld::apply(old_file, source, sink, apply), error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_diff(const std::uint8_t *old_data, std::size_t old_size, const std::uint8_t *new_data,
+			 std::size_t new_size, weld_write_fn write, void *write_context,
+			 const weld_diff_options *options, weld_error *error)
+{
+	if ((old_data == nullptr && old_size != 0) || (new_data == nullptr && new_size != 0) || write == nullptr) {
+		return null_argument(error, "a buffer or the writer is null");
+	}
+	try {
+		const weld_diff_options given = read_options(options, weld_diff_options_init);
+		const CallStop stop(given.cancel, given.progress, given.progress_context);
+		auto sink = [write, write_context](std::span<const std::byte> data) {
+			return write(write_context, reinterpret_cast<const std::uint8_t *>(data.data()), data.size()) ==
+			       0;
+		};
+		return result(weld::diff(bytes_of(old_data, old_size), bytes_of(new_data, new_size), sink,
+					 diff_options(given, stop)),
+			      error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_diff_buffer(const std::uint8_t *old_data, std::size_t old_size, const std::uint8_t *new_data,
+				std::size_t new_size, std::uint8_t **patch, std::size_t *patch_size,
+				const weld_diff_options *options, weld_error *error)
+{
+	if ((old_data == nullptr && old_size != 0) || (new_data == nullptr && new_size != 0) || patch == nullptr ||
+	    patch_size == nullptr) {
+		return null_argument(error, "a buffer or an output is null");
+	}
+	*patch = nullptr;
+	*patch_size = 0;
+	try {
+		const weld_diff_options given = read_options(options, weld_diff_options_init);
+		const CallStop stop(given.cancel, given.progress, given.progress_context);
+		const std::expected<std::vector<std::byte>, weld::Error> made = weld::diff(
+			bytes_of(old_data, old_size), bytes_of(new_data, new_size), diff_options(given, stop));
+		if (!made) {
+			return fail(error, made.error());
+		}
+		// NOLINTNEXTLINE(cppcoreguidelines-no-malloc): weld_free releases it, from C.
+		auto *copy = static_cast<std::uint8_t *>(std::malloc(std::max<std::size_t>(made->size(), 1)));
+		if (copy == nullptr) {
+			return out_of_memory(error);
+		}
+		std::memcpy(copy, made->data(), made->size());
+		*patch = copy;
+		*patch_size = made->size();
+		return done(error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_inspect_file(const char *patch, weld_patch_info *info, weld_error *error)
+{
+	try {
+		const std::optional<fs::path> patch_path = path_of(patch);
+		if (!patch_path) {
+			return null_argument(error, "the patch path is null");
+		}
+		const std::expected<weld::PatchInfo, weld::Error> inspected = weld::inspect_file(*patch_path);
+		if (inspected) {
+			put_info(*inspected, info);
+		}
+		return result(inspected, error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_verify_file(const char *patch, const char *old_file, const weld_apply_options *options,
+				weld_patch_info *info, weld_error *error)
+{
+	try {
+		const std::optional<fs::path> patch_path = path_of(patch);
+		if (!patch_path) {
+			return null_argument(error, "the patch path is null");
+		}
+		const weld_apply_options given = read_options(options, weld_apply_options_init);
+		const CallStop stop(given.cancel, given.progress, given.progress_context);
+		const std::expected<weld::PatchInfo, weld::Error> verified = weld::verify_file(
+			*patch_path, path_of(old_file).value_or(fs::path()), apply_options(given, stop));
+		if (verified) {
+			put_info(*verified, info);
+		}
+		return result(verified, error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_apply_file(const char *old_file, const char *patch, const char *new_file,
+			       const weld_apply_options *options, const weld_file_options *file_options_in,
+			       weld_error *error)
+{
+	try {
+		const std::optional<fs::path> old_path = path_of(old_file);
+		const std::optional<fs::path> patch_path = path_of(patch);
+		const std::optional<fs::path> new_path = path_of(new_file);
+		if (!old_path || !patch_path || !new_path) {
+			return null_argument(error, "a path is null");
+		}
+		const weld_apply_options given = read_options(options, weld_apply_options_init);
+		const CallStop stop(given.cancel, given.progress, given.progress_context);
+		return result(weld::apply_file(*old_path, *patch_path, *new_path, apply_options(given, stop),
+					       file_options(file_options_in)),
+			      error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_apply_in_place(const char *file, const char *patch, const weld_apply_options *options,
+				   const weld_in_place_options *in_place, weld_error *error)
+{
+	try {
+		const std::optional<fs::path> file_path = path_of(file);
+		const std::optional<fs::path> patch_path = path_of(patch);
+		if (!file_path || !patch_path) {
+			return null_argument(error, "a path is null");
+		}
+		const weld_in_place_options in = read_options(in_place, weld_in_place_options_init);
+		const weld::InPlaceOptions in_place_options{.scratch_budget = in.scratch_budget,
+							    .flush = in.flush != 0,
+							    .journal = path_of(in.journal).value_or(fs::path())};
+		const weld_apply_options given = read_options(options, weld_apply_options_init);
+		const CallStop stop(given.cancel, given.progress, given.progress_context);
+		return result(weld::apply_in_place(*file_path, *patch_path, apply_options(given, stop),
+						   in_place_options),
+			      error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_diff_file(const char *old_file, const char *new_file, const char *patch,
+			      const weld_diff_options *options, const weld_file_options *file_options_in,
+			      weld_error *error)
+{
+	try {
+		const std::optional<fs::path> old_path = path_of(old_file);
+		const std::optional<fs::path> new_path = path_of(new_file);
+		const std::optional<fs::path> patch_path = path_of(patch);
+		if (!old_path || !new_path || !patch_path) {
+			return null_argument(error, "a path is null");
+		}
+		const weld_diff_options given = read_options(options, weld_diff_options_init);
+		const CallStop stop(given.cancel, given.progress, given.progress_context);
+		return result(weld::diff_file(*old_path, *new_path, *patch_path, diff_options(given, stop),
+					      file_options(file_options_in)),
+			      error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_diff_tree(const char *old_tree, const char *new_tree, const char *patch,
+			      const weld_diff_options *options, const weld_tree_options *tree_options_in,
+			      weld_error *error)
+{
+	try {
+		const std::optional<fs::path> old_path = path_of(old_tree);
+		const std::optional<fs::path> new_path = path_of(new_tree);
+		const std::optional<fs::path> patch_path = path_of(patch);
+		if (!old_path || !new_path || !patch_path) {
+			return null_argument(error, "a path is null");
+		}
+		const weld_diff_options given = read_options(options, weld_diff_options_init);
+		const CallStop stop(given.cancel, given.progress, given.progress_context);
+		return result(weld::diff_tree(*old_path, *new_path, *patch_path, diff_options(given, stop),
+					      tree_options(tree_options_in)),
+			      error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_apply_tree(const char *tree, const char *patch, const weld_apply_options *options,
+			       const weld_tree_options *tree_options_in, weld_error *error)
+{
+	try {
+		const std::optional<fs::path> tree_path = path_of(tree);
+		const std::optional<fs::path> patch_path = path_of(patch);
+		if (!tree_path || !patch_path) {
+			return null_argument(error, "a path is null");
+		}
+		const weld_apply_options given = read_options(options, weld_apply_options_init);
+		const CallStop stop(given.cancel, given.progress, given.progress_context);
+		return result(weld::apply_tree(*tree_path, *patch_path, apply_options(given, stop),
+					       tree_options(tree_options_in)),
+			      error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_rollback_tree(const char *tree, const weld_tree_options *tree_options_in, weld_error *error)
+{
+	try {
+		const std::optional<fs::path> tree_path = path_of(tree);
+		if (!tree_path) {
+			return null_argument(error, "the tree path is null");
+		}
+		return result(weld::rollback_tree(*tree_path, tree_options(tree_options_in)), error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_inspect_tree(const char *patch, weld_tree_info *info, weld_error *error)
+{
+	try {
+		const std::optional<fs::path> patch_path = path_of(patch);
+		if (!patch_path) {
+			return null_argument(error, "the patch path is null");
+		}
+		const std::expected<weld::TreeInfo, weld::Error> inspected = weld::inspect_tree(*patch_path);
+		if (inspected) {
+			put_tree_info(*inspected, info);
+		}
+		return result(inspected, error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+WELD_C_API int weld_verify_tree(const char *patch, const char *old_tree, const weld_apply_options *options,
+				weld_tree_info *info, weld_error *error)
+{
+	try {
+		const std::optional<fs::path> patch_path = path_of(patch);
+		if (!patch_path) {
+			return null_argument(error, "the patch path is null");
+		}
+		const weld_apply_options given = read_options(options, weld_apply_options_init);
+		const CallStop stop(given.cancel, given.progress, given.progress_context);
+		const std::expected<weld::TreeInfo, weld::Error> verified = weld::verify_tree(
+			*patch_path, path_of(old_tree).value_or(fs::path()), apply_options(given, stop));
+		if (verified) {
+			put_tree_info(*verified, info);
+		}
+		return result(verified, error);
+	} catch (const std::exception &) {
+		return out_of_memory(error);
+	}
+}
+
+} // extern "C"

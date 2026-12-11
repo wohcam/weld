@@ -6,6 +6,7 @@ set(WELD_SANITIZERS "" CACHE STRING "Sanitizers to build with: address, undefine
 option(WELD_FUZZ "Instrument for libFuzzer" OFF)
 option(WELD_COVERAGE "Build with Clang source-based coverage" OFF)
 option(WELD_IPO "Enable interprocedural optimization in release builds" OFF)
+option(WELD_BUILD_SHARED "Build weld_shared, a shared library of the C interface alone" OFF)
 
 set(weld_clang_cl OFF)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")

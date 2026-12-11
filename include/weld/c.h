@@ -1,0 +1,246 @@
+/* The C interface to weld. Every function is safe to call from any thread at once with distinct arguments. A call
+   that fails returns one of the WELD_ERROR_ codes and, given an error, fills it in. Paths are UTF-8. Options and
+   results are structs that start with their own size, so that a caller built against an older header keeps working:
+   set it with the options' init function, or to sizeof the struct for results. A null options pointer means the
+   defaults. */
+#ifndef WELD_C_H
+#define WELD_C_H
+
+/* NOLINTBEGIN: C, whose names and declarations the C++ checks do not fit. */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(WELD_C_EXPORTS) && defined(_WIN32)
+#define WELD_C_API __declspec(dllexport)
+#elif defined(WELD_C_EXPORTS)
+#define WELD_C_API __attribute__((visibility("default")))
+#else
+#define WELD_C_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+	WELD_OK = 0,
+	WELD_ERROR_INVALID_PATCH = 1,
+	WELD_ERROR_UNSUPPORTED = 2,
+	WELD_ERROR_LIMITS = 3,
+	WELD_ERROR_OLD_MISMATCH = 4,
+	WELD_ERROR_NEW_MISMATCH = 5,
+	WELD_ERROR_IO = 6,
+	WELD_ERROR_EXISTS = 7,
+	WELD_ERROR_CANCELLED = 8,
+	WELD_ERROR_OUT_OF_MEMORY = 9,
+	WELD_ERROR_INVALID_ARGUMENT = 10
+};
+
+enum { WELD_PROFILE_FAST = 0, WELD_PROFILE_BALANCED = 1, WELD_PROFILE_MAX = 2 };
+
+enum { WELD_CODEC_RAW = 0, WELD_CODEC_ZSTD = 1, WELD_CODEC_LZMA2 = 2, WELD_CODEC_LZ4 = 3 };
+
+/* What a call is doing when it reports progress, as weld::Phase. */
+enum {
+	WELD_PHASE_SEARCH = 0,
+	WELD_PHASE_ENCODE = 1,
+	WELD_PHASE_CHECK = 2,
+	WELD_PHASE_REBUILD = 3,
+	WELD_PHASE_WRITE = 4,
+	WELD_PHASE_SCAN = 5,
+	WELD_PHASE_STAGE = 6,
+	WELD_PHASE_COMMIT = 7
+};
+
+typedef struct weld_error {
+	int code;
+	/* Bytes of the patch read when the error was found; 0 when the patch is not involved. */
+	uint64_t offset;
+	/* What went wrong, cut to fit and always ended by a zero byte. */
+	char detail[512];
+} weld_error;
+
+typedef struct weld_progress {
+	int phase;
+	uint64_t done;
+	uint64_t total;
+} weld_progress;
+
+/* Called from weld's threads, never twice at once for one call. Returns 0 to go on, or anything else to stop the
+   call, which then fails with WELD_ERROR_CANCELLED. */
+typedef int (*weld_progress_fn)(void *context, const weld_progress *progress);
+
+/* Receives the patch in order. Returns 0, or anything else when writing failed. */
+typedef int (*weld_write_fn)(void *context, const uint8_t *data, size_t size);
+
+/* Stops the calls whose options name it, from any thread. */
+typedef struct weld_cancel weld_cancel;
+
+typedef struct weld_diff_options {
+	size_t size;
+	int profile;
+	/* 1 to 22, or 0 for the profile's. */
+	int level;
+	int window_log;
+	int codec;
+	/* 0 uses every core. */
+	int threads;
+	/* Bytes diff aims to stay within besides old and new, or 0. */
+	uint64_t memory_budget;
+	int executable_aware;
+	int transform_streams;
+	weld_progress_fn progress;
+	void *progress_context;
+	weld_cancel *cancel;
+} weld_diff_options;
+
+typedef struct weld_apply_options {
+	size_t size;
+	/* Heap bytes apply may allocate, or 0 for a safe share of physical memory. */
+	uint64_t memory_limit;
+	int verify_old;
+	/* 0 uses every core. */
+	int threads;
+	weld_progress_fn progress;
+	void *progress_context;
+	weld_cancel *cancel;
+} weld_apply_options;
+
+typedef struct weld_file_options {
+	size_t size;
+	int overwrite;
+	int flush;
+	int map_old;
+	int resume;
+} weld_file_options;
+
+typedef struct weld_in_place_options {
+	size_t size;
+	/* Bytes the journal may take on disk, or 0 for no limit. */
+	uint64_t scratch_budget;
+	int flush;
+	/* The journal's path, or null for the file's name with ".weld-journal" added. */
+	const char *journal;
+} weld_in_place_options;
+
+typedef struct weld_tree_options {
+	size_t size;
+	int backup;
+	int flush;
+	int times;
+	int overwrite;
+} weld_tree_options;
+
+/* What weld::PatchInfo reports; executable_format and instruction_set number weld::ExecutableFormat and
+   weld::InstructionSet. */
+typedef struct weld_patch_info {
+	size_t size;
+	uint32_t version;
+	uint32_t hash_size;
+	uint64_t old_size;
+	uint64_t new_size;
+	uint8_t old_hash[32];
+	uint8_t new_hash[32];
+	uint64_t chunks;
+	uint64_t memory;
+	int executable_aware;
+	int executable_format;
+	int instruction_set;
+	uint64_t executable_elements;
+	uint64_t map_blocks;
+	uint64_t changed_fields;
+	uint64_t executable_rules;
+	uint64_t compressed_streams;
+} weld_patch_info;
+
+typedef struct weld_tree_info {
+	size_t size;
+	uint64_t files;
+	uint64_t folders;
+	uint64_t links;
+	uint64_t kept;
+	uint64_t copied;
+	uint64_t rebuilt;
+	uint64_t removed;
+	uint64_t read;
+	weld_patch_info patch;
+} weld_tree_info;
+
+WELD_C_API const char *weld_version(void);
+
+/* A short description of a WELD_ERROR_ code, or of WELD_OK. */
+WELD_C_API const char *weld_error_name(int code);
+
+WELD_C_API void weld_diff_options_init(weld_diff_options *options);
+WELD_C_API void weld_apply_options_init(weld_apply_options *options);
+WELD_C_API void weld_file_options_init(weld_file_options *options);
+WELD_C_API void weld_in_place_options_init(weld_in_place_options *options);
+WELD_C_API void weld_tree_options_init(weld_tree_options *options);
+
+/* Null when out of memory. A cancel stays requested once it is; destroy it after the calls that name it end. */
+WELD_C_API weld_cancel *weld_cancel_create(void);
+WELD_C_API void weld_cancel_request(weld_cancel *cancel);
+WELD_C_API void weld_cancel_destroy(weld_cancel *cancel);
+
+/* Releases a buffer weld returned. */
+WELD_C_API void weld_free(void *buffer);
+
+WELD_C_API int weld_inspect(const uint8_t *patch, size_t patch_size, weld_patch_info *info, weld_error *error);
+
+/* Checks what of the patch does not need the old file. */
+WELD_C_API int weld_verify(const uint8_t *patch, size_t patch_size, const weld_apply_options *options,
+			   weld_patch_info *info, weld_error *error);
+
+/* Rebuilds the new file into out, which must hold exactly the new size that weld_inspect reports. */
+WELD_C_API int weld_apply(const uint8_t *old_data, size_t old_size, const uint8_t *patch, size_t patch_size,
+			  uint8_t *out, size_t out_size, const weld_apply_options *options, weld_error *error);
+
+/* Writes a patch from old to new through write, after checking that it applies. */
+WELD_C_API int weld_diff(const uint8_t *old_data, size_t old_size, const uint8_t *new_data, size_t new_size,
+			 weld_write_fn write, void *write_context, const weld_diff_options *options, weld_error *error);
+
+/* weld_diff into a buffer that weld_free releases. */
+WELD_C_API int weld_diff_buffer(const uint8_t *old_data, size_t old_size, const uint8_t *new_data, size_t new_size,
+				uint8_t **patch, size_t *patch_size, const weld_diff_options *options,
+				weld_error *error);
+
+WELD_C_API int weld_inspect_file(const char *patch, weld_patch_info *info, weld_error *error);
+
+/* With an old file, also rebuilds the new file as apply does without keeping it; old_file may be null. */
+WELD_C_API int weld_verify_file(const char *patch, const char *old_file, const weld_apply_options *options,
+				weld_patch_info *info, weld_error *error);
+
+WELD_C_API int weld_apply_file(const char *old_file, const char *patch, const char *new_file,
+			       const weld_apply_options *options, const weld_file_options *file_options,
+			       weld_error *error);
+
+WELD_C_API int weld_apply_in_place(const char *file, const char *patch, const weld_apply_options *options,
+				   const weld_in_place_options *in_place, weld_error *error);
+
+WELD_C_API int weld_diff_file(const char *old_file, const char *new_file, const char *patch,
+			      const weld_diff_options *options, const weld_file_options *file_options,
+			      weld_error *error);
+
+WELD_C_API int weld_diff_tree(const char *old_tree, const char *new_tree, const char *patch,
+			      const weld_diff_options *options, const weld_tree_options *tree_options,
+			      weld_error *error);
+
+WELD_C_API int weld_apply_tree(const char *tree, const char *patch, const weld_apply_options *options,
+			       const weld_tree_options *tree_options, weld_error *error);
+
+WELD_C_API int weld_rollback_tree(const char *tree, const weld_tree_options *tree_options, weld_error *error);
+
+WELD_C_API int weld_inspect_tree(const char *patch, weld_tree_info *info, weld_error *error);
+
+/* With an old tree, also rebuilds what weld_apply_tree would without writing it; old_tree may be null. */
+WELD_C_API int weld_verify_tree(const char *patch, const char *old_tree, const weld_apply_options *options,
+				weld_tree_info *info, weld_error *error);
+
+#ifdef __cplusplus
+}
+#endif
+
+/* NOLINTEND */
+
+#endif

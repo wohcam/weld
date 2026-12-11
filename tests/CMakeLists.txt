@@ -22,6 +22,7 @@ add_test(NAME layout_checks COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_S
 
 add_subdirectory(unit)
 add_subdirectory(exe)
+add_subdirectory(capi)
 add_test(NAME tool COMMAND "${CMAKE_COMMAND}" "-DWELD=$<TARGET_FILE:weld_tool>" "-DVERSION=${PROJECT_VERSION}" "-DDATA=${CMAKE_CURRENT_SOURCE_DIR}/data"
 	"-DCORPUS=${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/tool" -P
 	"${CMAKE_CURRENT_SOURCE_DIR}/tool/run.cmake")

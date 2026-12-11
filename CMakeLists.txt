@@ -9,6 +9,10 @@ include(WeldWarnings)
 option(WELD_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(WELD_BUILD_TOOL "Build the weld command-line tool" ${PROJECT_IS_TOP_LEVEL})
 
+if(WELD_BUILD_TESTS)
+	# The C interface's tests compile C.
+	enable_language(C)
+endif()
 add_subdirectory(src)
 if(WELD_BUILD_TOOL OR WELD_BUILD_TESTS)
 	add_subdirectory(tools/weld)
