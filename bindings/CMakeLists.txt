@@ -43,6 +43,15 @@ else()
 	list(APPEND missing Rust)
 endif()
 
+find_program(WELD_DOTNET dotnet)
+if(WELD_DOTNET)
+	weld_binding_test(csharp COMMAND "${WELD_DOTNET}" test
+		"${CMAKE_CURRENT_SOURCE_DIR}/csharp/Weld.Tests/Weld.Tests.csproj" --artifacts-path
+		"${CMAKE_CURRENT_BINARY_DIR}/csharp" ENVIRONMENT "WELD_LIBRARY=${library}" "DOTNET_CLI_TELEMETRY_OPTOUT=1")
+else()
+	list(APPEND missing "C#")
+endif()
+
 if(missing)
 	list(JOIN missing ", " missing)
 	message(STATUS "Binding tests left out for want of a toolchain: ${missing}")
