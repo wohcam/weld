@@ -145,6 +145,19 @@
   recipes' frame around an inner patch. `DiffOptions::transform_streams` and `diff --no-streams` turn
   it off, and `PatchInfo::compressed_streams` and `weld info` report the count. A fuzz target for the
   DEFLATE model and for round trips through gzip members.
+- `apply_in_place` and `weld apply --in-place` rebuild a file over itself with a journal beside it
+  instead of a second copy: nothing is written until the whole new file is checked, the chunks are
+  written in an order that reads old bytes before they are overwritten, and an apply that stops goes
+  on from the journal when called again. `InPlaceOptions::scratch_budget` (`--scratch-budget`)
+  bounds the journal and `flush` (`--flush`) makes each step durable.
+- Tree patches: `diff_tree`, `apply_tree`, `verify_tree`, `inspect_tree` and `rollback_tree`, and
+  `weld tree-diff`, `tree-apply`, `tree-verify` and `rollback`, turn one folder into another: files
+  kept at their place are only named, equal files copied, the rest rebuilt by one inner patch from
+  the changed and removed files to the new ones, each side joined, with permissions or Windows
+  attributes, links that stay inside the folder, the holes of sparse files and, when asked,
+  modification times. The update is staged and checked in `.weld-update-<id>`, goes on after a
+  crash, can be rolled back, and never follows links out of the folder. The format gains flags bit
+  7 and the tree patch's manifest. A fuzz target for the manifest.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with
   `std::expected` errors, a memory limit, old-file verification and cancellation.
 - `weld::diff_file`, `weld::apply_file` and `weld::inspect_file`, which write through a temporary
