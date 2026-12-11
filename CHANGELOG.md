@@ -158,6 +158,21 @@
   modification times. The update is staged and checked in `.weld-update-<id>`, goes on after a
   crash, can be rolled back, and never follows links out of the folder. The format gains flags bit
   7 and the tree patch's manifest. A fuzz target for the manifest.
+- Progress reports: `DiffOptions::progress` and `ApplyOptions::progress` receive `weld::Progress`
+  with the phase (`kSearch`, `kEncode`, `kCheck`, `kRebuild`, `kWrite`, `kScan`, `kStage`,
+  `kCommit`) and how far it has come. A stop request is now also seen while compressed streams are
+  inflated and rebuilt, while trees are read and staged, and while an in-place apply checks its
+  patch.
+- A C interface, `weld/c.h`: every call, with caller-owned errors, options and results that carry
+  their own size, progress callbacks that can stop a call and cancel objects for other threads.
+  `weld::c` links it statically; `WELD_BUILD_SHARED` builds `weld::shared`, a shared library that
+  exports the C functions alone, and `weld_set_allocator` sends all of its heap memory to the
+  caller's allocator.
+- Bindings over the shared library for Python, Rust, C#, Go, Java, Node.js and Swift, each with
+  tests that `WELD_TEST_BINDINGS` runs through ctest.
+- Builds for Linux on arm64 and RISC-V 64, Linux with musl, Android and WebAssembly, and CI jobs for
+  them and for Windows on arm64, macOS and FreeBSD. A rename that must not replace goes through
+  `renameat2` by its system call on Linux, `renameatx_np` on Apple systems and a check elsewhere.
 - `weld::diff`, `weld::apply` and `weld::inspect` for spans and for streams, with
   `std::expected` errors, a memory limit, old-file verification and cancellation.
 - `weld::diff_file`, `weld::apply_file` and `weld::inspect_file`, which write through a temporary

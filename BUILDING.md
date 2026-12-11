@@ -97,9 +97,37 @@ cd build/clang-fuzz/tests/fuzz
 | `WELD_FUZZ` | off | libFuzzer instrumentation (Clang, clang-cl) |
 | `WELD_COVERAGE` | off | Clang source-based coverage and the `coverage_report` test |
 | `WELD_IPO` | off | Interprocedural optimisation (`CheckIPOSupported`) in release builds |
+| `WELD_BUILD_SHARED` | off; on in the `msvc-debug`, `clangcl-debug`, `gcc-debug` and `clang-debug` presets | Build `weld::shared`, the C interface as a shared library; `weld` is then position-independent on ELF systems |
+| `WELD_TEST_BINDINGS` | off | Add a ctest per language binding whose toolchain is found (label `bindings`); needs `WELD_BUILD_SHARED` |
 
 Turning `WELD_BUILD_MODULE` or `WELD_IMPORT_STD` on where its conditions do not hold stops the
 configure step. The header library builds either way.
+
+The bindings' tests need, where they run: Python 3.9 or newer, Rust's cargo, the .NET 8 SDK (or a
+later one), Go with cgo and a GNU-style C compiler (not on MSVC builds), a JDK with its JNI headers,
+Node.js with its `node_api.h` headers (the addon's target links on Linux only), and Swift 5.9 or
+newer (not on Windows).
+
+## Other platforms
+
+The presets build for x86-64 Windows and Linux. These configurations were built and tested beside
+them, each from a configure line of its own:
+
+- Linux on arm64 and RISC-V 64: the `gcc-release` preset with `-DVCPKG_TARGET_TRIPLET` and
+  `-DVCPKG_HOST_TRIPLET` set to `arm64-linux` or `riscv64-linux`, natively or in an emulated
+  container (vcpkg needs `VCPKG_FORCE_SYSTEM_BINARIES=1` there).
+- Linux with musl (Alpine): the `gcc-release` preset, with vcpkg bootstrapped by
+  `bootstrap-vcpkg.sh -musl`. GCC 15 builds weld as well as GCC 16.
+- Android arm64 (build only): the NDK's toolchain chained from vcpkg's, triplet `arm64-android`,
+  `-DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29`.
+- WebAssembly with 64-bit memory (weld's sizes are 64-bit, so there is no wasm32 build):
+  `-DVCPKG_OVERLAY_TRIPLETS=cmake/triplets -DVCPKG_TARGET_TRIPLET=wasm64-emscripten` and
+  `-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=cmake/triplets/wasm64-emscripten-toolchain.cmake` with
+  Emscripten 7, and `-sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1` in the linker flags to run the tool
+  under Node 24 with `--threads 1`.
+
+`.github/workflows/ci.yml` also has jobs for Windows on arm64, macOS (Homebrew's LLVM) and FreeBSD;
+see there for their configure lines.
 
 ## Install
 
@@ -107,8 +135,9 @@ configure step. The header library builds either way.
 cmake --install build/msvc-release --prefix <prefix>
 ```
 
-installs the headers, `weld` and (with the module) `weld_module` and `weld.cppm`, the `weld` tool,
-and the CMake package `weld` with targets `weld::weld` and `weld::module`.
+installs the headers, `weld`, `weld_c` and (with the module) `weld_module` and `weld.cppm`, the
+shared library when `WELD_BUILD_SHARED` is on, the `weld` tool, and the CMake package `weld` with
+targets `weld::weld`, `weld::c`, `weld::module` and `weld::shared`.
 
 Point a downstream project's `CMAKE_PREFIX_PATH` at the installation and at the matching
 zstd and xxHash installations, or resolve the dependencies through the same vcpkg toolchain
