@@ -115,6 +115,8 @@ TEST(CInterface, ReportsErrors)
 	EXPECT_EQ(weld_inspect_file("no such patch.weld", nullptr, &error), WELD_ERROR_IO);
 	EXPECT_STREQ(weld_error_name(WELD_ERROR_OLD_MISMATCH), "old file mismatch");
 	EXPECT_STREQ(weld_error_name(99), "unknown error");
+	// Linked statically, weld uses the program's operator new.
+	EXPECT_EQ(weld_set_allocator(nullptr), WELD_ERROR_UNSUPPORTED);
 }
 
 TEST(CInterface, ProgressAndCancelStopACall)

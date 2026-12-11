@@ -23,6 +23,7 @@ endfunction()
 weld_c_test(weld_c99_static weld::c)
 if(WELD_BUILD_SHARED)
 	weld_c_test(weld_c99_shared weld::shared)
+	target_compile_definitions(weld_c99_shared PRIVATE WELD_TEST_SHARED=1)
 	set_tests_properties(weld_c99_shared PROPERTIES
 		ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:weld_shared>")
 	if(WIN32)
@@ -34,4 +35,14 @@ if(WELD_BUILD_SHARED)
 	add_test(NAME weld_shared_exports COMMAND "${CMAKE_COMMAND}" "-DLIBRARY=$<TARGET_FILE:weld_shared>"
 		"-DLISTER=${lister}" "-DHEADER=${PROJECT_SOURCE_DIR}/include/weld/c.h" -P
 		"${CMAKE_CURRENT_SOURCE_DIR}/check_exports.cmake")
+endif()
+# On glibc, a program can count every malloc of the process: with an allocator set, the shared library makes none.
+if(WELD_BUILD_SHARED AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	add_executable(weld_shared_heap heap_test.c)
+	target_link_libraries(weld_shared_heap PRIVATE weld::shared)
+	target_compile_options(weld_shared_heap PRIVATE -std=c11 -Wall -Wextra -Werror)
+	set_target_properties(weld_shared_heap PROPERTIES LINKER_LANGUAGE CXX)
+	add_test(NAME weld_shared_heap COMMAND weld_shared_heap)
+	set_tests_properties(weld_shared_heap PROPERTIES SKIP_RETURN_CODE 77
+		ENVIRONMENT_MODIFICATION "LD_LIBRARY_PATH=path_list_prepend:$<TARGET_FILE_DIR:weld_shared>")
 endif()

@@ -74,4 +74,15 @@ std::expected<std::vector<std::byte>, Error> compress_lzma2(std::span<const std:
 // An LZ4 frame of data in linked blocks of 64 KiB, fast below level 3 and high-compression from it.
 std::expected<std::vector<std::byte>, Error> compress_lz4(std::span<const std::byte> data, int level);
 
+// Allocation functions for the compression libraries' hooks, over operator new.
+void *allocate_bytes(void *opaque, std::size_t size) noexcept;
+void *allocate_zeroed(void *opaque, std::size_t size) noexcept;
+void free_bytes(void *opaque, void *address) noexcept;
+
+// zstd's one-shot compression and decompression: the bytes written, or an error code ZSTD_isError tells. Like every
+// compression context weld makes, theirs come from operator new, which the shared library routes to the allocator
+// weld_set_allocator names.
+std::size_t zstd_compress(std::span<std::byte> out, std::span<const std::byte> in, int level) noexcept;
+std::size_t zstd_decompress(std::span<std::byte> out, std::span<const std::byte> in) noexcept;
+
 } // namespace weld::detail

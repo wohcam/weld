@@ -45,6 +45,40 @@ static int stop_at_once(void *context, const weld_progress *progress)
 	return 1;
 }
 
+/* An allocator over malloc that counts what it has out; one thread uses it at a time, as the calls run on one. */
+typedef struct counted {
+	long long live;
+	unsigned long long calls;
+} counted;
+
+static void *counted_allocate(void *context, size_t size, size_t alignment)
+{
+	counted *c = (counted *)context;
+	size_t header = alignment < 2 * sizeof(void *) ? 2 * sizeof(void *) : alignment;
+	unsigned char *raw = (unsigned char *)malloc(size + header + alignment);
+	unsigned char *block;
+	if (raw == NULL) {
+		return NULL;
+	}
+	block = raw + header + (alignment - (size_t)((uintptr_t)(raw + header) % alignment)) % alignment;
+	memcpy(block - sizeof(void *), &raw, sizeof raw);
+	memcpy(block - 2 * sizeof(void *), &size, sizeof size);
+	c->live += (long long)size;
+	++c->calls;
+	return block;
+}
+
+static void counted_deallocate(void *context, void *pointer)
+{
+	counted *c = (counted *)context;
+	unsigned char *raw;
+	size_t size;
+	memcpy(&raw, (unsigned char *)pointer - sizeof(void *), sizeof raw);
+	memcpy(&size, (unsigned char *)pointer - 2 * sizeof(void *), sizeof size);
+	c->live -= (long long)size;
+	free(raw);
+}
+
 int main(void)
 {
 	enum { kSize = 300000 };
@@ -122,6 +156,35 @@ int main(void)
 	weld_cancel_destroy(cancel);
 
 	weld_free(patch);
+	patch = NULL;
+
+	{
+		counted counts = {0, 0};
+		weld_allocator allocator;
+		allocator.allocate = counted_allocate;
+		allocator.deallocate = counted_deallocate;
+		allocator.context = &counts;
+#ifdef WELD_TEST_SHARED
+		CHECK(weld_set_allocator(&allocator) == WELD_OK);
+		weld_diff_options_init(&diff_options);
+		diff_options.threads = 1;
+		CHECK(weld_diff_buffer(old_data, kSize, new_data, kSize, &patch, &patch_size, &diff_options, &error) ==
+		      WELD_OK);
+		CHECK(weld_set_allocator(NULL) == WELD_ERROR_EXISTS);
+		weld_apply_options_init(&apply_options);
+		apply_options.threads = 1;
+		CHECK(weld_apply(old_data, kSize, patch, patch_size, rebuilt, kSize, &apply_options, &error) ==
+		      WELD_OK);
+		CHECK(memcmp(rebuilt, new_data, kSize) == 0);
+		weld_free(patch);
+		CHECK(weld_set_allocator(NULL) == WELD_OK);
+		CHECK(counts.calls > 10 && counts.live == 0);
+#else
+		CHECK(weld_set_allocator(&allocator) == WELD_ERROR_UNSUPPORTED);
+		(void)counts;
+#endif
+	}
+
 	free(written.data);
 	free(rebuilt);
 	free(new_data);

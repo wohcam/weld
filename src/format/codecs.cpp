@@ -51,25 +51,6 @@ void lzma_free(void * /*opaque*/, void *address) noexcept
 	::operator delete(address);
 }
 
-void *lz4_alloc(void * /*opaque*/, std::size_t size) noexcept
-{
-	return ::operator new(size, std::nothrow);
-}
-
-void *lz4_calloc(void * /*opaque*/, std::size_t size) noexcept
-{
-	void *memory = ::operator new(size, std::nothrow);
-	if (memory != nullptr) {
-		std::memset(memory, 0, size);
-	}
-	return memory;
-}
-
-void lz4_free(void * /*opaque*/, void *address) noexcept
-{
-	::operator delete(address);
-}
-
 std::uint32_t dictionary(std::uint64_t window_log) noexcept
 {
 	return static_cast<std::uint32_t>(
@@ -115,6 +96,25 @@ std::uint64_t lzma2_memory(std::uint64_t window_log) noexcept
 }
 
 } // namespace
+
+void *allocate_bytes(void * /*opaque*/, std::size_t size) noexcept
+{
+	return ::operator new(size, std::nothrow);
+}
+
+void *allocate_zeroed(void * /*opaque*/, std::size_t size) noexcept
+{
+	void *memory = ::operator new(size, std::nothrow);
+	if (memory != nullptr) {
+		std::memset(memory, 0, size);
+	}
+	return memory;
+}
+
+void free_bytes(void * /*opaque*/, void *address) noexcept
+{
+	::operator delete(address);
+}
 
 struct FrameDecoder::Lzma2 {
 	lzma_allocator allocator{.alloc = lzma_alloc, .free = lzma_free, .opaque = nullptr};
@@ -177,9 +177,9 @@ FrameStart FrameDecoder::start(Codec codec, std::span<const std::byte> begin) no
 			return FrameStart::kBadStart;
 		}
 		if (lz4_ == nullptr) {
-			const LZ4F_CustomMem memory{.customAlloc = lz4_alloc,
-						    .customCalloc = lz4_calloc,
-						    .customFree = lz4_free,
+			const LZ4F_CustomMem memory{.customAlloc = allocate_bytes,
+						    .customCalloc = allocate_zeroed,
+						    .customFree = free_bytes,
 						    .opaqueState = nullptr};
 			lz4_ = LZ4F_createDecompressionContext_advanced(memory, LZ4F_VERSION);
 			return lz4_ != nullptr ? FrameStart::kReady : FrameStart::kOutOfMemory;
@@ -275,8 +275,9 @@ std::expected<std::vector<std::byte>, Error> compress_lzma2(std::span<const std:
 	// LZMA2 stores data that does not shrink in chunks of 64 KiB with a 3-byte header each.
 	std::vector<std::byte> out(data.size() + (data.size() / 64) + 1024);
 	std::size_t written = 0;
+	const lzma_allocator allocator{.alloc = lzma_alloc, .free = lzma_free, .opaque = nullptr};
 	const lzma_ret result =
-		lzma_raw_buffer_encode(filters, nullptr, reinterpret_cast<const std::uint8_t *>(data.data()),
+		lzma_raw_buffer_encode(filters, &allocator, reinterpret_cast<const std::uint8_t *>(data.data()),
 				       data.size(), reinterpret_cast<std::uint8_t *>(out.data()), &written, out.size());
 	if (result != LZMA_OK) {
 		return std::unexpected(
@@ -296,12 +297,46 @@ std::expected<std::vector<std::byte>, Error> compress_lz4(std::span<const std::b
 	preferences.frameInfo.blockMode = LZ4F_blockLinked;
 	preferences.compressionLevel = level < kHighFrom ? 0 : std::min(level, kHighest);
 	std::vector<std::byte> out(LZ4F_compressFrameBound(data.size(), &preferences));
-	const std::size_t written = LZ4F_compressFrame(out.data(), out.size(), data.data(), data.size(), &preferences);
+	const LZ4F_CustomMem memory{.customAlloc = allocate_bytes,
+				    .customCalloc = allocate_zeroed,
+				    .customFree = free_bytes,
+				    .opaqueState = nullptr};
+	LZ4F_cctx *context = LZ4F_createCompressionContext_advanced(memory, LZ4F_VERSION);
+	if (context == nullptr) {
+		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	}
+	const std::size_t written = LZ4F_compressFrame_usingCDict(context, out.data(), out.size(), data.data(),
+								  data.size(), nullptr, &preferences);
+	LZ4F_freeCompressionContext(context);
 	if (LZ4F_isError(written) != 0) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "LZ4 could not compress a frame"));
 	}
 	out.resize(written);
 	return out;
+}
+
+std::size_t zstd_compress(std::span<std::byte> out, std::span<const std::byte> in, int level) noexcept
+{
+	ZSTD_CCtx *context =
+		ZSTD_createCCtx_advanced({.customAlloc = allocate_bytes, .customFree = free_bytes, .opaque = nullptr});
+	if (context == nullptr) {
+		return static_cast<std::size_t>(-ZSTD_error_memory_allocation);
+	}
+	const std::size_t written = ZSTD_compressCCtx(context, out.data(), out.size(), in.data(), in.size(), level);
+	ZSTD_freeCCtx(context);
+	return written;
+}
+
+std::size_t zstd_decompress(std::span<std::byte> out, std::span<const std::byte> in) noexcept
+{
+	ZSTD_DCtx *context =
+		ZSTD_createDCtx_advanced({.customAlloc = allocate_bytes, .customFree = free_bytes, .opaque = nullptr});
+	if (context == nullptr) {
+		return static_cast<std::size_t>(-ZSTD_error_memory_allocation);
+	}
+	const std::size_t made = ZSTD_decompressDCtx(context, out.data(), out.size(), in.data(), in.size());
+	ZSTD_freeDCtx(context);
+	return made;
 }
 
 } // namespace weld::detail

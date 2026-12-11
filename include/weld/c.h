@@ -77,6 +77,14 @@ typedef int (*weld_write_fn)(void *context, const uint8_t *data, size_t size);
 /* Stops the calls whose options name it, from any thread. */
 typedef struct weld_cancel weld_cancel;
 
+/* Where the shared library takes its heap memory: allocate returns size bytes aligned to alignment, or null when out
+   of memory, and deallocate takes back what allocate returned. Both may run on several threads at once. */
+typedef struct weld_allocator {
+	void *(*allocate)(void *context, size_t size, size_t alignment);
+	void (*deallocate)(void *context, void *pointer);
+	void *context;
+} weld_allocator;
+
 typedef struct weld_diff_options {
 	size_t size;
 	int profile;
@@ -171,6 +179,12 @@ WELD_C_API const char *weld_version(void);
 
 /* A short description of a WELD_ERROR_ code, or of WELD_OK. */
 WELD_C_API const char *weld_error_name(int code);
+
+/* Sends every allocation the shared library makes from now on, the buffers it returns included, to allocator, or
+   back to the C heap for null. Call it while no weld call runs and nothing weld allocated is held, or it returns
+   WELD_ERROR_EXISTS. A program that links weld statically keeps its own operator new, and gets
+   WELD_ERROR_UNSUPPORTED. */
+WELD_C_API int weld_set_allocator(const weld_allocator *allocator);
 
 WELD_C_API void weld_diff_options_init(weld_diff_options *options);
 WELD_C_API void weld_apply_options_init(weld_apply_options *options);

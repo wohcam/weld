@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <expected>
@@ -24,6 +23,13 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef WELD_C_EXPORTS
+#include <atomic>
+#include <cstdlib>
+#endif
+#endif
+#if defined(WELD_C_EXPORTS) && defined(_WIN32)
+#include <malloc.h>
 #endif
 
 struct weld_cancel { // NOLINT(readability-identifier-naming): a C name.
@@ -239,6 +245,153 @@ int out_of_memory(weld_error *error) noexcept
 
 } // namespace
 
+#ifdef WELD_C_EXPORTS
+namespace {
+
+// The allocator weld_set_allocator names, and how many blocks operator new has out, which must be none for it to
+// change.
+constinit weld_allocator chosen{};                  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+constinit std::atomic<bool> custom{false};          // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+constinit std::atomic<std::uint64_t> blocks_out{0}; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+void *take(std::size_t size, std::size_t alignment) noexcept
+{
+	size = std::max<std::size_t>(size, 1);
+	void *block = nullptr;
+	if (custom.load(std::memory_order_acquire)) {
+		block = chosen.allocate(chosen.context, size, alignment);
+	} else if (alignment <= alignof(std::max_align_t)) {
+		block = std::malloc(size); // NOLINT(cppcoreguidelines-no-malloc): operator new itself.
+	} else {
+#ifdef _WIN32
+		block = _aligned_malloc(size, alignment);
+#else
+		block = std::aligned_alloc(alignment, ((size + alignment - 1) / alignment) * alignment);
+#endif
+	}
+	if (block != nullptr) {
+		blocks_out.fetch_add(1, std::memory_order_relaxed);
+	}
+	return block;
+}
+
+void give_back(void *block, [[maybe_unused]] std::size_t alignment) noexcept
+{
+	if (block == nullptr) {
+		return;
+	}
+	blocks_out.fetch_sub(1, std::memory_order_relaxed);
+	if (custom.load(std::memory_order_acquire)) {
+		chosen.deallocate(chosen.context, block);
+#ifdef _WIN32
+	} else if (alignment > alignof(std::max_align_t)) {
+		_aligned_free(block);
+#endif
+	} else {
+		std::free(block); // NOLINT(cppcoreguidelines-no-malloc): operator delete itself.
+	}
+}
+
+void *take_or_throw(std::size_t size, std::size_t alignment)
+{
+	void *block = take(size, alignment);
+	if (block == nullptr) {
+		throw std::bad_alloc();
+	}
+	return block;
+}
+
+constexpr std::size_t kPlain = alignof(std::max_align_t);
+
+} // namespace
+
+// The shared library's own operator new and delete, which its export list keeps to itself, so that every allocation
+// weld's code makes there goes to the allocator weld_set_allocator names. Each standard library names the parameters
+// its own way.
+// NOLINTBEGIN(readability-inconsistent-declaration-parameter-name)
+void *operator new(std::size_t size)
+{
+	return take_or_throw(size, kPlain);
+}
+void *operator new[](std::size_t size)
+{
+	return take_or_throw(size, kPlain);
+}
+void *operator new(std::size_t size, const std::nothrow_t & /*tag*/) noexcept
+{
+	return take(size, kPlain);
+}
+void *operator new[](std::size_t size, const std::nothrow_t & /*tag*/) noexcept
+{
+	return take(size, kPlain);
+}
+void *operator new(std::size_t size, std::align_val_t alignment)
+{
+	return take_or_throw(size, static_cast<std::size_t>(alignment));
+}
+void *operator new[](std::size_t size, std::align_val_t alignment)
+{
+	return take_or_throw(size, static_cast<std::size_t>(alignment));
+}
+void *operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t & /*tag*/) noexcept
+{
+	return take(size, static_cast<std::size_t>(alignment));
+}
+void *operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t & /*tag*/) noexcept
+{
+	return take(size, static_cast<std::size_t>(alignment));
+}
+void operator delete(void *block) noexcept
+{
+	give_back(block, kPlain);
+}
+void operator delete[](void *block) noexcept
+{
+	give_back(block, kPlain);
+}
+void operator delete(void *block, std::size_t /*size*/) noexcept
+{
+	give_back(block, kPlain);
+}
+void operator delete[](void *block, std::size_t /*size*/) noexcept
+{
+	give_back(block, kPlain);
+}
+void operator delete(void *block, const std::nothrow_t & /*tag*/) noexcept
+{
+	give_back(block, kPlain);
+}
+void operator delete[](void *block, const std::nothrow_t & /*tag*/) noexcept
+{
+	give_back(block, kPlain);
+}
+void operator delete(void *block, std::align_val_t alignment) noexcept
+{
+	give_back(block, static_cast<std::size_t>(alignment));
+}
+void operator delete[](void *block, std::align_val_t alignment) noexcept
+{
+	give_back(block, static_cast<std::size_t>(alignment));
+}
+void operator delete(void *block, std::size_t /*size*/, std::align_val_t alignment) noexcept
+{
+	give_back(block, static_cast<std::size_t>(alignment));
+}
+void operator delete[](void *block, std::size_t /*size*/, std::align_val_t alignment) noexcept
+{
+	give_back(block, static_cast<std::size_t>(alignment));
+}
+void operator delete(void *block, std::align_val_t alignment, const std::nothrow_t & /*tag*/) noexcept
+{
+	give_back(block, static_cast<std::size_t>(alignment));
+}
+void operator delete[](void *block, std::align_val_t alignment, const std::nothrow_t & /*tag*/) noexcept
+{
+	give_back(block, static_cast<std::size_t>(alignment));
+}
+// NOLINTEND(readability-inconsistent-declaration-parameter-name)
+#endif
+
 extern "C" {
 
 WELD_C_API const char *weld_version(void)
@@ -274,6 +427,22 @@ WELD_C_API const char *weld_error_name(int code)
 	default:
 		return "unknown error";
 	}
+}
+
+WELD_C_API int weld_set_allocator(const weld_allocator *allocator)
+{
+#ifdef WELD_C_EXPORTS
+	if (blocks_out.load(std::memory_order_acquire) != 0) {
+		return WELD_ERROR_EXISTS;
+	}
+	const bool given = allocator != nullptr && allocator->allocate != nullptr && allocator->deallocate != nullptr;
+	chosen = given ? *allocator : weld_allocator{};
+	custom.store(given, std::memory_order_release);
+	return WELD_OK;
+#else
+	(void)allocator;
+	return WELD_ERROR_UNSUPPORTED;
+#endif
 }
 
 WELD_C_API void weld_diff_options_init(weld_diff_options *options)
@@ -368,7 +537,7 @@ WELD_C_API void weld_cancel_destroy(weld_cancel *cancel)
 
 WELD_C_API void weld_free(void *buffer)
 {
-	std::free(buffer); // NOLINT(cppcoreguidelines-no-malloc): weld_diff_buffer allocates with malloc.
+	::operator delete(buffer);
 }
 
 WELD_C_API int weld_inspect(const std::uint8_t *patch, std::size_t patch_size, weld_patch_info *info, weld_error *error)
@@ -519,8 +688,7 @@ WELD_C_API int weld_diff_buffer(const std::uint8_t *old_data, std::size_t old_si
 		if (!made) {
 			return fail(error, made.error());
 		}
-		// NOLINTNEXTLINE(cppcoreguidelines-no-malloc): weld_free releases it, from C.
-		auto *copy = static_cast<std::uint8_t *>(std::malloc(std::max<std::size_t>(made->size(), 1)));
+		auto *copy = static_cast<std::uint8_t *>(::operator new(made->size(), std::nothrow));
 		if (copy == nullptr) {
 			return out_of_memory(error);
 		}

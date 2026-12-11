@@ -11,6 +11,7 @@
 #include "engine/chunk_reader.hpp"
 #include "engine/memory_io.hpp"
 #include "exe/exe_predict.hpp"
+#include "format/codecs.hpp"
 #include "format/format.hpp"
 
 #include <weld/error.hpp>
@@ -542,8 +543,7 @@ std::expected<std::vector<std::byte>, Error> encode_journal(Journal &journal, st
 	put(out, body.size());
 	put(out, 0);
 	out.resize(kHead + ZSTD_compressBound(body.size()));
-	const std::size_t packed =
-		ZSTD_compress(out.data() + kHead, out.size() - kHead, body.data(), body.size(), kJournalLevel);
+	const std::size_t packed = zstd_compress(std::span(out).subspan(kHead), body, kJournalLevel);
 	if (ZSTD_isError(packed) != 0) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}
@@ -633,7 +633,7 @@ std::expected<std::optional<Journal>, Error> load_journal(UpdateFile &file, cons
 		return std::nullopt;
 	}
 	std::vector<std::byte> body(static_cast<std::size_t>(raw));
-	if (ZSTD_decompress(body.data(), body.size(), frame.data(), frame.size()) != body.size()) {
+	if (zstd_decompress(body, frame) != body.size()) {
 		return std::unexpected(damaged(path));
 	}
 	frame = {};

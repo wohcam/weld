@@ -311,7 +311,8 @@ std::uint64_t job_size(const ZSTD_compressionParameters &parameters) noexcept
 std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte> body, const EncodeOptions &options,
 						      std::uint64_t held, std::uint64_t &window_log)
 {
-	const std::unique_ptr<ZSTD_CCtx, FreeCctx> context(ZSTD_createCCtx());
+	const std::unique_ptr<ZSTD_CCtx, FreeCctx> context(
+		ZSTD_createCCtx_advanced({.customAlloc = allocate_bytes, .customFree = free_bytes, .opaque = nullptr}));
 	if (!context) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}

@@ -8,6 +8,7 @@
 #include "core/progress.hpp"
 #include "core/varint.hpp"
 #include "engine/memory_io.hpp"
+#include "format/codecs.hpp"
 #include "format/format.hpp"
 #include "tree/manifest.hpp"
 
@@ -484,13 +485,10 @@ std::expected<TreePatch, Error> parse_tree_patch(std::vector<std::byte> bytes, s
 		}
 		std::ranges::copy(*frame, patch.manifest_bytes.begin());
 	} else {
-		ZSTD_DCtx *context = ZSTD_createDCtx();
-		if (context == nullptr) {
+		const std::size_t made = zstd_decompress(patch.manifest_bytes, *frame);
+		if (ZSTD_getErrorCode(made) == ZSTD_error_memory_allocation) {
 			return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 		}
-		const std::size_t made = ZSTD_decompressDCtx(context, patch.manifest_bytes.data(),
-							     patch.manifest_bytes.size(), frame->data(), frame->size());
-		ZSTD_freeDCtx(context);
 		if (ZSTD_isError(made) != 0 || made != patch.manifest_bytes.size() ||
 		    ZSTD_findFrameCompressedSize(frame->data(), frame->size()) != frame->size()) {
 			return invalid("the manifest's frame does not hold the manifest");
@@ -1699,8 +1697,7 @@ std::vector<std::byte> tree_patch(std::span<const std::byte> manifest, std::span
 	put_uleb(out, kTreePatch);
 	put_uleb(out, kTreeRules);
 	std::vector<std::byte> frame(ZSTD_compressBound(manifest.size()));
-	const std::size_t packed =
-		ZSTD_compress(frame.data(), frame.size(), manifest.data(), manifest.size(), kManifestLevel);
+	const std::size_t packed = zstd_compress(frame, manifest, kManifestLevel);
 	const bool compressed = ZSTD_isError(packed) == 0 && packed < manifest.size();
 	if (compressed) {
 		frame.resize(packed);
