@@ -6,6 +6,7 @@
 #include "core/memory.hpp"
 #include "core/parallel.hpp"
 #include "core/types.hpp"
+#include "core/varint.hpp"
 #include "engine/chunk_reader.hpp"
 #include "engine/memory_io.hpp"
 #include "exe/exe_predict.hpp"
@@ -15,6 +16,8 @@
 #include <weld/file.hpp>
 #include <weld/io.hpp>
 #include <weld/patch.hpp>
+
+#include <zstd.h>
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
@@ -43,8 +46,9 @@ namespace {
 constexpr std::uint64_t kMagic = 0x4C4E'524A'444C'4557;
 constexpr std::uint64_t kJournalVersion = 1;
 // The journal's fixed fields, then its checksum.
-constexpr std::size_t kHeadFields = 96;
-constexpr std::size_t kHead = 128;
+constexpr std::size_t kHeadFields = 112;
+constexpr std::size_t kHead = 144;
+constexpr int kJournalLevel = 3;
 // A record's kind, chunk and slot length, the slot's check and the record's own.
 constexpr std::size_t kRecordFields = 24;
 constexpr std::size_t kRecordSize = kRecordFields + 32;
@@ -453,8 +457,77 @@ struct Journal {
 	std::optional<Saved> slot;
 };
 
-std::vector<std::byte> encode_journal(Journal &journal)
+// The bytes of old' at a field's place before the field is written: old, with the saved bytes and the slot over it.
+std::uint64_t old_value(const Sources &from, const OverlayField &field) noexcept
 {
+	std::array<std::byte, 8> bytes{};
+	const std::span<std::byte> view = std::span(bytes).first(field.width());
+	std::memcpy(view.data(), from.old.data() + field.location(), view.size());
+	from.saved->put_over(field.location(), view);
+	if (from.slot != nullptr) {
+		from.slot->put_over(field.location(), view);
+	}
+	std::uint64_t value = 0;
+	for (unsigned i = 0; i < field.width(); ++i) {
+		value |= static_cast<std::uint64_t>(bytes[i]) << (8 * i);
+	}
+	return value;
+}
+
+// Adds to, or with less subtracts from, each byte of a field's value the byte of old at its place, so that the
+// journal holds each field as how its bytes differ from old's, mostly zeros: no carries cross bytes, so the bytes of
+// a field that are still readable come back right when the others are gone.
+bool shift_values(std::span<OverlayField> fields, const Sources &from, bool add_old) noexcept
+{
+	struct Job {
+		std::span<OverlayField> fields;
+		const Sources *from = nullptr;
+		bool add_old = false;
+	} job{fields, &from, add_old};
+	return read_old(
+		from.old, from.guard,
+		[](void *context) {
+			const auto *j = static_cast<const Job *>(context);
+			for (OverlayField &field : j->fields) {
+				const std::uint64_t old = old_value(*j->from, field);
+				std::uint64_t value = 0;
+				for (unsigned i = 0; i < field.width(); ++i) {
+					const unsigned shift = 8 * i;
+					const auto mine = static_cast<std::uint8_t>(field.value >> shift);
+					const auto theirs = static_cast<std::uint8_t>(old >> shift);
+					const auto byte =
+						static_cast<std::uint8_t>(j->add_old ? mine + theirs : mine - theirs);
+					value |= static_cast<std::uint64_t>(byte) << shift;
+				}
+				field.value = value;
+			}
+		},
+		&job);
+}
+
+// The journal's head, then one zstd frame of its body: the order, the saved ranges, the fields as differences from
+// old, and the saved bytes. differences holds the fields so.
+std::expected<std::vector<std::byte>, Error> encode_journal(Journal &journal, std::span<const OverlayField> differences)
+{
+	std::vector<std::byte> body;
+	for (const std::uint64_t c : journal.order) {
+		put_uleb(body, c);
+	}
+	std::uint64_t end = 0;
+	for (const Range &r : journal.saved.ranges) {
+		put_uleb(body, r.begin - end);
+		put_uleb(body, r.end - r.begin);
+		end = r.end;
+	}
+	std::uint64_t place = 0;
+	for (const OverlayField &f : differences) {
+		put_uleb(body, f.place - place);
+		place = f.place;
+		for (unsigned i = 0; i < f.width(); ++i) {
+			body.push_back(static_cast<std::byte>(f.value >> (8 * i)));
+		}
+	}
+	body.insert(body.end(), journal.saved.data.begin(), journal.saved.data.end());
 	std::vector<std::byte> out;
 	put(out, kMagic);
 	put(out, kJournalVersion);
@@ -465,19 +538,18 @@ std::vector<std::byte> encode_journal(Journal &journal)
 	put(out, journal.saved.ranges.size());
 	put(out, journal.overlay.size());
 	put(out, journal.slot_capacity);
-	out.resize(kHead);
-	for (const std::uint64_t c : journal.order) {
-		put(out, c);
+	put(out, body.size());
+	put(out, 0);
+	out.resize(kHead + ZSTD_compressBound(body.size()));
+	const std::size_t packed =
+		ZSTD_compress(out.data() + kHead, out.size() - kHead, body.data(), body.size(), kJournalLevel);
+	if (ZSTD_isError(packed) != 0) {
+		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}
-	for (const Range &r : journal.saved.ranges) {
-		put(out, r.begin);
-		put(out, r.end);
-	}
-	for (const OverlayField &f : journal.overlay) {
-		put(out, f.place);
-		put(out, f.value);
-	}
-	out.insert(out.end(), journal.saved.data.begin(), journal.saved.data.end());
+	out.resize(kHead + packed);
+	std::vector<std::byte> size;
+	put(size, packed);
+	std::ranges::copy(size, out.begin() + kHeadFields - 8);
 	Hasher check;
 	check.update(std::span(out).first(kHeadFields));
 	check.update(std::span(out).subspan(kHead));
@@ -541,53 +613,83 @@ std::expected<std::optional<Journal>, Error> load_journal(UpdateFile &file, cons
 	const std::uint64_t ranges = get(head, 72);
 	const std::uint64_t fields = get(head, 80);
 	journal.slot_capacity = get(head, 88);
-	const std::uint64_t room = file.size() - kHead;
-	if (chunks > room / 8 || ranges > room / 16 || fields > room / 16 ||
-	    add(add(chunks * 8, ranges * 16), fields * 16) > room) {
+	const std::uint64_t raw = get(head, 96);
+	const std::uint64_t packed = get(head, 104);
+	// What a body can hold: up to 18 bytes a field and 2 saved bytes per old byte, besides the order and ranges.
+	const std::uint64_t most = add(add(journal.old_size, 1) * 20, add(chunks, ranges) * 20);
+	if (packed > file.size() - kHead || raw > most || fields > journal.old_size) {
 		return std::nullopt;
 	}
-	std::vector<std::byte> body(static_cast<std::size_t>((chunks * 8) + (ranges * 16) + (fields * 16)));
-	if (!file.read(kHead, body)) {
-		return std::unexpected(file.error("read"));
-	}
-	std::size_t at = 0;
-	journal.order.resize(static_cast<std::size_t>(chunks));
-	for (std::uint64_t &c : journal.order) {
-		c = get(body, at);
-		at += 8;
-	}
-	std::uint64_t saved_bytes = 0;
-	journal.saved.ranges.resize(static_cast<std::size_t>(ranges));
-	for (Range &r : journal.saved.ranges) {
-		r = {get(body, at), get(body, at + 8)};
-		at += 16;
-		if (r.end <= r.begin || r.end > journal.old_size) {
-			return std::nullopt;
-		}
-		saved_bytes = add(saved_bytes, r.end - r.begin);
-	}
-	journal.overlay.resize(static_cast<std::size_t>(fields));
-	for (OverlayField &f : journal.overlay) {
-		f = {get(body, at), get(body, at + 8)};
-		at += 16;
-	}
-	if (saved_bytes > room - body.size()) {
-		return std::nullopt;
-	}
-	journal.saved.data.resize(static_cast<std::size_t>(saved_bytes));
-	if (!file.read(kHead + body.size(), journal.saved.data)) {
+	std::vector<std::byte> frame(static_cast<std::size_t>(packed));
+	if (!file.read(kHead, frame)) {
 		return std::unexpected(file.error("read"));
 	}
 	Hasher check;
 	check.update(std::span(head).first(kHeadFields));
-	check.update(body);
-	check.update(journal.saved.data);
+	check.update(frame);
 	const Hash digest = check.digest();
 	if (!std::ranges::equal(digest, std::span(head).subspan(kHeadFields, digest.size()))) {
 		return std::nullopt;
 	}
+	std::vector<std::byte> body(static_cast<std::size_t>(raw));
+	if (ZSTD_decompress(body.data(), body.size(), frame.data(), frame.size()) != body.size()) {
+		return std::unexpected(damaged(path));
+	}
+	frame = {};
+	std::size_t at = 0;
+	const auto uleb = [&]() -> std::optional<std::uint64_t> {
+		return get_uleb([&]() -> std::optional<std::byte> {
+			if (at == body.size()) {
+				return std::nullopt;
+			}
+			return body[at++];
+		});
+	};
+	journal.order.resize(static_cast<std::size_t>(chunks));
+	for (std::uint64_t &c : journal.order) {
+		const std::optional<std::uint64_t> value = uleb();
+		if (!value) {
+			return std::unexpected(damaged(path));
+		}
+		c = *value;
+	}
+	std::uint64_t saved_bytes = 0;
+	std::uint64_t end = 0;
+	journal.saved.ranges.resize(static_cast<std::size_t>(ranges));
+	for (Range &r : journal.saved.ranges) {
+		const std::optional<std::uint64_t> gap = uleb();
+		const std::optional<std::uint64_t> length = uleb();
+		if (!gap || !length || *length == 0 || *gap > journal.old_size - end ||
+		    *length > journal.old_size - end - *gap) {
+			return std::unexpected(damaged(path));
+		}
+		r = {end + *gap, end + *gap + *length};
+		end = r.end;
+		saved_bytes += *length;
+	}
+	std::uint64_t place = 0;
+	journal.overlay.resize(static_cast<std::size_t>(fields));
+	for (OverlayField &f : journal.overlay) {
+		const std::optional<std::uint64_t> step = uleb();
+		if (!step || *step > std::numeric_limits<std::uint64_t>::max() - place) {
+			return std::unexpected(damaged(path));
+		}
+		place += *step;
+		f = {place, 0};
+		if (f.location() > journal.old_size || journal.old_size - f.location() < f.width() ||
+		    body.size() - at < f.width()) {
+			return std::unexpected(damaged(path));
+		}
+		for (unsigned i = 0; i < f.width(); ++i) {
+			f.value |= static_cast<std::uint64_t>(body[at++]) << (8 * i);
+		}
+	}
+	if (body.size() - at != saved_bytes) {
+		return std::unexpected(damaged(path));
+	}
+	journal.saved.data.assign(body.begin() + static_cast<std::ptrdiff_t>(at), body.end());
 	journal.saved.index();
-	journal.slot_at = kHead + body.size() + saved_bytes;
+	journal.slot_at = kHead + packed;
 	journal.records_at = add(journal.slot_at, journal.slot_capacity);
 	std::optional<std::uint64_t> slot_length;
 	ChunkHash slot_check{};
@@ -792,7 +894,16 @@ private:
 		if (std::expected<void, Error> checked = check_new(); !checked) {
 			return checked;
 		}
-		std::vector<std::byte> encoded = encode_journal(journal_);
+		std::vector<OverlayField> differences = journal_.overlay;
+		if (!shift_values(differences, sources(), false)) {
+			return std::unexpected(make_error(ErrorCode::kIo, 0, "reading the file failed"));
+		}
+		std::expected<std::vector<std::byte>, Error> journal_bytes = encode_journal(journal_, differences);
+		if (!journal_bytes) {
+			return std::unexpected(std::move(journal_bytes.error()));
+		}
+		differences = {};
+		std::vector<std::byte> encoded = std::move(*journal_bytes);
 		const std::uint64_t scratch =
 			add(journal_.records_at, (1 + (2 * journal_.order.size())) * std::uint64_t{kRecordSize});
 		if (in_place_.scratch_budget != 0 && scratch > in_place_.scratch_budget) {
@@ -987,6 +1098,22 @@ private:
 								  "the file does not match its in-place journal"));
 			}
 		}
+		if (journal_.slot) {
+			journal_.slot->ranges = own_reads(journal_.order[static_cast<std::size_t>(journal_.done)]);
+			journal_.slot->index();
+			std::uint64_t slot_bytes = 0;
+			for (const Range &r : journal_.slot->ranges) {
+				slot_bytes += r.end - r.begin;
+			}
+			if (slot_bytes != journal_.slot->data.size()) {
+				return std::unexpected(damaged(journal_path_));
+			}
+		}
+		Sources from = sources();
+		from.slot = journal_.slot ? &*journal_.slot : nullptr;
+		if (journal_.done < journal_.order.size() && !shift_values(journal_.overlay, from, true)) {
+			return std::unexpected(make_error(ErrorCode::kIo, 0, "reading the file failed"));
+		}
 		return write_chunks();
 	}
 
@@ -1043,15 +1170,6 @@ private:
 				}
 				Sources first = from;
 				if (pending_slot) {
-					pending_slot->ranges = own_reads(chunks[0]);
-					pending_slot->index();
-					std::uint64_t slot_bytes = 0;
-					for (const Range &r : pending_slot->ranges) {
-						slot_bytes += r.end - r.begin;
-					}
-					if (slot_bytes != pending_slot->data.size()) {
-						return std::unexpected(damaged(journal_path_));
-					}
 					first.slot = &*pending_slot;
 				}
 				if (std::optional<Error> failed =
