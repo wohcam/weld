@@ -13,6 +13,7 @@ import std;
 #include <cstdint>
 #include <expected>
 #include <span>
+#include <stop_token>
 #include <vector>
 #endif
 
@@ -65,14 +66,14 @@ std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header 
 std::uint64_t transform_memory(const Header &header, const TransformPlan &plan) noexcept;
 
 // Writes old with each old stream inflated in place into old_plain; false when a stream does not inflate to exactly
-// its plain size from exactly its compressed bytes.
+// its plain size from exactly its compressed bytes, or when stop is requested.
 bool expand(std::span<const std::byte> old_data, const TransformPlan &plan, std::span<std::byte> old_plain,
-	    Workers *workers = nullptr);
+	    Workers *workers = nullptr, const std::stop_token &stop = {});
 
 // Writes new_plain with each new stream deflated in place by its recipe into new_data; false when a recipe does not
-// make exactly the stream's compressed size.
+// make exactly the stream's compressed size, or when stop is requested.
 bool contract(std::span<const std::byte> new_plain, const TransformPlan &plan, std::span<const std::byte> recipes,
-	      std::span<std::byte> new_data, Workers *workers = nullptr);
+	      std::span<std::byte> new_data, Workers *workers = nullptr, const std::stop_token &stop = {});
 
 // A raw DEFLATE stream that a zip member or a gzip member holds, taken apart.
 struct FoundStream {
@@ -84,8 +85,8 @@ struct FoundStream {
 std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Workers *workers = nullptr);
 
 // The streams of the zip and gzip members inside data, in order, none inside another, each of at most max_plain
-// bytes.
+// bytes. Once stop is requested, it inflates no more streams and the list is incomplete.
 std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain,
-				      Workers *workers = nullptr);
+				      Workers *workers = nullptr, const std::stop_token &stop = {});
 
 } // namespace weld::detail

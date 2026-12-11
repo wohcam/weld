@@ -32,6 +32,7 @@
 #include <ranges>
 #include <set>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -290,13 +291,19 @@ std::expected<void, Error> read_file(const fs::path &place, std::span<std::byte>
 	return {};
 }
 
+Error cancelled()
+{
+	return make_error(ErrorCode::kCancelled, 0, "cancelled");
+}
+
 // Hashes each file of entries under root on the workers.
-std::expected<void, Error> hash_files(const fs::path &root, std::span<Scanned> entries, Workers &workers)
+std::expected<void, Error> hash_files(const fs::path &root, std::span<Scanned> entries, Workers &workers,
+				      const std::stop_token &stop)
 {
 	std::vector<std::optional<Error>> errors(entries.size());
 	workers.run(entries.size(), [&](std::size_t i) {
 		Scanned &entry = entries[i];
-		if (entry.kind != EntryKind::kFile) {
+		if (entry.kind != EntryKind::kFile || stop.stop_requested()) {
 			return;
 		}
 		try {
@@ -326,6 +333,9 @@ std::expected<void, Error> hash_files(const fs::path &root, std::span<Scanned> e
 			errors[i] = make_error(ErrorCode::kOutOfMemory, 0, "out of memory");
 		}
 	});
+	if (stop.stop_requested()) {
+		return std::unexpected(cancelled());
+	}
 	for (std::optional<Error> &error : errors) {
 		if (error) {
 			return std::unexpected(std::move(*error));
@@ -336,7 +346,7 @@ std::expected<void, Error> hash_files(const fs::path &root, std::span<Scanned> e
 
 // Reads the files at places into out one after another, side by side.
 std::expected<void, Error> read_files(std::span<const fs::path> places, std::span<const std::uint64_t> sizes,
-				      std::span<std::byte> out, Workers &workers)
+				      std::span<std::byte> out, Workers &workers, const std::stop_token &stop)
 {
 	std::vector<std::uint64_t> starts(places.size());
 	std::uint64_t at = 0;
@@ -346,6 +356,9 @@ std::expected<void, Error> read_files(std::span<const fs::path> places, std::spa
 	}
 	std::vector<std::optional<Error>> errors(places.size());
 	workers.run(places.size(), [&](std::size_t i) {
+		if (stop.stop_requested()) {
+			return;
+		}
 		try {
 			std::expected<void, Error> read =
 				read_file(places[i], out.subspan(static_cast<std::size_t>(starts[i]),
@@ -357,6 +370,9 @@ std::expected<void, Error> read_files(std::span<const fs::path> places, std::spa
 			errors[i] = make_error(ErrorCode::kOutOfMemory, 0, "out of memory");
 		}
 	});
+	if (stop.stop_requested()) {
+		return std::unexpected(cancelled());
+	}
 	for (std::optional<Error> &error : errors) {
 		if (error) {
 			return std::unexpected(std::move(*error));
@@ -779,7 +795,8 @@ public:
 			}
 		}
 		std::vector<std::byte> old_files(static_cast<std::size_t>(patch.inner_info.old_size));
-		if (std::expected<void, Error> read = read_files(donors, sizes, old_files, workers); !read) {
+		if (std::expected<void, Error> read = read_files(donors, sizes, old_files, workers, options.stop);
+		    !read) {
 			return read;
 		}
 		std::expected<std::vector<std::byte>, Error> new_files = weld::apply(old_files, patch.inner, options);
@@ -799,6 +816,9 @@ public:
 			const NewEntry &entry = manifest.new_entries[i];
 			if (!staged_file(entry)) {
 				continue;
+			}
+			if (options.stop.stop_requested()) {
+				return std::unexpected(cancelled());
 			}
 			std::vector<std::byte> bytes;
 			std::span<const std::byte> content;
@@ -1468,7 +1488,7 @@ std::expected<void, Error> check_old_tree(const TreePatch &patch, const fs::path
 		}
 	}
 	std::vector<std::byte> old_files(static_cast<std::size_t>(patch.inner_info.old_size));
-	if (std::expected<void, Error> read = read_files(donors, sizes, old_files, workers); !read) {
+	if (std::expected<void, Error> read = read_files(donors, sizes, old_files, workers, options.stop); !read) {
 		return read;
 	}
 	ApplyOptions checked = options;
@@ -1523,11 +1543,11 @@ std::expected<void, Error> run_diff(const fs::path &old_tree, const fs::path &ne
 	}
 	const std::uint64_t scanned = olds->size() + news->size();
 	report(options.progress, weld::Phase::kScan, 0, scanned);
-	if (std::expected<void, Error> hashed = hash_files(old_tree, *olds, workers); !hashed) {
+	if (std::expected<void, Error> hashed = hash_files(old_tree, *olds, workers, options.stop); !hashed) {
 		return hashed;
 	}
 	report(options.progress, weld::Phase::kScan, olds->size(), scanned);
-	if (std::expected<void, Error> hashed = hash_files(new_tree, *news, workers); !hashed) {
+	if (std::expected<void, Error> hashed = hash_files(new_tree, *news, workers, options.stop); !hashed) {
 		return hashed;
 	}
 	report(options.progress, weld::Phase::kScan, scanned, scanned);
@@ -1643,10 +1663,11 @@ std::expected<void, Error> run_diff(const fs::path &old_tree, const fs::path &ne
 	}
 	std::vector<std::byte> old_files(static_cast<std::size_t>(old_size));
 	std::vector<std::byte> new_files(static_cast<std::size_t>(new_size));
-	if (std::expected<void, Error> read = read_files(donors, donor_sizes, old_files, workers); !read) {
+	if (std::expected<void, Error> read = read_files(donors, donor_sizes, old_files, workers, options.stop);
+	    !read) {
 		return read;
 	}
-	if (std::expected<void, Error> read = read_files(made, made_sizes, new_files, workers); !read) {
+	if (std::expected<void, Error> read = read_files(made, made_sizes, new_files, workers, options.stop); !read) {
 		return read;
 	}
 	DiffLayout layout;

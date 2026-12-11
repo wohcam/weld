@@ -1148,11 +1148,17 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 		pool.emplace(thread_count(options.threads));
 	}
 	Workers &workers = *pool;
-	std::vector<FoundStream> news = find_streams(new_data, kMaxPlain, &workers);
+	std::vector<FoundStream> news = find_streams(new_data, kMaxPlain, &workers, options.stop);
+	if (options.stop.stop_requested()) {
+		return std::unexpected(cancelled());
+	}
 	if (news.empty()) {
 		return std::nullopt;
 	}
-	std::vector<FoundStream> olds = find_streams(old_data, kMaxPlain, &workers);
+	std::vector<FoundStream> olds = find_streams(old_data, kMaxPlain, &workers, options.stop);
+	if (options.stop.stop_requested()) {
+		return std::unexpected(cancelled());
+	}
 	using Key = std::pair<std::uint64_t, ChunkHash>;
 	const auto key = [](std::span<const std::byte> file, const FoundStream &f) {
 		const std::span<const std::byte> bytes =
@@ -1178,6 +1184,9 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 	}
 	std::vector<std::optional<std::vector<std::byte>>> recipes(candidates.size());
 	const auto make = [&](std::size_t k) {
+		if (options.stop.stop_requested()) {
+			return;
+		}
 		const FoundStream &f = news[candidates[k]];
 		std::optional<std::vector<std::byte>> recipe = deflate::best_recipe(f.stream);
 		if (!recipe) {
@@ -1196,6 +1205,9 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 		for (std::size_t k = 0; k < candidates.size(); ++k) {
 			make(k);
 		}
+	}
+	if (options.stop.stop_requested()) {
+		return std::unexpected(cancelled());
 	}
 	TransformPlan plan;
 	plan.window_log = static_cast<std::uint64_t>(options.window_log);

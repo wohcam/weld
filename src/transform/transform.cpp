@@ -22,6 +22,7 @@ import std;
 #include <limits>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <utility>
 #include <vector>
 #endif
@@ -237,7 +238,7 @@ std::uint64_t transform_memory(const Header &header, const TransformPlan &plan) 
 }
 
 bool expand(std::span<const std::byte> old_data, const TransformPlan &plan, std::span<std::byte> old_plain,
-	    Workers *workers)
+	    Workers *workers, const std::stop_token &stop)
 {
 	if (old_plain.size() != plan.old_plain_size) {
 		return false;
@@ -255,6 +256,9 @@ bool expand(std::span<const std::byte> old_data, const TransformPlan &plan, std:
 		}
 		if (i == plan.olds.size()) {
 			ok[i] = 1;
+			return;
+		}
+		if (stop.stop_requested()) {
 			return;
 		}
 		const OldStream &s = plan.olds[i];
@@ -276,7 +280,7 @@ bool expand(std::span<const std::byte> old_data, const TransformPlan &plan, std:
 }
 
 bool contract(std::span<const std::byte> new_plain, const TransformPlan &plan, std::span<const std::byte> recipes,
-	      std::span<std::byte> new_data, Workers *workers)
+	      std::span<std::byte> new_data, Workers *workers, const std::stop_token &stop)
 {
 	if (new_plain.size() != plan.new_plain_size || recipes.size() != plan.recipe_size) {
 		return false;
@@ -315,7 +319,9 @@ bool contract(std::span<const std::byte> new_plain, const TransformPlan &plan, s
 		}
 	}
 	const auto run = [&](std::size_t k) {
-		rebuilds[pieces[k].first].run(pieces[k].second);
+		if (!stop.stop_requested()) {
+			rebuilds[pieces[k].first].run(pieces[k].second);
+		}
 	};
 	if (workers != nullptr && workers->count() > 1 && pieces.size() > 1) {
 		workers->run(pieces.size(), run);
@@ -323,6 +329,10 @@ bool contract(std::span<const std::byte> new_plain, const TransformPlan &plan, s
 		for (std::size_t k = 0; k < pieces.size(); ++k) {
 			run(k);
 		}
+	}
+	// A piece that did not run leaves its stream unfinished.
+	if (stop.stop_requested()) {
+		return false;
 	}
 	for (std::size_t i = 0; i < plan.news.size(); ++i) {
 		const std::optional<std::vector<std::byte>> rebuilt = rebuilds[i].join();
@@ -376,12 +386,15 @@ std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Worker
 	return starts;
 }
 
-std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain, Workers *workers)
+std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain, Workers *workers,
+				      const std::stop_token &stop)
 {
 	const std::vector<std::uint64_t> starts = stream_starts(data, workers);
 	std::vector<std::optional<deflate::Stream>> parsed(starts.size());
 	const auto parse_one = [&](std::size_t i) {
-		parsed[i] = deflate::parse(data.subspan(static_cast<std::size_t>(starts[i])), max_plain);
+		if (!stop.stop_requested()) {
+			parsed[i] = deflate::parse(data.subspan(static_cast<std::size_t>(starts[i])), max_plain);
+		}
 	};
 	if (workers != nullptr && workers->count() > 1 && starts.size() > 1) {
 		workers->run(starts.size(), parse_one);

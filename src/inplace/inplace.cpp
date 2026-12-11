@@ -1000,6 +1000,9 @@ private:
 		const std::size_t step = batch();
 		std::vector<std::unique_ptr<std::byte[]>> buffers(step);
 		for (std::uint64_t first = 0; first < count; first += step) {
+			if (options_.stop.stop_requested()) {
+				return std::unexpected(make_error(ErrorCode::kCancelled, 0, "cancelled"));
+			}
 			const std::size_t size = static_cast<std::size_t>(std::min<std::uint64_t>(step, count - first));
 			std::vector<std::uint64_t> chunks(size);
 			std::vector<std::span<std::byte>> outs(size);

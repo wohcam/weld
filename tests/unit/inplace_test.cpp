@@ -16,6 +16,7 @@
 #include <iterator>
 #include <optional>
 #include <random>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -178,6 +179,28 @@ TEST_F(InPlace, ReportsTheBytesItRebuildsThenWrites)
 	EXPECT_EQ(seen.back().total, new_data.size());
 	EXPECT_TRUE(std::is_sorted(writes, seen.end(),
 				   [](const weld::Progress &a, const weld::Progress &b) { return a.done < b.done; }));
+}
+
+TEST_F(InPlace, StopsWhenAskedAndGoesOnAfterwards)
+{
+	const Bytes old_data = weld_test::random_bytes(60000, 1, 64);
+	const Bytes new_data = swapped(old_data);
+	write_file(file(), old_data);
+	write_file(patch_path(), small_chunks(old_data, new_data));
+	std::stop_source stop;
+	const weld::ApplyOptions stopping{.stop = stop.get_token(), .progress = [&stop](const weld::Progress &p) {
+						  if (p.phase == weld::Phase::kWrite && p.done != 0) {
+							  stop.request_stop();
+						  }
+					  }};
+	const std::expected<void, weld::Error> first = weld::apply_in_place(file(), patch_path(), stopping);
+	ASSERT_FALSE(first);
+	EXPECT_EQ(first.error().code, ErrorCode::kCancelled);
+	EXPECT_TRUE(fs::exists(journal()));
+	const std::expected<void, weld::Error> resumed = weld::apply_in_place(file(), patch_path());
+	ASSERT_TRUE(resumed) << resumed.error().detail;
+	EXPECT_EQ(read_file(file()), new_data);
+	EXPECT_FALSE(fs::exists(journal()));
 }
 
 TEST_F(InPlace, ExecutableAwarePatches)

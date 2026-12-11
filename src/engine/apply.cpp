@@ -1742,7 +1742,10 @@ std::expected<void, Error> apply_transformed(OldReader old_file, const std::span
 							  "the old file's hash does not match"));
 		}
 		std::vector<std::byte> old_plain(static_cast<std::size_t>(plan->old_plain_size));
-		if (!expand(old_data, *plan, old_plain, &workers)) {
+		if (!expand(old_data, *plan, old_plain, &workers, options.stop)) {
+			if (options.stop.stop_requested()) {
+				return std::unexpected(make_error(ErrorCode::kCancelled, input.offset(), "cancelled"));
+			}
 			return std::unexpected(
 				make_error(ErrorCode::kOldMismatch, input.offset(),
 					   "a stream of the old file does not inflate as the patch states"));
@@ -1772,7 +1775,10 @@ std::expected<void, Error> apply_transformed(OldReader old_file, const std::span
 		}
 		std::vector<std::byte>{}.swap(old_plain);
 		std::vector<std::byte> new_data(static_cast<std::size_t>(header.new_size));
-		if (!contract(new_plain, *plan, *recipes, new_data, &workers)) {
+		if (!contract(new_plain, *plan, *recipes, new_data, &workers, options.stop)) {
+			if (options.stop.stop_requested()) {
+				return std::unexpected(make_error(ErrorCode::kCancelled, input.offset(), "cancelled"));
+			}
 			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
 							  "a recipe does not rebuild its stream of the new file"));
 		}

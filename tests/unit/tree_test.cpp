@@ -19,6 +19,7 @@
 #include <span>
 #include <random>
 #include <ranges>
+#include <stop_token>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -288,6 +289,38 @@ TEST_F(Trees, ReportsProgress)
 		EXPECT_EQ(last.done, last.total);
 	}
 	EXPECT_EQ(seen.back().phase, weld::Phase::kCommit);
+}
+
+TEST_F(Trees, StopsWhenAskedAndGoesOnAfterwards)
+{
+	std::stop_source scan_stop;
+	const fs::path stopped = folder_ / "stopped.weld";
+	const std::expected<void, weld::Error> diffed =
+		weld::diff_tree(old_tree(), new_tree(), stopped,
+				{.stop = scan_stop.get_token(), .progress = [&](const weld::Progress &p) {
+					 if (p.phase == weld::Phase::kScan) {
+						 scan_stop.request_stop();
+					 }
+				 }});
+	ASSERT_FALSE(diffed);
+	EXPECT_EQ(diffed.error().code, ErrorCode::kCancelled);
+	EXPECT_FALSE(fs::exists(stopped));
+
+	copy_tree(old_tree(), work());
+	std::stop_source stage_stop;
+	const std::expected<void, weld::Error> applied = weld::apply_tree(
+		work(), patch(), {.stop = stage_stop.get_token(), .progress = [&](const weld::Progress &p) {
+					  if (p.phase == weld::Phase::kStage) {
+						  stage_stop.request_stop();
+					  }
+				  }});
+	ASSERT_FALSE(applied);
+	EXPECT_EQ(applied.error().code, ErrorCode::kCancelled);
+	EXPECT_EQ(read_file(work() / "a.txt"), read_file(old_tree() / "a.txt"));
+	const std::expected<void, weld::Error> resumed = weld::apply_tree(work(), patch());
+	ASSERT_TRUE(resumed) << resumed.error().detail;
+	EXPECT_EQ(snapshot(work()), new_);
+	EXPECT_FALSE(has_update_folder(work()));
 }
 
 TEST_F(Trees, BacksUpAndRollsBack)

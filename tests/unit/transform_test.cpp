@@ -19,6 +19,7 @@
 #include <ios>
 #include <iterator>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -209,6 +210,37 @@ TEST(Transform, GzipMembersAreRebuiltToo)
 	const std::expected<Bytes, weld::Error> rebuilt = weld::apply(old_data, *patch);
 	ASSERT_TRUE(rebuilt.has_value());
 	EXPECT_EQ(*rebuilt, new_data);
+}
+
+TEST(Transform, StopsWhenAskedWhileStreamsAreInflatedOrRebuilt)
+{
+	const Pair pair = zip_pair();
+	// The diff checks its plain patch before it looks for streams, so a stop asked for then meets the streams.
+	std::stop_source diff_stop;
+	const std::expected<Bytes, weld::Error> stopped =
+		weld::diff(pair.old_data, pair.new_data,
+			   {.threads = 1, .stop = diff_stop.get_token(), .progress = [&](const weld::Progress &p) {
+				    if (p.phase == weld::Phase::kCheck && p.done == p.total) {
+					    diff_stop.request_stop();
+				    }
+			    }});
+	ASSERT_FALSE(stopped.has_value());
+	EXPECT_EQ(stopped.error().code, weld::ErrorCode::kCancelled);
+
+	const std::expected<Bytes, weld::Error> patch = weld::diff(pair.old_data, pair.new_data, {.threads = 1});
+	ASSERT_TRUE(patch.has_value());
+	for (const int threads : {1, 4}) {
+		std::stop_source apply_stop;
+		const std::expected<Bytes, weld::Error> applied = weld::apply(
+			pair.old_data, *patch,
+			{.threads = threads, .stop = apply_stop.get_token(), .progress = [&](const weld::Progress &p) {
+				 if (p.done == p.total) {
+					 apply_stop.request_stop();
+				 }
+			 }});
+		ASSERT_FALSE(applied.has_value()) << threads;
+		EXPECT_EQ(applied.error().code, weld::ErrorCode::kCancelled) << threads;
+	}
 }
 
 TEST(Transform, AnOldStreamThatDoesNotInflateIsRefused)
