@@ -87,7 +87,7 @@ cd build/clang-fuzz/tests/fuzz
 
 | Option | Default | Effect |
 |---|---|---|
-| `WELD_BUILD_TESTS` | on when weld is the top-level project | Build the tests |
+| `WELD_BUILD_TESTS` | on when weld is the top-level project | Build the tests and the examples, which the tests run |
 | `WELD_BUILD_TOOL` | on when weld is the top-level project | Build the `weld` tool (the tests build it too) |
 | `WELD_BUILD_MODULE` | on with a Ninja generator and MSVC 19.51, Clang 22 or GCC 16 | Build `weld::module` |
 | `WELD_IMPORT_STD` | on where `WELD_BUILD_MODULE` is and CMake discovers stdlib module metadata (`CMAKE_CXX_STDLIB_MODULES_JSON`), except Windows sanitiser and fuzz builds | weld's own sources use `import std;` |

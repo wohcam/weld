@@ -79,7 +79,8 @@ jobs:
       - name: Formatting check
         run: |
           git ls-files -z -- "include/*.h" "include/*.hpp" "src/*.cpp" "src/*.hpp" "src/*.cppm" "tests/*.c" "tests/*.cpp" \
-            "tests/*.hpp" "tools/*.cpp" "bindings/*.c" "bindings/*.h" | xargs -0 clang-format --dry-run --Werror
+            "tests/*.hpp" "tools/*.cpp" "bindings/*.c" "bindings/*.h" "examples/*.c" "examples/*.cpp" \
+            | xargs -0 clang-format --dry-run --Werror
       - name: Layout and header hygiene check
         run: cmake -DSOURCE_DIR="$PWD" -P tests/check_layout.cmake
       - name: Secret scan

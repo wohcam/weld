@@ -1,0 +1,17 @@
+# Copies the old test folder, updates it with the update_folder example and compares it with the new one.
+file(REMOVE_RECURSE "${WORK}")
+file(COPY "${DATA}/tree/old/" DESTINATION "${WORK}")
+execute_process(COMMAND "${EXAMPLE}" "${WORK}" "${DATA}/tree.weld" "added/data.bin" COMMAND_ERROR_IS_FATAL ANY)
+file(GLOB_RECURSE expected RELATIVE "${DATA}/tree/new" "${DATA}/tree/new/*")
+file(GLOB_RECURSE actual RELATIVE "${WORK}" "${WORK}/*")
+if(NOT expected STREQUAL actual)
+	message(FATAL_ERROR "The updated folder holds ${actual}, not ${expected}")
+endif()
+foreach(path IN LISTS expected)
+	execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${DATA}/tree/new/${path}" "${WORK}/${path}"
+		RESULT_VARIABLE different)
+	if(different)
+		message(FATAL_ERROR "${path} differs from the new folder's")
+	endif()
+endforeach()
+file(REMOVE_RECURSE "${WORK}")
