@@ -1,0 +1,40 @@
+# Runs each language binding's tests against weld_shared, for the toolchains this system has. Each test is labelled
+# "bindings"; the languages without a toolchain are listed at configure time.
+if(NOT TARGET weld_shared)
+	message(FATAL_ERROR "WELD_TEST_BINDINGS needs WELD_BUILD_SHARED")
+endif()
+
+set(library "$<TARGET_FILE:weld_shared>")
+set(library_dir "$<TARGET_FILE_DIR:weld_shared>")
+if(WIN32)
+	set(search "PATH=path_list_prepend:${library_dir}")
+elseif(APPLE)
+	set(search "DYLD_LIBRARY_PATH=path_list_prepend:${library_dir}")
+else()
+	set(search "LD_LIBRARY_PATH=path_list_prepend:${library_dir}")
+endif()
+set(missing "")
+
+function(weld_binding_test name)
+	cmake_parse_arguments(PARSE_ARGV 1 arg "" "WORKING_DIRECTORY" "COMMAND;ENVIRONMENT")
+	if(NOT arg_WORKING_DIRECTORY)
+		set(arg_WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+	endif()
+	add_test(NAME binding_${name} COMMAND ${arg_COMMAND} WORKING_DIRECTORY "${arg_WORKING_DIRECTORY}")
+	set_tests_properties(binding_${name} PROPERTIES LABELS bindings ENVIRONMENT "${arg_ENVIRONMENT}"
+		ENVIRONMENT_MODIFICATION "${search}")
+endfunction()
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+	weld_binding_test(python COMMAND Python3::Interpreter -m unittest discover -v -s
+		"${CMAKE_CURRENT_SOURCE_DIR}/python/tests"
+		ENVIRONMENT "WELD_LIBRARY=${library}" "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python/src")
+else()
+	list(APPEND missing Python)
+endif()
+
+if(missing)
+	list(JOIN missing ", " missing)
+	message(STATUS "Binding tests left out for want of a toolchain: ${missing}")
+endif()

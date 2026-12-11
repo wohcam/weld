@@ -12,6 +12,7 @@
 !/FORMAT.md
 !/LICENSE
 !/README.md
+!/bindings/
 !/cmake/
 !/include/
 !/src/

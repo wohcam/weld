@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "weld"
+version = "1.0.0"
+description = "Binary diff and patch through weld's C interface"
+license = "MIT"
+requires-python = ">=3.9"
+
+[tool.setuptools.packages.find]
+where = ["src"]
