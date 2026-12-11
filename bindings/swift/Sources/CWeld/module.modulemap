@@ -1,0 +1,5 @@
+module CWeld [system] {
+    header "shim.h"
+    link "weld"
+    export *
+}

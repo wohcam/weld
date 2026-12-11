@@ -90,6 +90,15 @@ else()
 	list(APPEND missing JavaScript)
 endif()
 
+find_program(WELD_SWIFT swift)
+if(WELD_SWIFT AND NOT WIN32)
+	weld_binding_test(swift COMMAND "${WELD_SWIFT}" test --package-path "${CMAKE_CURRENT_SOURCE_DIR}/swift"
+		--scratch-path "${CMAKE_CURRENT_BINARY_DIR}/swift" -Xcc "-I${PROJECT_SOURCE_DIR}/include" -Xlinker
+		"-L${library_dir}")
+else()
+	list(APPEND missing Swift)
+endif()
+
 if(missing)
 	list(JOIN missing ", " missing)
 	message(STATUS "Binding tests left out for want of a toolchain: ${missing}")
