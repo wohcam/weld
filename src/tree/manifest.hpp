@@ -4,6 +4,8 @@
 #include <weld/error.hpp>
 #include <weld/patch.hpp>
 
+#include "core/file_system.hpp"
+
 #if WELD_IMPORT_STD
 import std;
 #else
@@ -52,10 +54,14 @@ struct NewEntry {
 	std::int64_t time = 0;
 	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::string target{};
+	// For a file that is not kept, when the manifest states holes: the ranges the file system keeps no data for.
+	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
+	std::vector<Hole> holes{};
 };
 
 struct Manifest {
 	bool times = false;
+	bool holes = false;
 	std::vector<OldEntry> old_entries;
 	std::vector<NewEntry> new_entries;
 	// The hash of the hashes of the old files that new files copy, in the order of those new files.

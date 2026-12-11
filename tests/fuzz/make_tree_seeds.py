@@ -19,6 +19,13 @@ def uleb(value):
             return bytes(out)
 
 
+def prefix_path(prefix):
+    return prefix_path.paths[prefix]
+
+
+prefix_path.paths = {}
+
+
 def paths(entries):
     out, before = bytearray(), b""
     for entry in entries:
@@ -28,12 +35,13 @@ def paths(entries):
             shared += 1
         out += uleb(shared) + uleb(len(path) - shared) + path[shared:]
         before = path
+        prefix_path.paths[bytes(out)] = entry[0]
         yield bytes(out), entry
         out = bytearray()
 
 
-def manifest(olds, news, times=False):
-    out = bytearray(uleb(1 if times else 0)) + uleb(len(olds))
+def manifest(olds, news, times=False, holes=None):
+    out = bytearray(uleb((1 if times else 0) | (2 if holes is not None else 0))) + uleb(len(olds))
     for prefix, (_, kind, attributes, roles, size) in paths(olds):
         out += prefix + uleb(kind) + uleb(attributes) + uleb(roles)
         if kind == FILE:
@@ -48,6 +56,13 @@ def manifest(olds, news, times=False):
                 out += uleb(origin)
             if times and source != KEEP:
                 out += uleb((time << 1) ^ (time >> 63))
+            if holes is not None and source != KEEP:
+                ranges = holes.get(prefix_path(prefix), [])
+                out += uleb(len(ranges))
+                end = 0
+                for start, length in ranges:
+                    out += uleb(start - end) + uleb(length)
+                    end = start + length
         elif kind == LINK and source == MAKE:
             out += uleb(len(extra)) + extra.encode()
     return bytes(out + bytes(range(32)))
@@ -72,6 +87,7 @@ def main():
     ]
     (out / "posix").write_bytes(manifest(olds, news))
     (out / "times").write_bytes(manifest(olds, news, times=True))
+    (out / "holes").write_bytes(manifest(olds, news, holes={"a.txt": [(0, 1024), (2048, 900)], "copy": [(4096, 904)]}))
     windows = [("a.txt", FILE, 0x2000 | 0x400, MAKE, (10, 0, 0)), ("d", FOLDER, 0x2000 | 0x800, MAKE, None)]
     (out / "windows").write_bytes(manifest([], windows))
 

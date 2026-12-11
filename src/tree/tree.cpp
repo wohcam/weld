@@ -166,11 +166,19 @@ struct Scanned {
 	std::uint64_t attributes = 0;
 	std::string target;
 	std::int64_t time = 0;
+	std::vector<Hole> holes;
 	Hash hash{};
 };
 
+// What a scan reads of each file besides its bytes.
+struct ScanOptions {
+	bool times = false;
+	bool holes = false;
+};
+
 // Adds every entry of folder, inside the tree at root, to entries, and those of its folders, never following a link.
-std::expected<void, Error> walk(const fs::path &root, const fs::path &folder, bool times, std::vector<Scanned> &entries)
+std::expected<void, Error> walk(const fs::path &root, const fs::path &folder, ScanOptions options,
+				std::vector<Scanned> &entries)
 {
 	std::error_code error;
 	std::vector<fs::path> places;
@@ -211,7 +219,14 @@ std::expected<void, Error> walk(const fs::path &root, const fs::path &folder, bo
 				return std::unexpected(std::move(size.error()));
 			}
 			entry.size = *size;
-			if (times) {
+			if (options.holes) {
+				std::expected<std::vector<Hole>, Error> holes = file_holes(place);
+				if (!holes) {
+					return std::unexpected(std::move(holes.error()));
+				}
+				entry.holes = std::move(*holes);
+			}
+			if (options.times) {
 				std::expected<std::int64_t, Error> time = modified_time(place);
 				if (!time) {
 					return std::unexpected(std::move(time.error()));
@@ -230,7 +245,7 @@ std::expected<void, Error> walk(const fs::path &root, const fs::path &folder, bo
 		const bool inside = entry.kind == EntryKind::kFolder;
 		entries.push_back(std::move(entry));
 		if (inside) {
-			if (std::expected<void, Error> walked = walk(root, place, times, entries); !walked) {
+			if (std::expected<void, Error> walked = walk(root, place, options, entries); !walked) {
 				return walked;
 			}
 		}
@@ -239,14 +254,14 @@ std::expected<void, Error> walk(const fs::path &root, const fs::path &folder, bo
 }
 
 // Every entry of the tree at root but weld's update folders, sorted by path.
-std::expected<std::vector<Scanned>, Error> scan(const fs::path &root, bool times)
+std::expected<std::vector<Scanned>, Error> scan(const fs::path &root, ScanOptions options)
 {
 	const EntryType root_type = type_of(root);
 	if (root_type != EntryType::kFolder && root_type != EntryType::kLink) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, root.string() + " is not a folder"));
 	}
 	std::vector<Scanned> entries;
-	if (std::expected<void, Error> walked = walk(root, root, times, entries); !walked) {
+	if (std::expected<void, Error> walked = walk(root, root, options, entries); !walked) {
 		return std::unexpected(std::move(walked.error()));
 	}
 	std::ranges::sort(entries, {}, &Scanned::path);
@@ -803,6 +818,9 @@ public:
 			if (std::expected<void, Error> written = write_file(staged, content); !written) {
 				return written;
 			}
+			if (std::expected<void, Error> punched = punch(staged, entry, content); !punched) {
+				return punched;
+			}
 			if (std::expected<void, Error> styled = style(staged, entry); !styled) {
 				return styled;
 			}
@@ -1170,6 +1188,27 @@ private:
 		return std::unexpected(failed(ErrorCode::kIo, entry.path, "its staged copy is missing"));
 	}
 
+	// Makes the holes the manifest states for a staged file, once its bytes there are seen to be zeros.
+	std::expected<void, Error> punch(const fs::path &staged, const NewEntry &entry,
+					 std::span<const std::byte> content)
+	{
+		if (entry.holes.empty()) {
+			return {};
+		}
+		for (const Hole &hole : entry.holes) {
+			const std::span<const std::byte> bytes = content.subspan(static_cast<std::size_t>(hole.offset),
+										 static_cast<std::size_t>(hole.length));
+			if (!std::ranges::all_of(bytes, [](std::byte b) { return b == std::byte{0}; })) {
+				return std::unexpected(failed(ErrorCode::kInvalidPatch, entry.path,
+							      "a hole the patch states holds data"));
+			}
+		}
+		if (!steps_.next()) {
+			return std::unexpected(crashed());
+		}
+		return punch_holes(staged, entry.holes);
+	}
+
 	std::expected<void, Error> style(const fs::path &place, const NewEntry &entry)
 	{
 		if (std::expected<void, Error> styled = set_attributes(place, entry.attributes); !styled) {
@@ -1457,11 +1496,11 @@ std::expected<void, Error> run_diff(const fs::path &old_tree, const fs::path &ne
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
 	}
 	Workers workers(thread_count(options.threads));
-	std::expected<std::vector<Scanned>, Error> olds = scan(old_tree, false);
+	std::expected<std::vector<Scanned>, Error> olds = scan(old_tree, {});
 	if (!olds) {
 		return std::unexpected(std::move(olds.error()));
 	}
-	std::expected<std::vector<Scanned>, Error> news = scan(new_tree, tree_options.times);
+	std::expected<std::vector<Scanned>, Error> news = scan(new_tree, {.times = tree_options.times, .holes = true});
 	if (!news) {
 		return std::unexpected(std::move(news.error()));
 	}
@@ -1508,6 +1547,7 @@ std::expected<void, Error> run_diff(const fs::path &old_tree, const fs::path &ne
 		} else {
 			entry.size = now.size;
 			entry.time = now.time;
+			entry.holes = now.holes;
 			if (same_kind && old->hash == now.hash) {
 				entry.source = Source::kKeep;
 			} else if (const auto found = old_by_hash.find(now.hash); found != old_by_hash.end()) {
@@ -1521,6 +1561,10 @@ std::expected<void, Error> run_diff(const fs::path &old_tree, const fs::path &ne
 				entry.source = Source::kMake;
 			}
 			new_by_hash.emplace(now.hash, i);
+			if (entry.source == Source::kKeep) {
+				entry.holes.clear();
+			}
+			manifest.holes = manifest.holes || !entry.holes.empty();
 		}
 		if (before && entry.source == Source::kKeep && (*olds)[*before].attributes != now.attributes) {
 			roles[*before] |= kRestyled;

@@ -10,6 +10,7 @@
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -752,6 +753,88 @@ HANDLE open_entry(const std::filesystem::path &path, DWORD access)
 constexpr std::int64_t kEpochTicks = 116'444'736'000'000'000;
 
 } // namespace
+
+std::expected<std::vector<Hole>, Error> file_holes(const std::filesystem::path &path) noexcept
+{
+	try {
+		std::vector<Hole> holes;
+		const DWORD attributes = GetFileAttributesW(long_path(path).c_str());
+		if (attributes == INVALID_FILE_ATTRIBUTES) {
+			return std::unexpected(system_error("cannot read", path, last_error()));
+		}
+		if ((attributes & FILE_ATTRIBUTE_SPARSE_FILE) == 0) {
+			return holes;
+		}
+		const Handle file(CreateFileW(long_path(path).c_str(), GENERIC_READ,
+					      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+					      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+		LARGE_INTEGER size{};
+		if (file.get() == INVALID_HANDLE_VALUE || GetFileSizeEx(file.get(), &size) == FALSE) {
+			return std::unexpected(system_error("cannot read", path, last_error()));
+		}
+		FILE_ALLOCATED_RANGE_BUFFER query{};
+		query.Length.QuadPart = size.QuadPart;
+		std::array<FILE_ALLOCATED_RANGE_BUFFER, 64> ranges{};
+		std::uint64_t at = 0;
+		for (;;) {
+			DWORD bytes = 0;
+			const BOOL done = DeviceIoControl(file.get(), FSCTL_QUERY_ALLOCATED_RANGES, &query,
+							  sizeof(query), ranges.data(), sizeof(ranges), &bytes,
+							  nullptr);
+			if (done == FALSE && GetLastError() != ERROR_MORE_DATA) {
+				return std::unexpected(system_error("cannot read the holes of", path, last_error()));
+			}
+			const std::size_t count = bytes / sizeof(FILE_ALLOCATED_RANGE_BUFFER);
+			for (std::size_t i = 0; i < count; ++i) {
+				const auto start = static_cast<std::uint64_t>(ranges[i].FileOffset.QuadPart);
+				if (start > at) {
+					holes.push_back({at, start - at});
+				}
+				at = start + static_cast<std::uint64_t>(ranges[i].Length.QuadPart);
+			}
+			if (done != FALSE || count == 0) {
+				break;
+			}
+			query.FileOffset.QuadPart = static_cast<LONGLONG>(at);
+			query.Length.QuadPart = size.QuadPart - static_cast<LONGLONG>(at);
+		}
+		const auto end = static_cast<std::uint64_t>(size.QuadPart);
+		if (at < end) {
+			holes.push_back({at, end - at});
+		}
+		return holes;
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<void, Error> punch_holes(const std::filesystem::path &path, std::span<const Hole> holes) noexcept
+{
+	try {
+		if (holes.empty()) {
+			return {};
+		}
+		const Handle file(CreateFileW(long_path(path).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+					      FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+		DWORD bytes = 0;
+		if (file.get() == INVALID_HANDLE_VALUE ||
+		    DeviceIoControl(file.get(), FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytes, nullptr) == FALSE) {
+			return std::unexpected(system_error("cannot make holes in", path, last_error()));
+		}
+		for (const Hole &hole : holes) {
+			FILE_ZERO_DATA_INFORMATION zero{};
+			zero.FileOffset.QuadPart = static_cast<LONGLONG>(hole.offset);
+			zero.BeyondFinalZero.QuadPart = static_cast<LONGLONG>(hole.offset + hole.length);
+			if (DeviceIoControl(file.get(), FSCTL_SET_ZERO_DATA, &zero, sizeof(zero), nullptr, 0, &bytes,
+					    nullptr) == FALSE) {
+				return std::unexpected(system_error("cannot make holes in", path, last_error()));
+			}
+		}
+		return {};
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
 
 std::expected<std::string, Error> link_target(const std::filesystem::path &path) noexcept
 {

@@ -15,6 +15,7 @@ import std;
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 #endif
 
 namespace weld::detail {
@@ -182,6 +183,17 @@ std::expected<std::uint64_t, Error> file_size_at(const std::filesystem::path &pa
 std::expected<std::string, Error> link_target(const std::filesystem::path &path) noexcept;
 // Makes a symbolic link at path to target, '/' between its components; on Windows, folder makes it a folder's link.
 std::expected<void, Error> make_link(const std::filesystem::path &path, std::string_view target, bool folder) noexcept;
+// A range of a file that holds no data on disk, which reads as zeros.
+struct Hole {
+	std::uint64_t offset = 0;
+	std::uint64_t length = 0;
+
+	friend bool operator==(const Hole &, const Hole &) = default;
+};
+// The holes of the file at path, in order; none where the file system keeps none.
+std::expected<std::vector<Hole>, Error> file_holes(const std::filesystem::path &path) noexcept;
+// Makes holes of the given ranges of the file at path, which hold zeros, where the file system can.
+std::expected<void, Error> punch_holes(const std::filesystem::path &path, std::span<const Hole> holes) noexcept;
 // A file's modification time in nanoseconds since 1970 UTC, and setting it.
 std::expected<std::int64_t, Error> modified_time(const std::filesystem::path &path) noexcept;
 std::expected<void, Error> set_modified_time(const std::filesystem::path &path, std::int64_t nanoseconds) noexcept;

@@ -1,6 +1,7 @@
 #include "tree/manifest.hpp"
 
 #include "core/error.hpp"
+#include "core/file_system.hpp"
 #include "core/varint.hpp"
 
 #include <weld/error.hpp>
@@ -28,6 +29,7 @@ namespace {
 constexpr std::size_t kMaxPath = 4096;
 constexpr std::size_t kMaxName = 255;
 constexpr std::uint64_t kTimes = 1;
+constexpr std::uint64_t kHoles = 2;
 constexpr std::uint64_t kMaxAttributes = (std::uint64_t{1} << 14) - 1;
 
 char lower(char c) noexcept
@@ -121,6 +123,28 @@ std::optional<std::string> get_path(Reader &in, std::string_view before)
 	std::string path(before.substr(0, static_cast<std::size_t>(*shared)));
 	path += *tail;
 	return path;
+}
+
+// Reads a file's holes: each the bytes after the end of the hole before (from 0 for the first) and its length, in
+// order, at least one byte long and inside the file.
+const char *get_holes(Reader &in, NewEntry &entry)
+{
+	const std::optional<std::uint64_t> count = in.uleb();
+	if (!count || *count > in.left()) {
+		return "a file's holes do not fit in the manifest";
+	}
+	entry.holes.resize(static_cast<std::size_t>(*count));
+	std::uint64_t end = 0;
+	for (Hole &hole : entry.holes) {
+		const std::optional<std::uint64_t> gap = in.uleb();
+		const std::optional<std::uint64_t> length = in.uleb();
+		if (!gap || !length || *length == 0 || *gap > entry.size - end || *length > entry.size - end - *gap) {
+			return "a file's hole is empty or lies outside it";
+		}
+		hole = {end + *gap, *length};
+		end = hole.offset + hole.length;
+	}
+	return nullptr;
 }
 
 std::string_view parent_of(std::string_view path) noexcept
@@ -258,7 +282,7 @@ const char *link_problem(std::string_view path, std::string_view target) noexcep
 std::vector<std::byte> encode_manifest(const Manifest &manifest)
 {
 	std::vector<std::byte> out;
-	put_uleb(out, manifest.times ? kTimes : 0);
+	put_uleb(out, (manifest.times ? kTimes : 0) | (manifest.holes ? kHoles : 0));
 	put_uleb(out, manifest.old_entries.size());
 	std::string_view before;
 	for (const OldEntry &entry : manifest.old_entries) {
@@ -287,6 +311,15 @@ std::vector<std::byte> encode_manifest(const Manifest &manifest)
 			if (manifest.times && entry.source != Source::kKeep) {
 				put_uleb(out, zigzag(entry.time));
 			}
+			if (manifest.holes && entry.source != Source::kKeep) {
+				put_uleb(out, entry.holes.size());
+				std::uint64_t end = 0;
+				for (const Hole &hole : entry.holes) {
+					put_uleb(out, hole.offset - end);
+					put_uleb(out, hole.length);
+					end = hole.offset + hole.length;
+				}
+			}
 		} else if (entry.kind == EntryKind::kLink && entry.source == Source::kMake) {
 			put_uleb(out, entry.target.size());
 			put_text(out, entry.target);
@@ -302,10 +335,11 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes)
 		Reader in(bytes);
 		Manifest manifest;
 		const std::optional<std::uint64_t> flags = in.uleb();
-		if (!flags || (*flags & ~kTimes) != 0) {
+		if (!flags || (*flags & ~(kTimes | kHoles)) != 0) {
 			return std::unexpected(invalid("the manifest's flags are not known"));
 		}
-		manifest.times = *flags == kTimes;
+		manifest.times = (*flags & kTimes) != 0;
+		manifest.holes = (*flags & kHoles) != 0;
 		const std::optional<std::uint64_t> old_count = in.uleb();
 		if (!old_count || *old_count > in.left()) {
 			return std::unexpected(invalid("the manifest's old entries do not fit in it"));
@@ -387,6 +421,11 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes)
 							invalid("a new file of the manifest is malformed"));
 					}
 					entry.time = unzigzag(*time);
+				}
+				if (manifest.holes && entry.source != Source::kKeep) {
+					if (const char *wrong = get_holes(in, entry); wrong != nullptr) {
+						return std::unexpected(invalid(wrong));
+					}
 				}
 				continue;
 			}

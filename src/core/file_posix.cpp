@@ -32,6 +32,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 #endif
 
 namespace weld::detail {
@@ -754,6 +755,80 @@ std::expected<EntryType, Error> entry_type(const std::filesystem::path &path) no
 		return EntryType::kFolder;
 	}
 	return S_ISREG(status.st_mode) ? EntryType::kFile : EntryType::kOther;
+}
+
+std::expected<std::vector<Hole>, Error> file_holes(const std::filesystem::path &path) noexcept
+{
+	try {
+		std::vector<Hole> holes;
+#ifdef __linux__
+		const int handle = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+		struct stat status{};
+		if (handle < 0 || fstat(handle, &status) != 0) {
+			const std::error_code error = last_error();
+			if (handle >= 0) {
+				close(handle);
+			}
+			return std::unexpected(system_error("cannot read", path, error));
+		}
+		const auto size = static_cast<std::uint64_t>(status.st_size);
+		for (std::uint64_t at = 0; at < size;) {
+			const off_t data = lseek(handle, static_cast<off_t>(at), SEEK_DATA);
+			if (data < 0) {
+				// ENXIO: no data from here on; EINVAL: the file system does not say where data is.
+				if (errno == ENXIO) {
+					holes.push_back({at, size - at});
+				}
+				break;
+			}
+			const auto start = static_cast<std::uint64_t>(data);
+			if (start > at) {
+				holes.push_back({at, start - at});
+			}
+			const off_t hole = lseek(handle, data, SEEK_HOLE);
+			if (hole < 0) {
+				break;
+			}
+			at = static_cast<std::uint64_t>(hole);
+		}
+		close(handle);
+#else
+		static_cast<void>(path);
+#endif
+		return holes;
+	} catch (const std::exception &) {
+		return std::unexpected(out_of_memory());
+	}
+}
+
+std::expected<void, Error> punch_holes(const std::filesystem::path &path, std::span<const Hole> holes) noexcept
+{
+#ifdef __linux__
+	if (holes.empty()) {
+		return {};
+	}
+	const int handle = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (handle < 0) {
+		return std::unexpected(system_error("cannot open", path, last_error()));
+	}
+	for (const Hole &hole : holes) {
+		if (fallocate(handle, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(hole.offset),
+			      static_cast<off_t>(hole.length)) != 0) {
+			const std::error_code error = last_error();
+			close(handle);
+			// A file system without holes keeps the zeros as they are.
+			if (error == std::errc::operation_not_supported) {
+				return {};
+			}
+			return std::unexpected(system_error("cannot make holes in", path, error));
+		}
+	}
+	close(handle);
+#else
+	static_cast<void>(path);
+	static_cast<void>(holes);
+#endif
+	return {};
 }
 
 std::expected<std::uint64_t, Error> file_size_at(const std::filesystem::path &path) noexcept

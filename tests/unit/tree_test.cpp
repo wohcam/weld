@@ -16,6 +16,7 @@
 #include <ios>
 #include <iterator>
 #include <map>
+#include <span>
 #include <random>
 #include <string>
 #include <tuple>
@@ -380,6 +381,29 @@ TEST_F(Trees, SetsTimesWhenAsked)
 	ASSERT_TRUE(weld::apply_tree(work(), timed));
 	EXPECT_EQ(weld::detail::modified_time(work() / "a.txt").value(),
 		  weld::detail::modified_time(new_tree() / "a.txt").value());
+}
+
+TEST_F(Trees, KeepsTheHolesOfSparseFiles)
+{
+	using weld::detail::Hole;
+	constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
+	const fs::path sparse = new_tree() / "sparse.bin";
+	Bytes bytes(static_cast<std::size_t>(4 * kMiB));
+	std::ranges::fill(std::span(bytes).subspan(static_cast<std::size_t>(kMiB), 4096), std::byte{7});
+	write_file(sparse, bytes);
+	const std::vector<Hole> holes{{0, kMiB}, {2 * kMiB, 2 * kMiB}};
+	ASSERT_TRUE(weld::detail::punch_holes(sparse, holes));
+	const std::expected<std::vector<Hole>, weld::Error> made = weld::detail::file_holes(sparse);
+	ASSERT_TRUE(made);
+	if (made->empty()) {
+		GTEST_SKIP() << "the file system keeps no holes";
+	}
+	const fs::path holed = folder_ / "holes.weld";
+	ASSERT_TRUE(weld::diff_tree(old_tree(), new_tree(), holed));
+	copy_tree(old_tree(), work());
+	ASSERT_TRUE(weld::apply_tree(work(), holed));
+	EXPECT_EQ(snapshot(work()), snapshot(new_tree()));
+	EXPECT_EQ(weld::detail::file_holes(work() / "sparse.bin").value(), *made);
 }
 
 TEST(TreePaths, StayInsideTheTree)

@@ -317,7 +317,8 @@ A tree patch turns one folder, the *old tree*, into another, the *new tree*: the
 tree     = flags tree_rules manifest_codec manifest_frame_size manifest_size manifest_hash manifest_frame inner
 manifest = manifest_flags old_count old_entry{old_count} new_count new_entry{new_count} copies_hash
 old_entry = path kind attributes roles size?
-new_entry = path kind attributes source (size from? time? | target_length target)?
+new_entry = path kind attributes source (size from? time? holes? | target_length target)?
+holes    = hole_count (gap length){hole_count}
 path     = shared rest_length rest
 ```
 
@@ -329,7 +330,7 @@ path     = shared rest_length rest
 | `manifest_size` | uleb | Bytes of the manifest |
 | `manifest_hash` | 32 bytes | The hash of the manifest, as a file's hash is defined |
 | `inner` | patch | A patch of one file, to the end of the tree patch: from the *old files*, the bytes of the old entries with role 1 one after another in manifest order, to the *new files*, the bytes of the new files of source 1 one after another in manifest order |
-| `manifest_flags` | uleb | Bit 0: new files of a source other than 0 state a `time`. All other bits are reserved |
+| `manifest_flags` | uleb | Bit 0: new files of a source other than 0 state a `time`; bit 1: they state their `holes`. All other bits are reserved |
 | `old_count`, `new_count` | uleb | Entries of each list; each list is sorted by path, byte by byte, with no path twice |
 | `shared`, `rest_length`, `rest` | uleb, uleb, bytes | The path is the first `shared` bytes of the path before it in the list (none for the first) followed by `rest`. Paths are UTF-8, `/` between components, relative to the tree, at most 4096 bytes and each component at most 255 |
 | `kind` | uleb | 0 a file, 1 a folder, 2 a symbolic link |
@@ -339,6 +340,7 @@ path     = shared rest_length rest
 | `source` | uleb | Of a new entry: 0, the old tree holds it at its place as it is; 1, a file is the next `size` bytes of the new files, a folder or a link is made; 2, a file is a copy of old entry `from`; 3, a file is a copy of new entry `from`, an earlier one. Folders and links are 0 or 1 |
 | `from` | uleb | The entry a copy copies: a file of the same size |
 | `time` | sleb | Nanoseconds since 1970-01-01 UTC: the file's modification time |
+| `hole_count`, `gap`, `length` | uleb | Ranges of the file that the file system keeps no data for, in order: each starts `gap` bytes after the end of the one before (after the start of the file for the first), is `length` bytes long, at least 1, and lies inside the file. Its bytes must be zeros |
 | `target_length`, `target` | uleb, bytes | A link's target, for a link of source 1 |
 | `copies_hash` | 32 bytes | The hash, as a file's hash is defined, of the 32-byte hashes of the old files that new files of source 2 copy, one after another in the order of those new files |
 
@@ -356,7 +358,8 @@ differ in ASCII case alone. A manifest that breaks any of this makes the patch i
 weld's updater builds every new file other than kept ones in `<tree>/.weld-update-<id>`, `<id>` being the first 8
 bytes of `manifest_hash` in lowercase hexadecimal, checking the hash of the old files, the new files and the copies.
 It then removes the old entries with role bit 1, children before their folders, keeping files and links in that
-folder's `backup` when asked; makes the new folders and links and moves the new files into place, folders before
+folder's `backup` when asked, after making the stated holes of each file it built where its file system can; makes
+the new folders and links and moves the new files into place, folders before
 what they hold; and sets changed attributes. It never follows a link or a Windows junction inside the tree. That
 folder's `manifest` and `journal` record how far it got, so that it can go on or be undone after a crash; none of
 this is part of the format. weld's differ makes a new file a copy when another file of either tree has its bytes,
