@@ -61,7 +61,7 @@ chunk_entry = control_length runs_length others_length literals_length chunk_has
 | `control_size` | uleb | No chunk has more `control` bytes than this |
 | `group_size` | uleb | No group's four streams hold more bytes than this together |
 | `exe_rules` | uleb | 1: the rules the new file is produced with (appendix "Executable rules 1") |
-| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file; 5: a 64-bit Mach-O ARM64 file; 6: a 64-bit Mach-O x86-64 file; 7: a PE32 x86 image; 8: an ELF32 x86 file; 9: an ELF32 ARM file, its code read as Thumb-2; 10: an ELF64 RISC-V 64 file; 11: a WebAssembly module; 12: a DEX file |
+| `exe_format` | uleb | 1: old is a PE32+ x86-64 image; 2: an ELF64 x86-64 file; 3: a PE32+ ARM64 image; 4: an ELF64 ARM64 file; 5: a 64-bit Mach-O ARM64 file; 6: a 64-bit Mach-O x86-64 file; 7: a PE32 x86 image; 8: an ELF32 x86 file; 9: an ELF32 ARM file, its code read as Thumb-2; 10: an ELF64 RISC-V 64 file; 11: a WebAssembly module; 12: a DEX file. A value is never reused or given another meaning; later readers may add values to rules 1 |
 | `map_size` | uleb | Bytes of `map` |
 | `map_blocks` | uleb | Blocks in `map`; at most `map_size / 2` |
 | `overlay_fields` | uleb | Reference fields of old whose bytes the rules change; at most `old_size` |
@@ -90,11 +90,10 @@ streams and then rebuilds its chunks.
 
 An applier reads `magic`, `version` and `flags` first, and `exe_rules` before the rest of `exe`.
 A different `magic` makes the patch invalid; a `version`, `flags`, `exe_rules` or codec value it
-does not know makes it unsupported, as do a `stream_rules` value (section "Transformed patches") and,
-in a tree patch, a `flags` value other than 128 or a `tree_rules` or `manifest_codec` value (section
-"Tree patches") it does not know. Flags bits together that the table above rules out, an
-`exe_format` it does not know and reserved `manifest_flags` bits make the patch invalid. Either way
-it stops there.
+does not know makes it unsupported, as do an `exe_format` value, a `stream_rules` value (section
+"Transformed patches") and, in a tree patch, a `flags` value other than 128 or a `tree_rules` or
+`manifest_codec` value (section "Tree patches") it does not know. Flags bits together that the table
+above rules out and reserved `manifest_flags` bits make the patch invalid. Either way it stops there.
 
 `inspect` and `weld info` report the wire version, old and new sizes and hashes as far as the patch
 states them, the number of chunks, the computed apply memory bound and whether bit 0 is set. For
@@ -386,9 +385,13 @@ preferring an old one, and its old files are those the update removes and does n
 ## Appendix: Executable rules 1
 
 Rules 1 turn the old file and the map into old'. The differ and the applier must follow them to
-the byte: any change to them is a new value of `exe_rules`. Values in old are little-endian. A
-range is *inside the file* when every byte of it lies in old. Addresses are PE RVAs, ELF virtual
-addresses, WebAssembly memory addresses or DEX file offsets.
+the byte: any change to them is a new value of `exe_rules`, but for a new value of `exe_format`,
+which leaves the rules of the others as they are. Values in old are little-endian. A range is
+*inside the file* when every byte of it lies in old. Addresses are PE RVAs, ELF virtual addresses,
+Mach-O virtual addresses, WebAssembly memory addresses or DEX file offsets. The targets of a format
+are addresses, and only a format with index spaces (.NET metadata in a PE file, WebAssembly and DEX)
+also has targets `s * 2^40 + i`, index `i` of its space `s` from 1; its addresses are all below 2^40,
+so that no address is an index. A new `exe_format` keeps to this.
 
 ### Parsing
 

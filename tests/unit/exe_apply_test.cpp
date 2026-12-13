@@ -319,7 +319,7 @@ TEST(ExeApply, AnEmptyMapRoundTrips)
 	EXPECT_EQ(apply_everywhere(old_data, *patch, new_data), std::nullopt);
 }
 
-TEST(ExeApply, UnknownRulesOrFlagsAreUnsupported)
+TEST(ExeApply, UnknownRulesFormatsOrFlagsAreUnsupported)
 {
 	const Pair pair = make_pair("pe/tables");
 	Header header = header_of(pair.patch);
@@ -330,6 +330,17 @@ TEST(ExeApply, UnknownRulesOrFlagsAreUnsupported)
 	header = header_of(pair.patch);
 	header.flags |= std::uint64_t{1} << 30;
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
+	// Values no format has yet, which a later reader may know; the map size after them is past what this one reads.
+	for (const std::uint64_t format : {std::uint64_t{0}, std::uint64_t{13}, std::uint64_t{1} << 40}) {
+		header = header_of(pair.patch);
+		header.exe.format = format;
+		header.exe.map_blocks = header.exe.map_size + 1;
+		EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported)
+			<< format;
+		EXPECT_EQ(apply_everywhere(pair.old_data, with_header(pair.patch, header), pair.new_data),
+			  ErrorCode::kUnsupported)
+			<< format;
+	}
 }
 
 // old read as one executable is old as the one element a patch lists.
@@ -379,6 +390,10 @@ TEST(ExeApply, AnElementCoveringOldAppliesAsOldReadAsOne)
 		EXPECT_EQ(weld::inspect(with_header(pair.patch, listed(original, {bad}))).error().code,
 			  ErrorCode::kInvalidPatch)
 			<< seed;
+		bad.format = 13;
+		EXPECT_EQ(weld::inspect(with_header(pair.patch, listed(original, {bad}))).error().code,
+			  ErrorCode::kUnsupported)
+			<< seed;
 		EXPECT_EQ(weld::inspect(with_header(pair.patch, listed(original, {}))).error().code,
 			  ErrorCode::kInvalidPatch)
 			<< seed;
@@ -402,9 +417,6 @@ TEST(ExeApply, HeaderValuesOutOfRangeAreInvalid)
 	const Pair pair = make_pair("elf/pie");
 	const Header original = header_of(pair.patch);
 	Header header = original;
-	header.exe.format = 0;
-	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kInvalidPatch);
-	header = original;
 	header.exe.map_blocks = (header.exe.map_size / 2) + 1;
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kInvalidPatch);
 	header = original;

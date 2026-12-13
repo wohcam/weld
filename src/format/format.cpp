@@ -390,11 +390,14 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 		return std::unexpected(
 			make_error(ErrorCode::kUnsupported, input.offset(), "unknown rules for executables"));
 	}
-	const auto check = [&](const ExeElement &element) -> std::expected<void, Error> {
-		if (format_traits(element.format) == nullptr) {
-			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
+	const auto known = [&](std::uint64_t format) -> std::expected<void, Error> {
+		if (format_traits(format) == nullptr) {
+			return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(),
 							  "the executable format is unknown"));
 		}
+		return {};
+	};
+	const auto check = [&](const ExeElement &element) -> std::expected<void, Error> {
 		if (element.map_blocks > element.map_size / kMinMapBlock) {
 			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
 							  "the map has more blocks than bytes allow"));
@@ -407,8 +410,14 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 		return {};
 	};
 	if ((header.flags & kExeElements) == 0) {
-		if (!field(exe.format) || !field(exe.map_size) || !field(exe.map_blocks) ||
-		    !field(exe.overlay_fields) || !field(exe.table_entries)) {
+		if (!field(exe.format)) {
+			return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
+		}
+		if (std::expected<void, Error> valid = known(exe.format); !valid) {
+			return std::unexpected(std::move(valid.error()));
+		}
+		if (!field(exe.map_size) || !field(exe.map_blocks) || !field(exe.overlay_fields) ||
+		    !field(exe.table_entries)) {
 			return std::unexpected(input_error(input, "the patch header is truncated or malformed"));
 		}
 	} else {
@@ -430,9 +439,7 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 		for (std::uint64_t i = 0; i < count; ++i) {
 			ExeElement element;
 			std::uint64_t gap = 0;
-			if (!field(gap) || !field(element.length) || !field(element.format) ||
-			    !field(element.map_size) || !field(element.map_blocks) || !field(element.overlay_fields) ||
-			    !field(element.table_entries)) {
+			if (!field(gap) || !field(element.length)) {
 				return std::unexpected(
 					input_error(input, "the patch header is truncated or malformed"));
 			}
@@ -443,6 +450,18 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 			}
 			element.offset = end + gap;
 			end = element.offset + element.length;
+			if (!field(element.format)) {
+				return std::unexpected(
+					input_error(input, "the patch header is truncated or malformed"));
+			}
+			if (std::expected<void, Error> valid = known(element.format); !valid) {
+				return std::unexpected(std::move(valid.error()));
+			}
+			if (!field(element.map_size) || !field(element.map_blocks) || !field(element.overlay_fields) ||
+			    !field(element.table_entries)) {
+				return std::unexpected(
+					input_error(input, "the patch header is truncated or malformed"));
+			}
 			if (std::expected<void, Error> valid = check(element); !valid) {
 				return std::unexpected(std::move(valid.error()));
 			}
