@@ -1775,9 +1775,15 @@ std::expected<void, Error> apply_transformed(OldReader old_file, const std::span
 		}
 		std::vector<std::byte>{}.swap(old_plain);
 		std::vector<std::byte> new_data(static_cast<std::size_t>(header.new_size));
-		if (!contract(new_plain, *plan, *recipes, new_data, &workers, options.stop)) {
-			if (options.stop.stop_requested()) {
+		if (const std::expected<void, ErrorCode> contracted =
+			    contract(new_plain, *plan, *recipes, new_data, &workers, options.stop);
+		    !contracted) {
+			if (contracted.error() == ErrorCode::kCancelled || options.stop.stop_requested()) {
 				return std::unexpected(make_error(ErrorCode::kCancelled, input.offset(), "cancelled"));
+			}
+			if (contracted.error() == ErrorCode::kUnsupported) {
+				return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(),
+								  "a recipe names an unknown baseline"));
 			}
 			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
 							  "a recipe does not rebuild its stream of the new file"));

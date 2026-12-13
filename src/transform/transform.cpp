@@ -279,11 +279,12 @@ bool expand(std::span<const std::byte> old_data, const TransformPlan &plan, std:
 	return std::ranges::all_of(ok, [](char v) { return v != 0; });
 }
 
-bool contract(std::span<const std::byte> new_plain, const TransformPlan &plan, std::span<const std::byte> recipes,
-	      std::span<std::byte> new_data, Workers *workers, const std::stop_token &stop)
+std::expected<void, ErrorCode> contract(std::span<const std::byte> new_plain, const TransformPlan &plan,
+					std::span<const std::byte> recipes, std::span<std::byte> new_data,
+					Workers *workers, const std::stop_token &stop)
 {
 	if (new_plain.size() != plan.new_plain_size || recipes.size() != plan.recipe_size) {
-		return false;
+		return std::unexpected(ErrorCode::kInvalidPatch);
 	}
 	const std::vector<Place> at = places<NewStream>(plan.news);
 	std::vector<std::uint64_t> recipe_at(plan.news.size() + 1, 0);
@@ -312,7 +313,8 @@ bool contract(std::span<const std::byte> new_plain, const TransformPlan &plan, s
 		rebuilds.emplace_back(windows[i],
 			recipes.subspan(static_cast<std::size_t>(recipe_at[i]), static_cast<std::size_t>(s.recipe)));
 		if (!rebuilds.back().valid()) {
-			return false;
+			return std::unexpected(rebuilds.back().reserved() ? ErrorCode::kUnsupported
+									  : ErrorCode::kInvalidPatch);
 		}
 		for (std::size_t piece = 0; piece < rebuilds.back().pieces(); ++piece) {
 			pieces.emplace_back(i, piece);
@@ -332,16 +334,16 @@ bool contract(std::span<const std::byte> new_plain, const TransformPlan &plan, s
 	}
 	// A piece that did not run leaves its stream unfinished.
 	if (stop.stop_requested()) {
-		return false;
+		return std::unexpected(ErrorCode::kCancelled);
 	}
 	for (std::size_t i = 0; i < plan.news.size(); ++i) {
 		const std::optional<std::vector<std::byte>> rebuilt = rebuilds[i].join();
 		if (!rebuilt || rebuilt->size() != plan.news[i].compressed) {
-			return false;
+			return std::unexpected(ErrorCode::kInvalidPatch);
 		}
 		std::ranges::copy(*rebuilt, new_data.begin() + static_cast<std::ptrdiff_t>(plan.news[i].offset));
 	}
-	return true;
+	return {};
 }
 
 std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Workers *workers)

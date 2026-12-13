@@ -70,10 +70,12 @@ std::uint64_t transform_memory(const Header &header, const TransformPlan &plan) 
 bool expand(std::span<const std::byte> old_data, const TransformPlan &plan, std::span<std::byte> old_plain,
 	    Workers *workers = nullptr, const std::stop_token &stop = {});
 
-// Writes new_plain with each new stream deflated in place by its recipe into new_data; false when a recipe does not
-// make exactly the stream's compressed size, or when stop is requested.
-bool contract(std::span<const std::byte> new_plain, const TransformPlan &plan, std::span<const std::byte> recipes,
-	      std::span<std::byte> new_data, Workers *workers = nullptr, const std::stop_token &stop = {});
+// Writes new_plain with each new stream deflated in place by its recipe into new_data. Fails with kUnsupported at
+// the first stream whose recipe names a baseline this reader does not know, else with kInvalidPatch when a recipe does
+// not make exactly the stream's compressed size, or with kCancelled when stop is requested.
+std::expected<void, ErrorCode> contract(std::span<const std::byte> new_plain, const TransformPlan &plan,
+					std::span<const std::byte> recipes, std::span<std::byte> new_data,
+					Workers *workers = nullptr, const std::stop_token &stop = {});
 
 // A raw DEFLATE stream that a zip member or a gzip member holds, taken apart.
 struct FoundStream {

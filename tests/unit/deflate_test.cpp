@@ -1,5 +1,8 @@
 #include "test_data.hpp"
 #include "transform/deflate.hpp"
+#include "transform/transform.hpp"
+
+#include <weld/error.hpp>
 
 #include <gtest/gtest.h>
 
@@ -8,6 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string>
@@ -146,6 +150,60 @@ TEST(Deflate, LongStreamsRebuildInPiecesInAnyOrder)
 	const std::optional<Bytes> rebuilt = rebuild.join();
 	ASSERT_TRUE(rebuilt.has_value());
 	EXPECT_EQ(rebuilt.value_or(Bytes{}), compressed);
+}
+
+// A recipe's first byte from 10 to 255 names a baseline that later readers may define, so its stream is unsupported
+// rather than invalid; contract() reports the first stream, in order, that it cannot rebuild.
+TEST(Deflate, ReservedBaselinesAreUnsupported)
+{
+	const Bytes data = sample(20'000, 5);
+	const Bytes compressed = zlib_deflate(data, 6);
+	const std::optional<deflate::Stream> parsed = deflate::parse(compressed, std::uint64_t{1} << 32);
+	ASSERT_TRUE(parsed.has_value());
+	const std::optional<Bytes> recipe = parsed ? deflate::make_recipe(*parsed, 6) : std::nullopt;
+	ASSERT_TRUE(recipe.has_value());
+	if (!parsed || !recipe) {
+		return;
+	}
+	const Bytes reserved_window = deflate::padded(parsed->plain);
+	const auto with_first = [&](unsigned first) {
+		Bytes changed = *recipe;
+		changed[0] = static_cast<std::byte>(first);
+		return changed;
+	};
+	for (const unsigned first : {10U, 128U, 255U}) {
+		const deflate::Rebuild rebuild(reserved_window, with_first(first));
+		EXPECT_FALSE(rebuild.valid()) << first;
+		EXPECT_TRUE(rebuild.reserved()) << first;
+	}
+	const deflate::Rebuild zero(reserved_window, with_first(0));
+	EXPECT_FALSE(zero.valid());
+	EXPECT_FALSE(zero.reserved());
+
+	weld::detail::TransformPlan plan;
+	plan.news = {{.offset = 0, .compressed = compressed.size(), .plain = data.size(), .recipe = recipe->size()},
+		     {.offset = compressed.size(),
+		      .compressed = compressed.size(),
+		      .plain = data.size(),
+		      .recipe = recipe->size()}};
+	plan.recipe_size = 2 * recipe->size();
+	plan.new_plain_size = 2 * data.size();
+	Bytes new_plain = data;
+	new_plain.insert(new_plain.end(), data.begin(), data.end());
+	Bytes new_data(2 * compressed.size());
+	const auto contract = [&](unsigned first, unsigned second) {
+		Bytes recipes = with_first(first);
+		const Bytes next = with_first(second);
+		recipes.insert(recipes.end(), next.begin(), next.end());
+		return weld::detail::contract(new_plain, plan, recipes, new_data);
+	};
+	EXPECT_TRUE(contract(6, 6).has_value());
+	Bytes twice = compressed;
+	twice.insert(twice.end(), compressed.begin(), compressed.end());
+	EXPECT_EQ(new_data, twice);
+	EXPECT_EQ(contract(6, 10), std::unexpected(weld::ErrorCode::kUnsupported));
+	EXPECT_EQ(contract(10, 0), std::unexpected(weld::ErrorCode::kUnsupported));
+	EXPECT_EQ(contract(0, 10), std::unexpected(weld::ErrorCode::kInvalidPatch));
 }
 
 TEST(Deflate, InflateFillsExactlyOrFails)

@@ -1,7 +1,8 @@
 # The weld patch format, version 1
 
 Weld 1.0 reads and writes version 1. Later Weld readers must continue to apply valid v1 patches,
-including executable-aware patches with prediction rules 1. Encoders can improve while keeping
+including executable-aware patches with prediction rules 1 and transformed patches with stream
+rules 1. Encoders can improve while keeping
 that contract. Weld 1.0 returns `kUnsupported` for every other wire version.
 
 To recover a version 0 update, apply it with the build that wrote it and its original old file.
@@ -219,7 +220,9 @@ old, old', new', new and the recipes, besides what the inner patch needs, and re
 memory limit before it allocates them; `inspect` reports their sum with the inner patch's memory, the inner patch's
 chunks and executables, and the count of new streams.
 
-A recipe of rules 1 is `level token_fixes block_fixes tail`: a byte from 1 to 9, then a uleb count of fixes and each
+A recipe of rules 1 is `level token_fixes block_fixes tail`: a byte, from 1 to 9 the level it starts from (a recipe
+whose first byte is from 10 to 255 names a baseline that later readers may define, which makes the patch unsupported,
+and one whose first byte is 0 is invalid), then a uleb count of fixes and each
 fix as `gap length distance?` (ulebs: `length` 0 for a literal, else 3 to 258 followed by the distance less 1, below
 2^15), then a uleb count of block fixes and each as `gap kind value? header?` (a uleb, a byte, then a uleb when the
 kind's low 2 bits are 1 or 2, then a uleb count of at most 400 and as many bytes when its bits 2 and 3 are 2), and a
