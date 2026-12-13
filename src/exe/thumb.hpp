@@ -11,7 +11,8 @@ import std;
 #include <optional>
 #endif
 
-// Thumb-2 branches of 4 bytes. w is the 4 bytes as a little-endian word: the first halfword in its low 16 bits.
+// Thumb instructions that name an address: branches of 4 bytes, and instructions of 2 bytes held in the low halfword
+// of a 4-byte word. w is the 4 bytes as a little-endian word: the first halfword in its low 16 bits.
 namespace weld::detail::thumb {
 
 constexpr std::uint32_t first(std::uint32_t w) noexcept
@@ -48,6 +49,54 @@ constexpr bool is_branch20(std::uint32_t w) noexcept
 	return (first(w) & 0xF800U) == 0xF000U && (second(w) & 0xD000U) == 0x8000U && ((first(w) >> 7U) & 7U) != 7U;
 }
 
+// Instructions of 2 bytes, in a halfword h: B (encoding T2); B<c> (T1) whose condition is not 14 or 15; CBZ and
+// CBNZ; LDR (literal, T1); ADR (T1).
+constexpr bool is_branch11(std::uint32_t h) noexcept
+{
+	return (h & 0xF800U) == 0xE000U;
+}
+
+constexpr bool is_branch8(std::uint32_t h) noexcept
+{
+	return (h & 0xF000U) == 0xD000U && ((h >> 9U) & 7U) != 7U;
+}
+
+constexpr bool is_compare_branch(std::uint32_t h) noexcept
+{
+	return (h & 0xF500U) == 0xB100U;
+}
+
+constexpr bool is_load_literal(std::uint32_t h) noexcept
+{
+	return (h & 0xF800U) == 0x4800U;
+}
+
+constexpr bool is_adr(std::uint32_t h) noexcept
+{
+	return (h & 0xF800U) == 0xA000U;
+}
+
+// The kind of a halfword that is an instruction of 2 bytes naming an address, if it is one.
+constexpr std::optional<Kind> narrow_kind(std::uint32_t h) noexcept
+{
+	if (is_branch11(h)) {
+		return Kind::kThumb11;
+	}
+	if (is_branch8(h)) {
+		return Kind::kThumb8;
+	}
+	if (is_compare_branch(h)) {
+		return Kind::kThumbCb;
+	}
+	if (is_load_literal(h)) {
+		return Kind::kThumbLdr;
+	}
+	if (is_adr(h)) {
+		return Kind::kThumbAdr;
+	}
+	return std::nullopt;
+}
+
 constexpr bool matches(Kind kind, std::uint32_t w) noexcept
 {
 	switch (kind) {
@@ -57,6 +106,16 @@ constexpr bool matches(Kind kind, std::uint32_t w) noexcept
 		return is_blx(w);
 	case Kind::kThumb20:
 		return is_branch20(w);
+	case Kind::kThumb11:
+		return is_branch11(first(w));
+	case Kind::kThumb8:
+		return is_branch8(first(w));
+	case Kind::kThumbCb:
+		return is_compare_branch(first(w));
+	case Kind::kThumbLdr:
+		return is_load_literal(first(w));
+	case Kind::kThumbAdr:
+		return is_adr(first(w));
 	default:
 		return false;
 	}
@@ -92,13 +151,24 @@ constexpr std::int64_t offset20(std::uint32_t w) noexcept
 // multiple of 4.
 constexpr std::uint64_t target_of(Kind kind, std::uint32_t w, std::uint64_t address) noexcept
 {
+	const std::uint32_t h = first(w);
+	const std::uint64_t aligned = (address + 4) & ~std::uint64_t{3};
 	switch (kind) {
 	case Kind::kThumb24:
 		return address + 4 + static_cast<std::uint64_t>(offset24(w));
 	case Kind::kThumbBlx:
-		return ((address + 4) & ~std::uint64_t{3}) + static_cast<std::uint64_t>(offset24(w));
+		return aligned + static_cast<std::uint64_t>(offset24(w));
 	case Kind::kThumb20:
 		return address + 4 + static_cast<std::uint64_t>(offset20(w));
+	case Kind::kThumb11:
+		return address + 4 + static_cast<std::uint64_t>(sign_extend((h & 0x7FFU) << 1U, 12));
+	case Kind::kThumb8:
+		return address + 4 + static_cast<std::uint64_t>(sign_extend((h & 0xFFU) << 1U, 9));
+	case Kind::kThumbCb:
+		return address + 4 + ((((h >> 9U) & 1U) << 6U) | (((h >> 3U) & 0x1FU) << 1U));
+	case Kind::kThumbLdr:
+	case Kind::kThumbAdr:
+		return aligned + ((h & 0xFFU) << 2U);
 	default:
 		return 0;
 	}
@@ -111,9 +181,52 @@ constexpr bool fits_signed(std::int64_t value, unsigned bits) noexcept
 }
 
 // w with its offset coding target for an instruction at address, if it can.
+// The low halfword of w with the offset of an instruction of 2 bytes coding target, if it can.
+constexpr std::optional<std::uint32_t> recode_narrow(Kind kind, std::uint32_t w, std::uint64_t address,
+						     std::uint64_t target) noexcept
+{
+	const bool literal = kind == Kind::kThumbLdr || kind == Kind::kThumbAdr;
+	const std::uint64_t from = literal ? (address + 4) & ~std::uint64_t{3} : address + 4;
+	const auto distance = static_cast<std::int64_t>(target - from);
+	const auto d = static_cast<std::uint32_t>(distance);
+	const std::uint32_t h = first(w);
+	std::uint32_t coded = 0;
+	switch (kind) {
+	case Kind::kThumb11:
+		if ((distance & 1) != 0 || !fits_signed(distance, 12)) {
+			return std::nullopt;
+		}
+		coded = (h & 0xF800U) | ((d >> 1U) & 0x7FFU);
+		break;
+	case Kind::kThumb8:
+		if ((distance & 1) != 0 || !fits_signed(distance, 9)) {
+			return std::nullopt;
+		}
+		coded = (h & 0xFF00U) | ((d >> 1U) & 0xFFU);
+		break;
+	case Kind::kThumbCb:
+		if ((distance & 1) != 0 || distance < 0 || distance > 126) {
+			return std::nullopt;
+		}
+		coded = (h & 0xFD07U) | (((d >> 6U) & 1U) << 9U) | (((d >> 1U) & 0x1FU) << 3U);
+		break;
+	default:
+		if ((distance & 3) != 0 || distance < 0 || distance > 1020) {
+			return std::nullopt;
+		}
+		coded = (h & 0xFF00U) | (d >> 2U);
+		break;
+	}
+	return (w & 0xFFFF0000U) | coded;
+}
+
+// w with its offset coding target for an instruction at address, if it can.
 constexpr std::optional<std::uint32_t> recode(Kind kind, std::uint32_t w, std::uint64_t address,
 					      std::uint64_t target) noexcept
 {
+	if (is_narrow(kind)) {
+		return recode_narrow(kind, w, address, target);
+	}
 	const std::uint64_t from = kind == Kind::kThumbBlx ? (address + 4) & ~std::uint64_t{3} : address + 4;
 	const auto distance = static_cast<std::int64_t>(target - from);
 	const unsigned bits = kind == Kind::kThumb20 ? 21 : 25;

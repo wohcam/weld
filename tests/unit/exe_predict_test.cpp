@@ -1,6 +1,8 @@
 #include "exe/exe_image.hpp"
 #include "exe/exe_predict.hpp"
 #include "exe/exe_references.hpp"
+#include "exe/riscv.hpp"
+#include "exe/thumb.hpp"
 #include "match/matcher.hpp"
 #include "test_data.hpp"
 
@@ -14,6 +16,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <optional>
 #include <random>
 #include <span>
 #include <vector>
@@ -203,6 +206,111 @@ TEST(ExePredict, AnEmptyMapChangesNoFieldWhereSectionsShareFileBytes)
 	EXPECT_TRUE(image->shared_bytes);
 	image->base_relocations = {};
 	EXPECT_TRUE(weld::detail::predict(*image, old, {}).empty());
+}
+
+// Two instructions of 2 bytes side by side whose targets both move are both recoded: the second one's word, written
+// after the first's, holds its own halfword. One in the last 2 bytes of its section and of the file, where its word
+// would end past them, is not a field and keeps its bytes.
+TEST(ExePredict, AdjacentNarrowFieldsBothMoveAndOneAtTheEndStays)
+{
+	constexpr std::uint64_t kAddress = 0x40000000;
+	constexpr std::size_t kSize = 64;
+	for (const bool riscv : {false, true}) {
+		weld::detail::Image image;
+		image.format = riscv ? weld::detail::ExeFormat::kElfRiscV64 : weld::detail::ExeFormat::kElfArm;
+		image.address_ranges.push_back({.offset = kAddress, .size = kSize});
+		image.target_lo = kAddress;
+		image.target_span = kSize;
+		image.sections.push_back({.offset = 0,
+					  .size = kSize,
+					  .address = kAddress,
+					  .memory_size = kSize,
+					  .code = true,
+					  .allocated = true});
+		const Kind first = riscv ? Kind::kRvJump11 : Kind::kThumb11;
+		const Kind second = riscv ? Kind::kRvBranch8 : Kind::kThumb11;
+		const auto encode = [&](Kind kind, std::uint32_t base, std::uint64_t at, std::uint64_t to) {
+			const std::optional<std::uint32_t> word =
+				riscv ? weld::detail::riscv::recode(kind, base, kAddress + at, kAddress + to)
+				      : weld::detail::thumb::recode(kind, base, kAddress + at, kAddress + to);
+			return word.value_or(0);
+		};
+		const std::uint32_t jump = riscv ? 0xA001U : 0xE000U;
+		Bytes old(kSize, std::byte{0});
+		const auto put16 = [&](std::size_t at, std::uint32_t h) {
+			old[at] = static_cast<std::byte>(h & 0xFFU);
+			old[at + 1] = static_cast<std::byte>(h >> 8U);
+		};
+		put16(0, encode(first, jump, 0, 0x20));
+		put16(2, encode(second, riscv ? 0xC001U : 0xE000U, 2, 0x30));
+		put16(kSize - 2, encode(first, jump, kSize - 2, 0));
+		const std::vector<Reference> refs = weld::detail::find_references(image, old);
+		ASSERT_EQ(refs.size(), 2U) << riscv;
+		EXPECT_EQ(refs[0].location, 0U);
+		EXPECT_EQ(refs[1].location, 2U);
+		const std::vector<Block> map = {{.old_address = kAddress, .new_address = kAddress},
+						{.old_address = kAddress + 0x20, .new_address = kAddress + 0x30}};
+		const std::vector<OverlayField> overlay = weld::detail::predict(image, old, map);
+		ASSERT_EQ(overlay.size(), 2U) << riscv;
+		Bytes rebuilt = old;
+		weld::detail::apply_overlay(overlay, 0, rebuilt);
+		const auto word = [&](std::size_t at) {
+			std::uint32_t w = 0;
+			for (std::size_t i = 0; i < 4; ++i) {
+				w |= std::to_integer<std::uint32_t>(rebuilt[at + i]) << (8 * i);
+			}
+			return w;
+		};
+		const auto target = [&](Kind kind, std::size_t at) {
+			return riscv ? weld::detail::riscv::target_of(kind, word(at), kAddress + at)
+				     : weld::detail::thumb::target_of(kind, word(at), kAddress + at);
+		};
+		EXPECT_EQ(target(first, 0), kAddress + 0x30) << riscv;
+		EXPECT_EQ(target(second, 2), kAddress + 0x40) << riscv;
+		EXPECT_TRUE(std::ranges::equal(std::span(rebuilt).subspan(4), std::span(old).subspan(4))) << riscv;
+	}
+}
+
+// A 2-byte branch is a field only when its 4-byte word ends inside its section and its 16 KiB sweep block. Neither
+// the one in the last 2 bytes of the first block nor the one in the last 2 bytes of a section that the file goes on
+// after is a field; the ones just before them and the first of the next block are.
+TEST(ExePredict, ANarrowBranchWhoseWordCrossesItsBlockOrSectionIsNoField)
+{
+	constexpr std::uint64_t kAddress = 0x40000000;
+	constexpr std::size_t kBlock = std::size_t{16} << 10;
+	constexpr std::size_t kSection = (2 * kBlock) + 8;
+	for (const bool riscv : {false, true}) {
+		weld::detail::Image image;
+		image.format = riscv ? weld::detail::ExeFormat::kElfRiscV64 : weld::detail::ExeFormat::kElfArm;
+		image.address_ranges.push_back({.offset = kAddress, .size = kSection});
+		image.target_lo = kAddress;
+		image.target_span = kSection;
+		image.sections.push_back({.offset = 0,
+					  .size = kSection,
+					  .address = kAddress,
+					  .memory_size = kSection,
+					  .code = true,
+					  .allocated = true});
+		const Kind kind = riscv ? Kind::kRvJump11 : Kind::kThumb11;
+		Bytes old(kSection + 64, std::byte{0});
+		for (const std::size_t at : {kBlock - 4, kBlock - 2, kBlock, kSection - 4, kSection - 2}) {
+			const std::uint64_t address = kAddress + at;
+			const std::optional<std::uint32_t> word =
+				riscv ? weld::detail::riscv::recode(kind, riscv ? 0xA001U : 0xE000U, address,
+								    address - 0x100)
+				      : weld::detail::thumb::recode(kind, 0xE000U, address, address - 0x100);
+			ASSERT_TRUE(word.has_value());
+			old[at] = static_cast<std::byte>(word.value_or(0) & 0xFFU);
+			old[at + 1] = static_cast<std::byte>((word.value_or(0) >> 8U) & 0xFFU);
+		}
+		const std::vector<Reference> refs = weld::detail::find_references(image, old);
+		std::vector<std::uint64_t> locations;
+		locations.reserve(refs.size());
+		for (const Reference &r : refs) {
+			locations.push_back(r.location);
+		}
+		EXPECT_EQ(locations, (std::vector<std::uint64_t>{kBlock - 4, kBlock, kSection - 4})) << riscv;
+	}
 }
 
 // When everything moves by the same amount, pc-relative fields keep their values and absolute ones move.

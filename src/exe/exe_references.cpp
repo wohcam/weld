@@ -871,7 +871,8 @@ public:
 	}
 
 	// The halfwords of a Thumb-2 block from from: a halfword whose top 5 bits are 11101, 11110 or 11111 starts an
-	// instruction of 4 bytes, which must end in the block. A BL, B.W, BLX or B<c>.W is a field. An ADD of the PC to a
+	// instruction of 4 bytes, which must end in the block. A BL, B.W, BLX or B<c>.W is a field, and so is a B, B<c>,
+	// CBZ, CBNZ, LDR (literal) or ADR of 2 bytes whose 4-byte word ends in the block. An ADD of the PC to a
 	// register that an LDR (literal) loaded at most kLiteralReach bytes before makes the literal, when it lies in the
 	// block, a field whose anchor is the ADD's address plus 4.
 	template<class Src>
@@ -897,6 +898,20 @@ public:
 					    address);
 			};
 			if (!thumb::is_wide(half)) {
+				const std::optional<Kind> narrow = thumb::narrow_kind(half);
+				if (narrow && until - o >= 4) {
+					const auto w = static_cast<std::uint32_t>(src.le(o, 4));
+					const std::uint64_t target = thumb::target_of(*narrow, w, address);
+					if (code_target(target) && own_address(s, o)) {
+						keep(out, taken,
+						     {.location = o,
+						      .target = target,
+						      .value = w,
+						      .kind = *narrow,
+						      .pc_relative = true,
+						      .bits = 16});
+					}
+				}
 				if ((half & 0xF800U) == 0x4800U) {
 					load((half >> 8U) & 7U, o, literal_at((half & 0xFFU) * 4));
 				} else if ((half & 0xFF78U) == 0x4478U) {
@@ -951,7 +966,8 @@ public:
 	}
 
 	// The parcels of a RISC-V block from from: a parcel whose low 2 bits are 3 starts an instruction of 4 bytes, which
-	// must end in the block. JAL and the conditional branches are fields. A register holds an AUIPC's upper address
+	// must end in the block. JAL and the conditional branches are fields, and so are C.J, C.BEQZ and C.BNEZ when their
+	// 4-byte word ends in the block. A register holds an AUIPC's upper address
 	// from the AUIPC that writes it until an instruction writes it again, a jump ends every one, or it is kPairReach
 	// bytes old; an I-type or S-type instruction of the kinds above based on such a register names the upper address
 	// plus its offset, and is a field, and so is the AUIPC, with the first such instruction's target.
@@ -986,6 +1002,21 @@ public:
 				}
 				if ((quadrant == 1 && op == 5) || (quadrant == 2 && op == 4 && (parcel & 0x7CU) == 0)) {
 					live = 0;
+				}
+				if (until - o >= 4 && (riscv::is_jump11(parcel) || riscv::is_branch8(parcel))) {
+					const Kind kind = riscv::is_jump11(parcel) ? Kind::kRvJump11 : Kind::kRvBranch8;
+					const auto w = static_cast<std::uint32_t>(src.le(o, 4));
+					const std::uint64_t target =
+						riscv::target_of(kind, w, s.address + (o - s.offset));
+					if (code_target(target) && own_address(s, o)) {
+						keep(out, taken,
+						     {.location = o,
+						      .target = target,
+						      .value = w,
+						      .kind = kind,
+						      .pc_relative = true,
+						      .bits = 16});
+					}
 				}
 				o += 2;
 				continue;
@@ -1784,7 +1815,7 @@ private:
 
 	static void keep(Batch &out, TakenSlice &taken, const Reference &r)
 	{
-		if (!taken.claim(r.location, r.width)) {
+		if (!taken.claim(r.location, field_bytes(r.kind, r.width, r.bits))) {
 			return;
 		}
 		out.add(r);

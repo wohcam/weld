@@ -313,7 +313,8 @@ or gzip members, the general patch is at least a thousandth of new and no memory
 writes a transformed patch whose new streams are those whose bytes old does not hold as a
 stream and whose recipe rebuilds them, and whose old streams are the others of old, leaving as they are streams that inflate to more than 2^30 bytes,
 and keeps it when it is smaller. Each map comes from votes: in each copy of the patch before it,
-a reference field of old and the bytes at the same place in new name an old and a new target; each
+a reference field of old other than a RISC-V `cj` and the bytes at the same place in new name an old
+and a new target; each
 old target moves to the new target named most often, targets in a row that move alike form a block,
 and a block named fewer than twice is left out. With `DiffOptions::profile` set to fast it finds
 copies through a hash index of old and writes the general patch only; set to max, it writes
@@ -576,7 +577,7 @@ value is sign-extended to 64 bits in pc-relative and `ehhdr` fields, and zero-ex
 others. A pc-relative field's anchor is counted from its own address: its offset mapped back to an
 address, without which the field is not found (an instruction's fields, below, are the exception).
 An instruction's field whose predicted bytes depend on its own address (x86 `rel32` and `rip32`, ARM64 `b26`,
-`b19`, `b14`, `adr` and `adrp`, Thumb-2 `t24`, `blx` and `t20`, and every RISC-V field) is not found when its
+`b19`, `b14`, `adr` and `adrp`, every Thumb-2 field but `literal`, and every RISC-V field) is not found when its
 offset maps back to an address other than the one the sweep gives it, which happens only where sections share file
 bytes. A field is found only when it lies inside the file and its target is one of the targets; for a PE
 code field, any address below SizeOfImage is. The rules find the fields in the order below, and
@@ -834,8 +835,9 @@ All formats but WebAssembly and DEX, and PE files with .NET metadata without nat
    bytes, `w` = `h` plus the next halfword times 65536, when its top 5 bits are 11101, 11110 or
    11111 and the 4 bytes lie in the block (otherwise the block's sweep ends), and of 2 bytes
    otherwise; the sweep moves past it. An instruction's address `a` is the section's address plus
-   its distance from the section's start. Fields of 4 bytes, kept only when the address they name
-   is a target:
+   its distance from the section's start. Fields, kept only when the address they name is a target:
+   instructions of 4 bytes, and instructions of 2 bytes `h` whose 4 bytes from their offset lie in
+   the block, each the low 2 bytes of that 4-byte word, whose other 2 bytes are not its own:
    - `t24` (BL and B.W, `w & F800` is `F000` and `w & 90000000` is `90000000`) and `blx` (BLX,
      `w & F800` is `F000` and `w & D0010000` is `C0000000`): `S:I1:I2:imm10:imm11:0` sign-extended
      from 25 bits, where `S` is bit 10 of `w`, `imm10` bits 0 to 9, `imm11` bits 16 to 26, and `I1`
@@ -851,14 +853,26 @@ All formats but WebAssembly and DEX, and PE files with .NET metadata without nat
      such a load last loaded at most 64 bytes before it makes the loaded 4 bytes, when they lie in
      the block, a field whose value, signed, is the target minus the anchor, `a + 4` of the ADD; the
      ADD then clears the register.
+   - Of 2 bytes, `t11` (B, `h & F800` is `E000`): `a + 4` plus bits 0 to 10 of `h` times 2,
+     sign-extended from 12 bits; `t8` (B<c>, `h & F000` is `D000` and bits 9 to 11 not all set):
+     `a + 4` plus bits 0 to 7 times 2, sign-extended from 9 bits; `tcb` (CBZ and CBNZ, `h & F500`
+     is `B100`): `a + 4` plus bits 3 to 7 times 2 plus bit 9 times 64; `tldr` (LDR (literal),
+     `h & F800` is `4800`) and `tadr` (ADR, `h & F800` is `A000`): `(a + 4) & ~3` plus bits 0 to 7
+     times 4. An LDR (literal) of 2 bytes is both a `tldr` field and the load of a `literal` above.
 7. RISC-V: `jal`, `bcc`, `auipc`, `lo12i` and `lo12s`: each code section with bytes in the file is
    read in blocks of 16 KiB from its start, each from its own start and finding fields only inside
    itself. A 2-byte parcel `p` whose low 2 bits are 3 starts an instruction of 4 bytes `w`, which
    must lie in the block (otherwise the block's sweep ends); any other is a compressed instruction
-   of 2 bytes. Fields are whole 4-byte instructions, kept only when the address they name, for an
-   instruction at address `a`, is a target:
+   of 2 bytes. Fields are whole 4-byte instructions, and compressed ones whose 4 bytes from their
+   offset lie in the block, each the low 2 bytes of that 4-byte word as in an ARM file, kept only
+   when the address they name, for an instruction at address `a`, is a target:
    - `jal` (`w & 7F` is `6F`): `a` plus the J-type immediate.
    - `bcc` (`w & 7F` is `63`, bits 12 to 14 not 2 or 3): `a` plus the B-type immediate.
+   - `cj` (C.J, `p & E003` is `A001`): `a` plus the CJ-format offset, bits 12, 11, 10 and 9, 8, 7,
+     6, 5 to 3 and 2 of `p` being bits 11, 4, 9 and 8, 10, 6, 7, 3 to 1 and 5 of it, sign-extended
+     from 12 bits; `cb` (C.BEQZ and C.BNEZ, `p & C003` is `C001`): `a` plus the CB-format offset,
+     bits 12, 11 and 10, 6 and 5, 4 and 3, and 2 of `p` being bits 8, 4 and 3, 7 and 6, 2 and 1, and
+     5 of it, sign-extended from 9 bits.
    - `auipc`, `lo12i` and `lo12s`: an AUIPC (`w & 7F` is `17`) with `rd` (bits 7 to 11) other than
      0 makes `rd` hold `a + sext(w & FFFFF000, 32)`. An ADDI or JALR (`w & 707F` is `13` or `67`),
      an integer load (`w & 7F` is `3`) or a floating-point load with bits 12 to 14 from 1 to 4 (`w &
@@ -921,8 +935,12 @@ to 21, when the bits shifted out are 0. A value that does not fit keeps the fiel
 A Thumb-2 field's predicted bytes recode its offset `T - B`, where `B` is `A + 4`, for `blx` with
 its low 2 bits cleared: in 25 bits for `t24` and `blx` (`J1` and `J2` from `I1`, `I2` and `S` as
 above, H, bit 16, 0 for `blx`), in 21 bits for `t20`, when it is a multiple of 2 (4 for `blx`) and
-fits them signed. A RISC-V field's predicted bytes recode `T - A` in its J-type or B-type immediate
-for `jal` and `bcc`, when it is a multiple of 2 and fits 21 or 13 bits signed; for `auipc`, `lo12i`
+fits them signed; for a field of 2 bytes, only its own 2 bytes change: `T - B` in its offset bits for
+`t11`, `t8` and `tcb`, when it is a multiple of 2 and fits 12 or 9 bits signed, or for `tcb` is from 0
+to 126, and for `tldr` and `tadr` `T - ((A + 4) & ~3)` when it is a multiple of 4 from 0 to 1020. A
+RISC-V field's predicted bytes recode `T - A` in its J-type or B-type immediate for `jal` and `bcc`,
+and in the offset bits of its own 2 bytes for `cj` and `cb`, when it is a multiple of 2 and fits 21,
+13, 12 or 9 bits signed; for `auipc`, `lo12i`
 and `lo12s`, `A` is `project` of the AUIPC's address, the field's own address less twice its
 pair distance for a low instruction, and `D = T - A`: an AUIPC takes `(D + 800) & FFFFF000` in its
 upper 20 bits when `D + 800` fits 32 bits signed, and a low instruction `D & FFF` as its immediate.

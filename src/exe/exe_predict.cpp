@@ -91,7 +91,7 @@ std::optional<std::uint64_t> new_riscv_target(const Image &new_image, std::span<
 	if (r.kind == Kind::kRvAuipc || !riscv::matches(r.kind, w)) {
 		return std::nullopt;
 	}
-	if (r.kind == Kind::kRvJal || r.kind == Kind::kRvBranch) {
+	if (r.kind == Kind::kRvJal || r.kind == Kind::kRvBranch || is_narrow(r.kind)) {
 		const std::optional<std::uint64_t> address = address_near(new_image, at, section);
 		return address ? std::optional(riscv::target_of(r.kind, w, *address)) : std::nullopt;
 	}
@@ -189,6 +189,11 @@ void collect_votes(const Image &new_image, std::span<const std::byte> new_file, 
 				continue;
 			}
 			if (is_instruction(r->kind)) {
+				// C.J is predicted but does not vote: in small programs its votes split the map into more blocks
+				// than its own predictions save.
+				if (r->kind == Kind::kRvJump11) {
+					continue;
+				}
 				const std::optional<std::uint64_t> target =
 					new_instruction_target(new_image, new_file, *r, c, at, section);
 				if (target && (pe ? *target < new_image.image_size : is_target(new_image, *target))) {

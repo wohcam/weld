@@ -12,7 +12,8 @@ import std;
 #endif
 
 // RISC-V instructions of 4 bytes whose immediate names an address: JAL, the conditional branches, AUIPC, and the
-// instructions that add the low 12 bits of an address to an AUIPC's register.
+// instructions that add the low 12 bits of an address to an AUIPC's register; and the compressed jumps and branches
+// of 2 bytes, held in the low halfword of a 4-byte word.
 namespace weld::detail::riscv {
 
 constexpr std::uint32_t opcode(std::uint32_t w) noexcept
@@ -75,9 +76,24 @@ constexpr bool is_low_s(std::uint32_t w) noexcept
 	return opcode(w) == 0x23U || (opcode(w) == 0x27U && is_scalar_float(w));
 }
 
+// Compressed instructions of 2 bytes, in a parcel p: C.J; C.BEQZ and C.BNEZ.
+constexpr bool is_jump11(std::uint32_t p) noexcept
+{
+	return (p & 0xE003U) == 0xA001U;
+}
+
+constexpr bool is_branch8(std::uint32_t p) noexcept
+{
+	return (p & 0xC003U) == 0xC001U;
+}
+
 constexpr bool matches(Kind kind, std::uint32_t w) noexcept
 {
 	switch (kind) {
+	case Kind::kRvJump11:
+		return is_jump11(w & 0xFFFFU);
+	case Kind::kRvBranch8:
+		return is_branch8(w & 0xFFFFU);
 	case Kind::kRvJal:
 		return is_jal(w);
 	case Kind::kRvBranch:
@@ -105,11 +121,32 @@ constexpr std::int64_t low_of(Kind kind, std::uint32_t w) noexcept
 				     : sign_extend(w >> 20U, 12);
 }
 
+// The offset of C.J, imm[11|4|9:8|10|6|7|3:1|5] in bits 12 to 2, and of C.BEQZ and C.BNEZ, imm[8|4:3] in bits 12
+// to 10 and imm[7:6|2:1|5] in bits 6 to 2.
+constexpr std::int64_t offset11(std::uint32_t p) noexcept
+{
+	const std::uint32_t bits = (((p >> 12U) & 1U) << 11U) | (((p >> 11U) & 1U) << 4U) | (((p >> 9U) & 3U) << 8U) |
+				   (((p >> 8U) & 1U) << 10U) | (((p >> 7U) & 1U) << 6U) | (((p >> 6U) & 1U) << 7U) |
+				   (((p >> 3U) & 7U) << 1U) | (((p >> 2U) & 1U) << 5U);
+	return sign_extend(bits, 12);
+}
+
+constexpr std::int64_t offset8(std::uint32_t p) noexcept
+{
+	const std::uint32_t bits = (((p >> 12U) & 1U) << 8U) | (((p >> 10U) & 3U) << 3U) | (((p >> 5U) & 3U) << 6U) |
+				   (((p >> 3U) & 3U) << 1U) | (((p >> 2U) & 1U) << 5U);
+	return sign_extend(bits, 9);
+}
+
 // The address an instruction of kind at address names: a target, for AUIPC its upper part, and for a low
 // instruction the offset it adds.
 constexpr std::uint64_t target_of(Kind kind, std::uint32_t w, std::uint64_t address) noexcept
 {
 	switch (kind) {
+	case Kind::kRvJump11:
+		return address + static_cast<std::uint64_t>(offset11(w & 0xFFFFU));
+	case Kind::kRvBranch8:
+		return address + static_cast<std::uint64_t>(offset8(w & 0xFFFFU));
 	case Kind::kRvJal: {
 		const std::uint32_t bits = ((w >> 31U) << 20U) | (((w >> 21U) & 0x3FFU) << 1U) |
 					   (((w >> 20U) & 1U) << 11U) | (w & 0xFF000U);
@@ -165,6 +202,19 @@ constexpr std::optional<std::uint32_t> recode(Kind kind, std::uint32_t w, std::u
 		return (w & 0x000FFFFFU) | ((d & 0xFFFU) << 20U);
 	case Kind::kRvLowS:
 		return (w & 0x01FFF07FU) | (((d >> 5U) & 0x7FU) << 25U) | ((d & 31U) << 7U);
+	case Kind::kRvJump11:
+		if ((distance & 1) != 0 || !fits_signed(distance, 12)) {
+			return std::nullopt;
+		}
+		return (w & 0xFFFFE003U) | (((d >> 11U) & 1U) << 12U) | (((d >> 4U) & 1U) << 11U) |
+		       (((d >> 8U) & 3U) << 9U) | (((d >> 10U) & 1U) << 8U) | (((d >> 6U) & 1U) << 7U) |
+		       (((d >> 7U) & 1U) << 6U) | (((d >> 1U) & 7U) << 3U) | (((d >> 5U) & 1U) << 2U);
+	case Kind::kRvBranch8:
+		if ((distance & 1) != 0 || !fits_signed(distance, 9)) {
+			return std::nullopt;
+		}
+		return (w & 0xFFFFE383U) | (((d >> 8U) & 1U) << 12U) | (((d >> 3U) & 3U) << 10U) |
+		       (((d >> 6U) & 3U) << 5U) | (((d >> 1U) & 3U) << 3U) | (((d >> 5U) & 1U) << 2U);
 	default:
 		return std::nullopt;
 	}

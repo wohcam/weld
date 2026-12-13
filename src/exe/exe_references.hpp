@@ -70,6 +70,13 @@ enum class Kind : std::uint8_t {
 	kThumb24,
 	kThumbBlx,
 	kThumb20,
+	// Thumb instructions of 2 bytes, each the low halfword of a 4-byte word whose other halfword is not part of the
+	// field: B (T2); B<c> (T1); CBZ and CBNZ; LDR (literal, T1); ADR (T1).
+	kThumb11,
+	kThumb8,
+	kThumbCb,
+	kThumbLdr,
+	kThumbAdr,
 	// RISC-V instructions of 4 bytes: JAL; the conditional branches; AUIPC; and the I-type (ADDI, JALR, loads) and
 	// S-type (stores) instructions that add the low 12 bits of the target to an AUIPC's register.
 	kRvJal,
@@ -77,13 +84,17 @@ enum class Kind : std::uint8_t {
 	kRvAuipc,
 	kRvLowI,
 	kRvLowS,
+	// RISC-V compressed instructions of 2 bytes, held as the Thumb ones of 2 bytes: C.J; C.BEQZ and C.BNEZ.
+	kRvJump11,
+	kRvBranch8,
 };
 
-inline constexpr std::array<std::string_view, 39> kKindNames = {
+inline constexpr std::array<std::string_view, 46> kKindNames = {
 	"rel32",    "rip32",  "abs32",   "abs64",    "pdata",  "unwind",  "rela",   "ehhdr", "ehframe", "data64",
 	"data32",   "symbol", "chained", "unwind24", "prel31", "literal", "gotoff", "gotpc", "leb",     "sleb",
 	"lebdelta", "index",  "coded",   "rva",      "b26",    "b19",     "b14",    "adr",   "adrp",    "add12",
-	"ldst12",   "t24",    "blx",     "t20",      "jal",    "bcc",     "auipc",  "lo12i", "lo12s"};
+	"ldst12",   "t24",    "blx",     "t20",      "t11",    "t8",      "tcb",    "tldr",  "tadr",    "jal",
+	"bcc",      "auipc",  "lo12i",   "lo12s",    "cj",     "cb"};
 
 // Whether a field is an instruction, whose value is the whole instruction: of ARM64, Thumb-2 or RISC-V.
 constexpr bool is_instruction(Kind kind) noexcept
@@ -98,7 +109,13 @@ constexpr bool is_arm64(Kind kind) noexcept
 
 constexpr bool is_thumb(Kind kind) noexcept
 {
-	return kind >= Kind::kThumb24 && kind <= Kind::kThumb20;
+	return kind >= Kind::kThumb24 && kind <= Kind::kThumbAdr;
+}
+
+// Whether a field is an instruction of 2 bytes, the low halfword of its 4-byte word.
+constexpr bool is_narrow(Kind kind) noexcept
+{
+	return (kind >= Kind::kThumb11 && kind <= Kind::kThumbAdr) || kind >= Kind::kRvJump11;
 }
 
 constexpr bool is_riscv(Kind kind) noexcept
@@ -114,7 +131,7 @@ constexpr bool is_leb(Kind kind) noexcept
 // The bytes of old a field holds: for a LEB128 number or an index its own, which may be fewer than its word's.
 constexpr unsigned field_bytes(Kind kind, unsigned width, unsigned bits) noexcept
 {
-	return is_leb(kind) || kind == Kind::kIndex || kind == Kind::kCoded ? bits / 8 : width;
+	return is_leb(kind) || kind == Kind::kIndex || kind == Kind::kCoded || is_narrow(kind) ? bits / 8 : width;
 }
 
 // A field whose value is sign * (target - anchor), little-endian, width bytes at location, modulo 2^64. The anchor

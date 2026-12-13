@@ -36,6 +36,16 @@ constexpr Case kCases[] = {
 	{"auipc_back", Kind::kRvAuipc, 0xFFFFE617, 0x2AE4, 0xAE4},
 	{"sw_low", Kind::kRvLowS, 0xBA95AC23, 0, 0xFFFFFFFFFFFFFBB8},
 	{"addi_low", Kind::kRvLowI, 0x0C860613, 0, 0xC8},
+	{"b_n", Kind::kThumb11, 0x0000E02C, 0x208DA, 0x20936},
+	{"beq_n", Kind::kThumb8, 0x0000D003, 0x2093E, 0x20948},
+	{"cbz", Kind::kThumbCb, 0x0000B140, 0x10000, 0x10014},
+	{"cbnz_far", Kind::kThumbCb, 0x0000BBF9, 0x10002, 0x10084},
+	{"ldr_literal", Kind::kThumbLdr, 0x0000491C, 0x10AD6, 0x10B48},
+	{"adr", Kind::kThumbAdr, 0x0000A210, 0x10002, 0x10044},
+	{"c_j", Kind::kRvJump11, 0x0000A035, 0x12434, 0x12460},
+	{"c_j_far", Kind::kRvJump11, 0x0000A0B9, 0x1243E, 0x1248C},
+	{"c_beqz", Kind::kRvBranch8, 0x0000C511, 0x12494, 0x124A0},
+	{"c_bnez_back", Kind::kRvBranch8, 0x0000FD65, 0x12494, 0x1248C},
 };
 
 std::uint64_t target_of(const Case &c)
@@ -90,8 +100,9 @@ TEST(Instructions, RecodeAnAuipcPairForAMovedTarget)
 // counter reach, and a target out of reach or not aligned does not recode.
 TEST(Instructions, RecodeTheirOwnTargetsAndRefuseWhatDoesNotFit)
 {
-	constexpr Kind kKinds[] = {Kind::kThumb24, Kind::kThumbBlx, Kind::kThumb20,
-				   Kind::kRvJal,   Kind::kRvBranch, Kind::kRvAuipc};
+	constexpr Kind kKinds[] = {Kind::kThumb24, Kind::kThumbBlx, Kind::kThumb20,  Kind::kThumb11, Kind::kThumb8,
+				   Kind::kThumbCb, Kind::kThumbLdr, Kind::kThumbAdr, Kind::kRvJal,   Kind::kRvBranch,
+				   Kind::kRvAuipc, Kind::kRvJump11, Kind::kRvBranch8};
 	std::uint64_t state = 0x57454C44;
 	for (const Kind kind : kKinds) {
 		int seen = 0;
@@ -117,6 +128,35 @@ TEST(Instructions, RecodeTheirOwnTargetsAndRefuseWhatDoesNotFit)
 	EXPECT_FALSE(recode(Kind::kRvJal, 0x3C5000EF, 0x10000, 0x10000 + (std::uint64_t{1} << 20)));
 	EXPECT_FALSE(recode(Kind::kRvBranch, 0x3CB558E3, 0x10000, 0x10000 + 4096));
 	EXPECT_FALSE(recode(Kind::kRvBranch, 0x3CB558E3, 0x10000, 0x10001));
+	EXPECT_FALSE(recode(Kind::kThumb11, 0xE02C, 0x10000, 0x10000 + 4 + 2048));
+	EXPECT_FALSE(recode(Kind::kThumb8, 0xD003, 0x10000, 0x10000 + 4 - 258));
+	EXPECT_FALSE(recode(Kind::kThumbCb, 0xB140, 0x10000, 0x10000 + 2));
+	EXPECT_FALSE(recode(Kind::kThumbCb, 0xB140, 0x10000, 0x10000 + 4 + 128));
+	EXPECT_FALSE(recode(Kind::kThumbLdr, 0x491C, 0x10000, 0x10000 + 4 + 1024));
+	EXPECT_FALSE(recode(Kind::kThumbAdr, 0xA210, 0x10000, 0x10000 + 6));
+	EXPECT_FALSE(recode(Kind::kRvJump11, 0xA035, 0x10000, 0x10000 + 2048));
+	EXPECT_FALSE(recode(Kind::kRvBranch8, 0xC511, 0x10000, 0x10000 - 258));
+}
+
+// An instruction of 2 bytes is the low halfword of its word: recoding it leaves the other halfword as it is.
+TEST(Instructions, RecodeOnlyTheLowHalfwordOfANarrowField)
+{
+	for (const Case &c : kCases) {
+		if (!weld::detail::is_narrow(c.kind)) {
+			continue;
+		}
+		const std::uint32_t word = c.word | 0xF7A50000U;
+		const std::uint64_t moved = c.target + (c.kind == Kind::kThumbCb ? 0 : 4);
+		const std::optional<std::uint32_t> recoded = recode(c.kind, word, c.address, moved);
+		ASSERT_TRUE(recoded.has_value()) << c.name;
+		EXPECT_EQ(recoded.value_or(0) >> 16U, 0xF7A5U) << c.name;
+		const Case recoded_case{.name = c.name,
+					.kind = c.kind,
+					.word = recoded.value_or(0),
+					.address = c.address,
+					.target = moved};
+		EXPECT_EQ(target_of(recoded_case), moved) << c.name;
+	}
 }
 
 } // namespace

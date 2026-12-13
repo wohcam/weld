@@ -55,7 +55,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 		if (r.width != 4 || r.location < std::max<std::uint64_t>(end, 1) || r.location + 4 > size) {
 			std::abort();
 		}
-		end = r.location + 4;
+		end = r.location + weld::detail::field_bytes(r.kind, r.width, r.bits);
 		const auto word = static_cast<std::uint32_t>(r.value);
 		const std::uint64_t address = kAddress + (r.location - 1);
 		if (r.kind == Kind::kArmLiteral) {

@@ -1,5 +1,8 @@
 #include "exe/exe_image.hpp"
 #include "exe/exe_predict.hpp"
+#include "exe/exe_references.hpp"
+#include "exe/riscv.hpp"
+#include "exe/thumb.hpp"
 #include "format/format.hpp"
 #include "engine/memory_io.hpp"
 #include "test_data.hpp"
@@ -688,6 +691,67 @@ TEST(ExeDiff, ASmallGeneralPatchIsKept)
 	const auto chosen = weld::diff(old_data, new_data, {.level = 3});
 	ASSERT_TRUE(chosen);
 	EXPECT_EQ(*chosen, *general);
+}
+
+// Two 2-byte branches side by side, written over the first 4-byte branch of a real program, whose targets after them
+// move while they stay: the map changes both, and diff and apply rebuild new.
+TEST(ExeDiff, AdjacentNarrowBranchesThatBothChangeRoundTrip)
+{
+	using weld::detail::Kind;
+	for (const bool riscv : {false, true}) {
+		std::ifstream file(std::filesystem::path(WELD_TEST_DATA_DIR) / "exe" /
+					   (riscv ? "riscv64-elf-exec-base.elf" : "arm-elf-exec-base.elf"),
+				   std::ios::binary);
+		const std::vector<char> chars{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+		Bytes old_data(chars.size());
+		std::ranges::transform(chars, old_data.begin(), [](char c) { return static_cast<std::byte>(c); });
+		const auto image = weld::detail::parse_image(old_data);
+		ASSERT_TRUE(image) << riscv;
+		const Kind wide = riscv ? Kind::kRvJal : Kind::kThumb24;
+		std::optional<std::uint64_t> at;
+		std::uint64_t address = 0;
+		for (const weld::detail::Reference &r : weld::detail::find_references(*image, old_data)) {
+			for (const weld::detail::Section &s : image->sections) {
+				if (!at && r.kind == wide && s.code && r.location >= s.offset &&
+				    r.location + 0x100 <= s.offset + s.size) {
+					at = r.location;
+					address = s.address + (r.location - s.offset);
+				}
+			}
+		}
+		ASSERT_TRUE(at.has_value()) << riscv;
+		const auto first = static_cast<std::size_t>(at.value_or(0));
+		const Kind kinds[] = {riscv ? Kind::kRvJump11 : Kind::kThumb11,
+				      riscv ? Kind::kRvBranch8 : Kind::kThumb8};
+		const std::uint32_t bases[] = {riscv ? 0xA001U : 0xE000U, riscv ? 0xC001U : 0xD000U};
+		const auto recode = [&](std::size_t i, std::uint32_t word, std::uint64_t from, std::uint64_t to) {
+			return riscv ? weld::detail::riscv::recode(kinds[i], word, from, to)
+				     : weld::detail::thumb::recode(kinds[i], word, from, to);
+		};
+		for (std::size_t i = 0; i < 2; ++i) {
+			const std::uint64_t from = address + (2 * i);
+			const std::optional<std::uint32_t> word = recode(i, bases[i], from, from + 0x40);
+			ASSERT_TRUE(word.has_value()) << riscv;
+			old_data[first + (2 * i)] = static_cast<std::byte>(word.value_or(0) & 0xFFU);
+			old_data[first + (2 * i) + 1] = static_cast<std::byte>((word.value_or(0) >> 8U) & 0xFFU);
+		}
+		const std::array<Block, 2> map = {{{.old_address = 0, .new_address = 0},
+						   {.old_address = address + 4, .new_address = address + 4 + 0x10}}};
+		Bytes new_data = old_data;
+		weld::detail::apply_overlay(weld::detail::predict(*image, old_data, map), 0, new_data);
+		for (std::size_t i = 0; i < 2; ++i) {
+			const std::size_t half = first + (2 * i);
+			const auto word = static_cast<std::uint32_t>(weld::detail::load_le(new_data, half, 4));
+			const std::uint64_t from = address + (2 * i);
+			EXPECT_EQ(riscv ? weld::detail::riscv::target_of(kinds[i], word, from)
+					: weld::detail::thumb::target_of(kinds[i], word, from),
+				  from + 0x50)
+				<< riscv << " " << i;
+		}
+		const auto patch = weld::detail::diff_executable(old_data, new_data, map, {.level = 3});
+		ASSERT_TRUE(patch) << riscv;
+		EXPECT_EQ(weld::apply(old_data, *patch), new_data) << riscv;
+	}
 }
 
 } // namespace
