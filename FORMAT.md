@@ -572,7 +572,10 @@ A *field* is 4 or 8 bytes of old whose value is `sign * (target - anchor)` modul
 value is sign-extended to 64 bits in pc-relative and `ehhdr` fields, and zero-extended in the
 others. A pc-relative field's anchor is counted from its own address: its offset mapped back to an
 address, without which the field is not found (an instruction's fields, below, are the exception).
-A field is found only when it lies inside the file and its target is one of the targets; for a PE
+An instruction's field whose predicted bytes depend on its own address (x86 `rel32` and `rip32`, ARM64 `b26`,
+`b19`, `b14`, `adr` and `adrp`, Thumb-2 `t24`, `blx` and `t20`, and every RISC-V field) is not found when its
+offset maps back to an address other than the one the sweep gives it, which happens only where sections share file
+bytes. A field is found only when it lies inside the file and its target is one of the targets; for a PE
 code field, any address below SizeOfImage is. The rules find the fields in the order below, and
 keep a field only when none of its bytes belongs to a field kept before it.
 

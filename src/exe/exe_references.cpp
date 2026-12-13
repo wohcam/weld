@@ -942,7 +942,7 @@ public:
 				continue;
 			}
 			const std::uint64_t target = thumb::target_of(kind, w, address);
-			if (code_target(target)) {
+			if (code_target(target) && own_address(s, o)) {
 				keep(out, taken,
 				     {.location = o, .target = target, .value = w, .kind = kind, .pc_relative = true});
 			}
@@ -997,7 +997,7 @@ public:
 			const std::uint64_t address = s.address + (o - s.offset);
 			const auto field = [&](Kind kind) {
 				const std::uint64_t target = riscv::target_of(kind, w, address);
-				if (code_target(target)) {
+				if (code_target(target) && own_address(s, o)) {
 					keep(out, taken,
 					     {.location = o,
 					      .target = target,
@@ -1026,7 +1026,7 @@ public:
 				if ((live & (std::uint32_t{1} << base)) != 0 && o - h.at <= kPairReach) {
 					const std::uint64_t target = h.upper + riscv::target_of(kind, w, 0);
 					if (code_target(target)) {
-						if (!h.kept) {
+						if (!h.kept && own_address(s, h.at)) {
 							keep(out, taken,
 							     {.location = h.at,
 							      .target = target,
@@ -1034,14 +1034,16 @@ public:
 							      .kind = Kind::kRvAuipc,
 							      .pc_relative = true});
 						}
-						keep(out, taken,
-						     {.location = o,
-						      .target = target,
-						      .value = w,
-						      .kind = kind,
-						      .pc_relative = true,
-						      .pair = static_cast<std::int16_t>(
-							      -static_cast<std::int64_t>((o - h.at) / 2))});
+						if (own_address(s, o)) {
+							keep(out, taken,
+							     {.location = o,
+							      .target = target,
+							      .value = w,
+							      .kind = kind,
+							      .pc_relative = true,
+							      .pair = static_cast<std::int16_t>(
+								      -static_cast<std::int64_t>((o - h.at) / 2))});
+						}
 						h.kept = true;
 					}
 				}
@@ -1862,6 +1864,18 @@ private:
 								     : is_target(image_, target);
 	}
 
+	// Whether a pc-relative field of an instruction in section s may be kept: its offset maps back to no address or
+	// to the one the sweep gives it, as it does unless sections share file bytes. Predicting old' anchors it at the
+	// address its offset maps back to, so a field kept elsewhere would change under an empty map.
+	bool own_address(const Section &s, std::uint64_t location) const noexcept
+	{
+		if (!image_.shared_bytes) {
+			return true;
+		}
+		const std::optional<std::uint64_t> at = to_address(image_, location);
+		return !at || *at == s.address + (location - s.offset);
+	}
+
 	bool function_starts(std::vector<std::uint64_t> &starts)
 	{
 		const std::uint64_t entries = image_.pdata.size / 12;
@@ -2164,7 +2178,7 @@ private:
 			const std::uint64_t value = view.le(pos + insn.field, 4);
 			const std::uint64_t target =
 				address + insn.length + static_cast<std::uint64_t>(sign_extend32(value));
-			if (code_target(target)) {
+			if (code_target(target) && own_address(s, pos + insn.field)) {
 				keep(out, taken,
 				     {.location = pos + insn.field,
 				      .target = target,
@@ -2254,7 +2268,7 @@ private:
 					return;
 				}
 				const std::uint64_t target = arm64::target_of(kind, w, address);
-				if (code_target(target)) {
+				if (code_target(target) && own_address(s, o)) {
 					keep(out, taken,
 					     {.location = o,
 					      .target = target,
@@ -2284,7 +2298,7 @@ private:
 					const std::uint64_t target = h.page + low;
 					if (code_target(target)) {
 						if (keeping) {
-							if (!h.kept) {
+							if (!h.kept && own_address(s, h.at)) {
 								keep(out, taken,
 								     {.location = h.at,
 								      .target = target,

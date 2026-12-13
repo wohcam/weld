@@ -102,6 +102,25 @@ void index_sections(Image &image)
 {
 	image.by_offset = index_sections(image, [](const Section &s) { return s.offset; });
 	image.by_address = index_sections(image, [](const Section &s) { return s.address; });
+	std::array<std::uint16_t, SectionIndex::kIndexed> held{};
+	std::size_t count = 0;
+	for (std::size_t i = 0; i < image.sections.size(); ++i) {
+		const Section &s = image.sections[i];
+		if (s.size == 0 || (!s.allocated && !s.code)) {
+			continue;
+		}
+		if (count == held.size()) {
+			image.shared_bytes = true;
+			return;
+		}
+		held.at(count++) = static_cast<std::uint16_t>(i);
+	}
+	const std::span<std::uint16_t> order = std::span(held).first(count);
+	std::ranges::sort(order, {}, [&](std::uint16_t i) { return image.sections[i].offset; });
+	image.shared_bytes = std::ranges::adjacent_find(order, [&](std::uint16_t a, std::uint16_t b) {
+				     return image.sections[b].offset - image.sections[a].offset <
+					    image.sections[a].size;
+			     }) != order.end();
 }
 
 constexpr unsigned kCliDirectory = 14;

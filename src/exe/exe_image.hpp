@@ -180,6 +180,9 @@ struct Image {
 	CliMetadata cli;
 	SectionIndex by_offset;
 	SectionIndex by_address;
+	// Whether two sections with file bytes, each allocated or code, may share a byte of the file: set too when there
+	// are more of them than a SectionIndex holds.
+	bool shared_bytes = false;
 };
 
 enum class ImageError : std::uint8_t {

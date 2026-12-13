@@ -193,6 +193,18 @@ TEST(ExePredict, AnEmptyMapChangesOnlyATableNotInTheRebuiltForm)
 	EXPECT_TRUE(weld::detail::predict(*image, linked, {}).empty());
 }
 
+// The seed's two code sections share file bytes, where the second one's sweep reads an instruction whose offset maps
+// back through the first section to another address. Its field is not kept, so an empty map changes no field.
+TEST(ExePredict, AnEmptyMapChangesNoFieldWhereSectionsShareFileBytes)
+{
+	const Bytes old = read_seed("cil/shared-section-bytes");
+	auto image = weld::detail::parse_image(old);
+	ASSERT_TRUE(image);
+	EXPECT_TRUE(image->shared_bytes);
+	image->base_relocations = {};
+	EXPECT_TRUE(weld::detail::predict(*image, old, {}).empty());
+}
+
 // When everything moves by the same amount, pc-relative fields keep their values and absolute ones move.
 TEST(ExePredict, AUniformShiftMovesTheAbsoluteFields)
 {
