@@ -221,7 +221,7 @@ rebuilding the new streams takes, and refuses a patch whose sizes exceed its mem
 `inspect` reports the most it holds at once (see [Memory](#memory)), the inner patch's chunks and executables, and the
 count of new streams.
 
-A recipe of rules 1 is `level token_fixes block_fixes tail`: a byte, from 1 to 9 the level it starts from (a recipe
+A recipe of rules 1 is `level token_fixes block_fixes tail checkpoints`: a byte, from 1 to 9 the level it starts from (a recipe
 whose first byte is from 10 to 255 names a baseline that later readers may define, which makes the patch unsupported,
 and one whose first byte is 0 is invalid), then a uleb count of fixes and each
 fix as `gap length distance?` (ulebs: `length` 0 for a literal, else 3 to 258 followed by the distance less 1, below
@@ -229,13 +229,15 @@ fix as `gap length distance?` (ulebs: `length` 0 for a literal, else 3 to 258 fo
 kind's low 2 bits are 1 or 2, then a uleb count of at most 400 and as many bytes when its bits 2 and 3 are 2), and a
 byte of tail bits. The stream is what zlib 1.3.1's deflate makes of the plaintext at `level`, with 15 window bits,
 memory level 8 and the default strategy, in one call that finishes it, but for the fixes. Counting the tokens deflate
-emits from 0, a token fix replaces the token emitted `gap` tokens after the one the fix before replaced (after the
-start for the first) with its own token; deflate then goes on after that token with no literal pending, its hash
-chains holding the positions it would have inserted had it chosen that token itself. Counting blocks from 0, a block
-fix applies to the block `gap` blocks after the one the fix before applied to, and the other blocks end and are coded
-as deflate decides. The low 2 bits of `kind` say where the block ends: 0 as deflate decides; 1 after `value` tokens;
+emits from 0, the first token fix replaces token `gap` and each later one token `p + 1 + gap`, where `p` is the token
+the fix before replaced, with its own token: `gap` counts the tokens deflate emits as it decides between two fixes.
+Deflate then goes on after that token with no literal pending, its hash chains holding the positions it would have
+inserted had it chosen that token itself. Counting blocks from 0 in the same way, the first block fix applies to
+block `gap` and each later one to block `p + 1 + gap`, where `p` is the block the fix before applied to; the other
+blocks end and are coded as deflate decides. The low 2 bits of `kind` say where the block ends: 0 as deflate decides; 1 after `value` tokens;
 2 after `value` bytes of plaintext, a token that would cross that end being cut there, to a literal when under 3
-bytes are left; 3 only at the end of the plaintext, as the last block. Its bits 2 and 3 say how it is coded, and its
+bytes are left, and deflate going on after the cut token as after a token fix (a token fix is not cut: one whose
+token would cross that end makes the patch invalid); 3 only at the end of the plaintext, as the last block. Its bits 2 and 3 say how it is coded, and its
 bits 4 to 7 are 0: 0 as deflate decides; 1 with the fixed codes; 2 with dynamic codes, the header given as its
 numbers in order (HLIT, HDIST, HCLEN, the HCLEN + 4 code length code lengths, then each code length symbol followed,
 for 16, 17 and 18, by the value of its extra bits); 3 stored. The bits after the last block, up to a byte boundary,
@@ -247,8 +249,9 @@ baseline states its own limits. An applier reads every recipe before it applies 
 byte before these limits; the first recipe, in stream order, that is malformed or names a later baseline decides
 whether the patch is invalid or unsupported.
 
-A uleb count of checkpoints follows `tail`, each `step back flags match_length match_back base emissions blocks`
-(ulebs but `flags`, a byte), only at levels 4 to 9. A checkpoint is a point where deflate is about to look at its
+A uleb count of checkpoints follows `tail` in every recipe, each `step back flags match_length match_back base
+emissions blocks` (ulebs but `flags`, a byte); at levels 1 to 3 the count is 0, and a count above 0 there makes the
+patch invalid. A checkpoint is a point where deflate is about to look at its
 next position just after a block began, and holds deflate's state there: that position (`step` after the
 checkpoint before, or after 0), less `back` (0 or 1) where the block began; `flags` bit 0 when a literal is
 pending, bit 1 when the hash chains also hold that position, and bits 2 to 4 the stream's bit count modulo 8;
@@ -257,8 +260,10 @@ and the tokens emitted and blocks begun before it (each counted from the checkpo
 it, or up to it with bit 1, is then in the hash chains, as deflate's slow levels insert them all, so the chains are
 those of the last 32768 of them inserted in order. An applier may rebuild the stream from its start or from any
 checkpoint up to the next, side by side, and join the pieces' bits; a stream that does not come out the same either
-way makes the patch invalid, as does a checkpoint whose `step` or `blocks` is 0, whose `back` is above 1, `flags`
-above 31 or `match_length` above 258, or whose `match_back`, or `base` times 32768, goes past its position.
+way makes the patch invalid, as does a count of checkpoints above `plain_size`, and a checkpoint whose `step` or
+`blocks` is 0, whose `back` is above 1, `flags` above 31, `match_length` above 258 or `emissions` or `blocks` above
+`plain_size`, whose `back`, `match_back`, or `base` times 32768, goes past its position, whose position is past the
+end of the plaintext, or that has `flags` bit 1 at the end of the plaintext.
 
 ## Checks
 

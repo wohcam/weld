@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -73,6 +74,40 @@ std::optional<Bytes> round_trip(const Bytes &compressed, std::size_t *recipe_siz
 		*recipe_size = recipe->size();
 	}
 	return deflate::rebuild(stream->plain, *recipe);
+}
+
+void put_uleb(Bytes &out, std::uint64_t value)
+{
+	for (; value >= 0x80; value >>= 7U) {
+		out.push_back(static_cast<std::byte>((value & 0x7FU) | 0x80U));
+	}
+	out.push_back(static_cast<std::byte>(value));
+}
+
+// A recipe at level whose token fixes each replace a token, `gap` tokens on from the one after the fix before, with a
+// literal; no block fixes, tail bits or checkpoints.
+Bytes literal_fixes(int level, const std::vector<std::uint64_t> &gaps)
+{
+	Bytes recipe{static_cast<std::byte>(level)};
+	put_uleb(recipe, gaps.size());
+	for (const std::uint64_t gap : gaps) {
+		put_uleb(recipe, gap);
+		put_uleb(recipe, 0);
+	}
+	put_uleb(recipe, 0);
+	recipe.push_back(std::byte{0});
+	put_uleb(recipe, 0);
+	return recipe;
+}
+
+// The tokens of a stream, or none when it does not parse.
+std::vector<deflate::Token> tokens_of(const std::optional<Bytes> &stream)
+{
+	if (!stream) {
+		return {};
+	}
+	const std::optional<deflate::Stream> parsed = deflate::parse(*stream, std::uint64_t{1} << 32);
+	return parsed ? parsed->tokens : std::vector<deflate::Token>{};
 }
 
 TEST(Deflate, ZlibStreamsOfEveryLevelComeBackWithNothingRecorded)
@@ -266,6 +301,125 @@ TEST(Deflate, BadRecipesAreRefused)
 		// Any outcome but a crash will do: the patch's hash check catches a stream that comes out wrong.
 		static_cast<void>(deflate::rebuild(plain, noise));
 	}
+}
+
+// A token fix's gap counts the tokens deflate emits between it and the fix before: the first fix replaces token gap,
+// and each later one token p + 1 + gap, where p is the token the fix before replaced.
+TEST(Deflate, ATokenFixGapCountsFromTheTokenAfterTheFixBefore)
+{
+	const Bytes data = sample(20'000, 9);
+	const std::vector<deflate::Token> zlib = tokens_of(zlib_deflate(data, 6));
+	const auto match_from = [](const std::vector<deflate::Token> &tokens, std::size_t from) {
+		std::size_t i = from;
+		while (i < tokens.size() && tokens[i].length == 0) {
+			++i;
+		}
+		return i;
+	};
+	const std::size_t first = match_from(zlib, 10);
+	ASSERT_LT(first, zlib.size());
+	const std::vector<deflate::Token> one = tokens_of(deflate::rebuild(data, literal_fixes(6, {first})));
+	ASSERT_GT(one.size(), first);
+	EXPECT_EQ(one[first], deflate::Token{});
+	EXPECT_TRUE(std::equal(zlib.begin(), zlib.begin() + static_cast<std::ptrdiff_t>(first), one.begin()));
+	const std::size_t second = match_from(one, first + 1);
+	ASSERT_LT(second, one.size());
+	const std::vector<deflate::Token> two =
+		tokens_of(deflate::rebuild(data, literal_fixes(6, {first, second - first - 1})));
+	ASSERT_GT(two.size(), second);
+	EXPECT_EQ(two[second], deflate::Token{});
+	EXPECT_TRUE(std::equal(one.begin(), one.begin() + static_cast<std::ptrdiff_t>(second), two.begin()));
+}
+
+// Every recipe ends with its count of checkpoints, which at levels 1 to 3 is 0.
+TEST(Deflate, TheCheckpointCountIsAlwaysThereAndZeroAtTheFastLevels)
+{
+	const Bytes data = sample(20'000, 10);
+	for (const int level : {1, 3, 4}) {
+		const Bytes recipe = literal_fixes(level, {});
+		EXPECT_EQ(deflate::rebuild(data, recipe), zlib_deflate(data, level)) << level;
+		EXPECT_FALSE(deflate::rebuild(data, std::span(recipe).first(recipe.size() - 1)).has_value()) << level;
+	}
+	Bytes one = literal_fixes(1, {});
+	one.back() = std::byte{1};
+	for (const unsigned field : {1U, 0U, 0U, 0U, 0U, 0U, 1U, 1U}) {
+		one.push_back(static_cast<std::byte>(field));
+	}
+	EXPECT_FALSE(deflate::rebuild(data, one).has_value());
+}
+
+// A block fix that ends a block after a count of plaintext bytes cuts the token that would cross that end, and deflate
+// goes on after the cut token as after a token fix; a token fix is never cut, so one that crosses the end is refused.
+TEST(Deflate, ABlockEndingAfterBytesCutsATokenAndFollowsItAsAFix)
+{
+	const Bytes data = sample(20'000, 11);
+	const std::vector<deflate::Token> zlib = tokens_of(zlib_deflate(data, 1));
+	std::uint64_t at = 0;
+	std::size_t crossing = 0;
+	while (crossing < zlib.size() && (at < 1000 || zlib[crossing].length < 6)) {
+		at += std::max<std::uint64_t>(zlib[crossing].length, 1);
+		++crossing;
+	}
+	ASSERT_LT(crossing, zlib.size());
+	const std::uint64_t end = at + 4;
+	const auto recipe = [](const std::vector<std::pair<std::uint64_t, deflate::Token>> &fixes, unsigned kind,
+			       std::uint64_t value) {
+		Bytes r{std::byte{1}};
+		put_uleb(r, fixes.size());
+		for (const auto &[gap, token] : fixes) {
+			put_uleb(r, gap);
+			put_uleb(r, token.length);
+			if (token.length != 0) {
+				put_uleb(r, token.distance - 1U);
+			}
+		}
+		put_uleb(r, 1);
+		put_uleb(r, 0);
+		r.push_back(static_cast<std::byte>(kind | (1U << 2U)));
+		put_uleb(r, value);
+		r.push_back(std::byte{0});
+		put_uleb(r, 0);
+		return r;
+	};
+	const std::optional<Bytes> by_bytes = deflate::rebuild(data, recipe({}, 2, end));
+	ASSERT_TRUE(by_bytes.has_value());
+	const std::vector<deflate::Token> cut = tokens_of(by_bytes);
+	ASSERT_GT(cut.size(), crossing);
+	const deflate::Token expected{.length = 4, .distance = zlib[crossing].distance};
+	EXPECT_EQ(cut[crossing], expected);
+	EXPECT_TRUE(std::equal(zlib.begin(), zlib.begin() + static_cast<std::ptrdiff_t>(crossing), cut.begin()));
+	EXPECT_EQ(deflate::rebuild(data, recipe({{crossing, expected}}, 1, crossing + 1)), by_bytes);
+	EXPECT_FALSE(deflate::rebuild(data, recipe({{crossing, zlib[crossing]}}, 2, end)).has_value());
+}
+
+// A checkpoint's emissions and blocks, each counted from the checkpoint before, are at most plain_size, as are the
+// count of checkpoints and the checkpoint's own position; bit 1 of its flags needs a position before the end.
+TEST(Deflate, CheckpointCountsStayWithinThePlaintext)
+{
+	constexpr std::uint64_t kPlain = 20'000;
+	const auto recipe = [](std::uint64_t step, unsigned flags, std::uint64_t emissions, std::uint64_t blocks) {
+		Bytes r{std::byte{6}};
+		put_uleb(r, 0);
+		put_uleb(r, 0);
+		r.push_back(std::byte{0});
+		put_uleb(r, 1);
+		for (const std::uint64_t field : {step, std::uint64_t{0}}) {
+			put_uleb(r, field);
+		}
+		r.push_back(static_cast<std::byte>(flags));
+		for (const std::uint64_t field :
+		     {std::uint64_t{0}, std::uint64_t{0}, std::uint64_t{0}, emissions, blocks}) {
+			put_uleb(r, field);
+		}
+		return r;
+	};
+	EXPECT_EQ(deflate::check_recipe(recipe(1000, 0, kPlain, kPlain), kPlain), deflate::RecipeKind::kValid);
+	EXPECT_EQ(deflate::check_recipe(recipe(1000, 0, kPlain + 1, kPlain), kPlain), deflate::RecipeKind::kMalformed);
+	EXPECT_EQ(deflate::check_recipe(recipe(1000, 0, kPlain, kPlain + 1), kPlain), deflate::RecipeKind::kMalformed);
+	EXPECT_EQ(deflate::check_recipe(recipe(kPlain, 0, 1, 1), kPlain), deflate::RecipeKind::kValid);
+	EXPECT_EQ(deflate::check_recipe(recipe(kPlain + 1, 0, 1, 1), kPlain), deflate::RecipeKind::kMalformed);
+	EXPECT_EQ(deflate::check_recipe(recipe(kPlain, 2, 1, 1), kPlain), deflate::RecipeKind::kMalformed);
+	EXPECT_EQ(deflate::check_recipe(recipe(kPlain - 1, 2, 1, 1), kPlain), deflate::RecipeKind::kValid);
 }
 
 // A fixed-code block of literals: one block, the last.
