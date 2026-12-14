@@ -18,18 +18,20 @@ import std;
 
 namespace weld {
 
-// The old file: its size, and reads that fill the whole buffer from an offset or return false. read returns exactly
-// bool, as a sink does.
+// The old file: its size as an unsigned integer, and reads that fill the whole buffer from an offset or return false.
+// read returns exactly bool, as a sink does.
 WELD_EXPORT template<class T>
 concept OldSource = requires(T &source, std::uint64_t offset, std::span<std::byte> buffer) {
-	{ source.size() } -> std::convertible_to<std::uint64_t>;
+	{ source.size() } -> std::unsigned_integral;
+	requires !std::same_as<decltype(source.size()), bool>;
 	{ source.read(offset, buffer) } -> std::same_as<bool>;
 };
 
-// The patch, read front to back: returns the number of bytes read into the buffer, 0 at the end, or no value when
-// reading failed.
+// The patch, read front to back: returns exactly a std::optional<std::size_t>, the number of bytes read into the
+// buffer, 0 at the end, or no value when reading failed.
 WELD_EXPORT template<class T>
-concept PatchSource = std::is_invocable_r_v<std::optional<std::size_t>, T &, std::span<std::byte>>;
+concept PatchSource = std::invocable<T &, std::span<std::byte>> &&
+		      std::same_as<std::invoke_result_t<T &, std::span<std::byte>>, std::optional<std::size_t>>;
 
 // The output, written in order: returns false when writing failed. It returns exactly bool, so that a count of bytes
 // or -1 does not read as success.
