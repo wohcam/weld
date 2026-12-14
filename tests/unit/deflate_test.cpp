@@ -13,9 +13,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -736,6 +741,150 @@ TEST(Deflate, WhatReadingARecipeFindsAndWhatRebuildingFinds)
 	Bytes recipes = tail;
 	recipes.insert(recipes.end(), reserved.begin(), reserved.end());
 	EXPECT_EQ(weld::detail::check_recipes(plan, recipes), std::unexpected(weld::ErrorCode::kUnsupported));
+}
+
+// What zlib 1.3.1's deflate makes of each input at levels 1 to 9, as CRC-32 and size; tests/data/make_zlib_levels.py
+// prints this table with a Python that links zlib 1.3.1, so it does not depend on the zlib the tests link.
+struct LevelOutput {
+	std::uint32_t crc;
+	std::size_t size;
+};
+struct ZlibCase {
+	std::string_view input;
+	std::array<LevelOutput, 9> levels;
+};
+constexpr ZlibCase kZlib131[] = {
+	{"text.old",
+	 {{{0x0FFE9793, 4692},
+	   {0x9984EC39, 4653},
+	   {0xFD90BC1A, 4412},
+	   {0xF9A3ED42, 4302},
+	   {0x24FC14CD, 4105},
+	   {0xB766BF7E, 3960},
+	   {0xC59ECCEA, 3952},
+	   {0xE7176E2F, 3953},
+	   {0xE7176E2F, 3953}}}},
+	{"table.old",
+	 {{{0x09A30CDE, 7793},
+	   {0x5616D195, 7797},
+	   {0x5616D195, 7797},
+	   {0xE405C28C, 7798},
+	   {0xE405C28C, 7798},
+	   {0xE405C28C, 7798},
+	   {0xE405C28C, 7798},
+	   {0xE405C28C, 7798},
+	   {0xE405C28C, 7798}}}},
+	{"noise.old",
+	 {{{0x785B8960, 16389},
+	   {0x785B8960, 16389},
+	   {0x785B8960, 16389},
+	   {0x785B8960, 16389},
+	   {0x785B8960, 16389},
+	   {0x785B8960, 16389},
+	   {0x785B8960, 16389},
+	   {0x785B8960, 16389},
+	   {0x785B8960, 16389}}}},
+	{"bundle.new",
+	 {{{0x7C151ECA, 17833},
+	   {0xAB96E05E, 17666},
+	   {0x5E0A69AF, 17630},
+	   {0xDFF2ADC0, 17089},
+	   {0xC48D3431, 16811},
+	   {0xB822221A, 16774},
+	   {0xC2959DD3, 16753},
+	   {0xF004DFE8, 16732},
+	   {0xB3EDEE10, 16729}}}},
+	{"zeros",
+	 {{{0x8EF52DA9, 454},
+	   {0x8EF52DA9, 454},
+	   {0x8EF52DA9, 454},
+	   {0x27390C0E, 114},
+	   {0x27390C0E, 114},
+	   {0x27390C0E, 114},
+	   {0x27390C0E, 114},
+	   {0x27390C0E, 114},
+	   {0x27390C0E, 114}}}},
+	{"period251",
+	 {{{0xACEA5513, 2570},
+	   {0xACEA5513, 2570},
+	   {0xACEA5513, 2570},
+	   {0x8878C811, 1482},
+	   {0x8878C811, 1482},
+	   {0x8878C811, 1482},
+	   {0x8878C811, 1482},
+	   {0x8878C811, 1482},
+	   {0x8878C811, 1482}}}},
+	{"big",
+	 {{{0xA2B18ADF, 679273},
+	   {0x6FD589F9, 676005},
+	   {0x5073453A, 671920},
+	   {0x3DD13DFE, 660764},
+	   {0xB080AB06, 653521},
+	   {0xA9508F75, 650112},
+	   {0x0C019D9B, 649630},
+	   {0x13039E24, 649348},
+	   {0x8DBFAD99, 649322}}}},
+};
+
+Bytes data_file(std::string_view name)
+{
+	std::ifstream file(std::filesystem::path(WELD_TEST_DATA_DIR) / name, std::ios::binary);
+	const std::vector<char> chars{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+	Bytes bytes(chars.size());
+	std::ranges::transform(chars, bytes.begin(), [](char c) { return static_cast<std::byte>(c); });
+	return bytes;
+}
+
+// The inputs make_zlib_levels.py names.
+Bytes level_input(std::string_view name)
+{
+	if (name == "zeros") {
+		return Bytes(100'000, std::byte{0});
+	}
+	if (name == "period251") {
+		Bytes out(300'000);
+		for (std::size_t i = 0; i < out.size(); ++i) {
+			out[i] = static_cast<std::byte>(i % 251);
+		}
+		return out;
+	}
+	if (name == "big") {
+		Bytes joined;
+		for (const std::string_view file : {"text.old", "table.old", "noise.old", "bundle.new"}) {
+			const Bytes data = data_file(file);
+			joined.insert(joined.end(), data.begin(), data.end());
+		}
+		Bytes big;
+		while (big.size() < 1'200'000) {
+			big.insert(big.end(), joined.begin(), joined.end());
+			const auto size = static_cast<std::uint32_t>(big.size());
+			for (unsigned b = 0; b < 4; ++b) {
+				big.push_back(static_cast<std::byte>((size >> (8 * b)) & 0xFFU));
+			}
+		}
+		return big;
+	}
+	return data_file(name);
+}
+
+// With no fixes the re-encoder must match zlib 1.3.1 byte for byte at each compression level.
+TEST(Deflate, ZlibLevelsComeOutAsZlib131MakesThem)
+{
+	for (const ZlibCase &c : kZlib131) {
+		const Bytes input = level_input(c.input);
+		ASSERT_FALSE(input.empty()) << c.input;
+		for (int level = 1; level <= 9; ++level) {
+			const std::optional<Bytes> made = deflate::rebuild(input, literal_fixes(level, {}));
+			ASSERT_TRUE(made.has_value()) << c.input << " " << level;
+			const Bytes &stream = made.value_or(Bytes{});
+			const LevelOutput expected = c.levels.at(static_cast<std::size_t>(level - 1));
+			EXPECT_EQ(stream.size(), expected.size) << c.input << " " << level;
+			EXPECT_EQ(crc32(0, reinterpret_cast<const Bytef *>(stream.data()),
+					static_cast<uInt>(stream.size())),
+				  expected.crc)
+				<< c.input << " " << level;
+		}
+	}
 }
 
 // A fixed-code block of literals: one block, the last.
