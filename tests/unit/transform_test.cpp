@@ -1,6 +1,7 @@
 #include "engine/memory_io.hpp"
 #include "format/format.hpp"
 #include "test_data.hpp"
+#include "transform/deflate.hpp"
 #include "transform/transform.hpp"
 
 #include <weld/weld.hpp>
@@ -18,6 +19,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -249,8 +251,10 @@ TEST(Transform, AnOldStreamThatDoesNotInflateIsRefused)
 	const std::expected<Bytes, weld::Error> patch = weld::diff(pair.old_data, pair.new_data, {});
 	ASSERT_TRUE(patch.has_value());
 	ASSERT_GT(weld::inspect(*patch)->compressed_streams, 0U);
+	// The first member's stream follows its 30-byte local header and its name, notes.txt; a block type of 3 is
+	// reserved, so it no longer inflates.
 	Bytes broken = pair.old_data;
-	broken[100] ^= std::byte{0x55};
+	broken[30 + 9] |= std::byte{0x06};
 	const std::expected<Bytes, weld::Error> rebuilt = weld::apply(broken, *patch, {.verify_old = false});
 	ASSERT_FALSE(rebuilt.has_value());
 	EXPECT_EQ(rebuilt.error().code, weld::ErrorCode::kOldMismatch);
@@ -300,6 +304,74 @@ TEST(Transform, PlansOutOfRangeAreRefusedBeforeTheyAllocate)
 	for (std::size_t cut = 0; cut < patch->size(); cut += 97) {
 		EXPECT_FALSE(weld::apply(pair.old_data, std::span(*patch).first(cut)).has_value()) << cut;
 	}
+}
+
+weld::detail::TransformPlan plan_of(const Bytes &patch)
+{
+	std::array<std::byte, weld::detail::kHeaderBufferSize> buffer{};
+	weld::detail::SpanSource source{patch};
+	weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
+	const std::expected<weld::detail::Header, weld::Error> header = weld::detail::decode_header(input);
+	EXPECT_TRUE(header.has_value());
+	std::expected<weld::detail::TransformPlan, weld::Error> plan = weld::detail::decode_plan(input, *header);
+	EXPECT_TRUE(plan.has_value());
+	return plan.value_or(weld::detail::TransformPlan{});
+}
+
+// The patch with its recipes' frame replaced by recipes in a raw frame.
+Bytes with_recipes(const Bytes &patch, const Bytes &recipes)
+{
+	std::array<std::byte, weld::detail::kHeaderBufferSize> buffer{};
+	weld::detail::SpanSource source{patch};
+	weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
+	const std::expected<weld::detail::Header, weld::Error> header = weld::detail::decode_header(input);
+	EXPECT_TRUE(header.has_value());
+	std::expected<weld::detail::TransformPlan, weld::Error> plan = weld::detail::decode_plan(input, *header);
+	EXPECT_TRUE(plan.has_value());
+	const auto inner = static_cast<std::ptrdiff_t>(input.offset() + plan->recipe_frame.size);
+	plan->recipe_frame = {.codec = weld::Codec::kRaw, .size = recipes.size()};
+	Bytes out = weld::detail::encode_header(*header);
+	weld::detail::encode_plan(*plan, out);
+	out.insert(out.end(), recipes.begin(), recipes.end());
+	out.insert(out.end(), patch.begin() + inner, patch.end());
+	return out;
+}
+
+// Apply and verify read every recipe before the inner patch runs, and a recipe's first byte before any limit of
+// baselines 1 to 9: one that names a later baseline makes the patch unsupported, also against another old file, and a
+// malformed one before it makes the patch invalid.
+TEST(Transform, RecipesAreReadBeforeTheInnerPatch)
+{
+	const Pair pair = zip_pair();
+	const std::expected<Bytes, weld::Error> patch = weld::diff(pair.old_data, pair.new_data, {});
+	ASSERT_TRUE(patch.has_value());
+	const std::vector<weld::detail::FoundStream> found =
+		weld::detail::find_streams(pair.new_data, std::uint64_t{1} << 30);
+	Bytes recipes;
+	std::vector<std::size_t> starts;
+	const weld::detail::TransformPlan plan = plan_of(*patch);
+	for (const weld::detail::NewStream &s : plan.news) {
+		const auto stream = std::ranges::find(found, s.offset, &weld::detail::FoundStream::offset);
+		ASSERT_NE(stream, found.end());
+		const Bytes recipe = weld::detail::deflate::best_recipe(stream->stream).value_or(Bytes{});
+		ASSERT_EQ(recipe.size(), s.recipe);
+		starts.push_back(recipes.size());
+		recipes.insert(recipes.end(), recipe.begin(), recipe.end());
+	}
+	ASSERT_EQ(starts.size(), 2U);
+	EXPECT_EQ(weld::apply(pair.old_data, with_recipes(*patch, recipes)), pair.new_data);
+
+	Bytes other = pair.old_data;
+	other[100] ^= std::byte{0x55};
+	Bytes reserved = recipes;
+	reserved[starts[1]] = std::byte{10};
+	const Bytes unsupported = with_recipes(*patch, reserved);
+	EXPECT_EQ(weld::verify(unsupported).error().code, weld::ErrorCode::kUnsupported);
+	EXPECT_EQ(weld::apply(other, unsupported).error().code, weld::ErrorCode::kUnsupported);
+	reserved[starts[0]] = std::byte{0};
+	const Bytes invalid = with_recipes(*patch, reserved);
+	EXPECT_EQ(weld::verify(invalid).error().code, weld::ErrorCode::kInvalidPatch);
+	EXPECT_EQ(weld::apply(other, invalid).error().code, weld::ErrorCode::kInvalidPatch);
 }
 
 } // namespace

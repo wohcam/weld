@@ -8,12 +8,14 @@
 #include "transform/deflate.hpp"
 
 #include <weld/error.hpp>
+#include <weld/io.hpp>
 #include <weld/patch.hpp>
 
 #if WELD_IMPORT_STD
 import std;
 #else
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -224,17 +226,98 @@ std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header 
 	return plan;
 }
 
-std::uint64_t transform_memory(const Header &header, const TransformPlan &plan) noexcept
+std::uint64_t TransformMemory::total(std::uint64_t inner_patch) const noexcept
+{
+	const std::uint64_t during_inner = inner > kMax - inner_patch ? kMax : inner + inner_patch;
+	const std::uint64_t most = std::max(during_inner, rebuild);
+	return shared > kMax - most ? kMax : shared + most;
+}
+
+std::uint64_t window_size(const TransformPlan &plan) noexcept
+{
+	std::uint64_t total = 0;
+	for (const NewStream &s : plan.news) {
+		const std::uint64_t window = s.plain > kMax - deflate::kPadding ? kMax : s.plain + deflate::kPadding;
+		total = total > kMax - window ? kMax : total + window;
+	}
+	return total;
+}
+
+TransformMemory transform_memory(const Header &header, const TransformPlan &plan) noexcept
 {
 	const auto add = [](std::uint64_t a, std::uint64_t b) {
 		return a > kMax - b ? kMax : a + b;
 	};
-	std::uint64_t total = add(header.old_size, plan.old_plain_size);
-	total = add(total, add(plan.new_plain_size, header.new_size));
-	total = add(total, add(plan.recipe_size, plan.recipe_frame.size));
-	total = add(total, decoder_memory(plan.recipe_frame.codec, plan.window_log));
-	const std::uint64_t streams = add(plan.olds.size(), plan.news.size());
-	return add(total, streams > kMax / 64 ? kMax : streams * 64);
+	const auto times = [](std::uint64_t a, std::uint64_t b) {
+		return b != 0 && a > kMax / b ? kMax : a * b;
+	};
+	TransformMemory memory;
+	memory.shared = add(header.old_size, header.new_size);
+	memory.shared = add(memory.shared, window_size(plan));
+	memory.shared = add(memory.shared, add(plan.recipe_size, plan.recipe_frame.size));
+	memory.shared = add(memory.shared, decoder_memory(plan.recipe_frame.codec, plan.window_log));
+	memory.shared = add(memory.shared, times(add(plan.olds.size(), plan.news.size()), 64));
+	memory.inner = plan.old_plain_size;
+	// Rebuilding holds the pieces' output (new's streams' bytes, plus 1/1024 for the chunks they are kept in), at most
+	// 32 bytes per byte of recipe parsed and 512 per stream, and per thread: hash chains of 256 KiB, an output chunk
+	// and the copy it is cut to, 4 KiB besides, and 4 bytes per token of a block. A stream's pieces are at most 1 and
+	// its checkpoints, each of at least 8 bytes of recipe.
+	std::uint64_t compressed = 0;
+	std::uint64_t largest = 0;
+	for (const NewStream &s : plan.news) {
+		compressed = add(compressed, s.compressed);
+		largest = std::max(largest, s.plain);
+	}
+	const std::uint64_t threads =
+		plan.news.empty()
+			? 0
+			: std::min<std::uint64_t>(kRebuildThreads, add(plan.news.size(), plan.recipe_size / 8));
+	const std::uint64_t tokens = std::min(deflate::kMaxBlockTokens, add(largest, 1));
+	const std::uint64_t thread = (std::uint64_t{256 + 4} << 10U) + (2 * deflate::kOutputChunk) + (4 * tokens);
+	memory.rebuild = add(compressed, compressed / 1024);
+	memory.rebuild = add(memory.rebuild, times(plan.recipe_size, 32));
+	memory.rebuild = add(memory.rebuild, times(plan.news.size(), 512));
+	memory.rebuild = add(memory.rebuild, times(threads, thread));
+	return memory;
+}
+
+bool Spread::write(std::span<const std::byte> data) noexcept
+{
+	if (data.size() > plan_.new_plain_size - taken_) {
+		return false;
+	}
+	taken_ += data.size();
+	while (!data.empty()) {
+		std::span<std::byte> to;
+		std::uint64_t *moved = &in_new_;
+		if (stream_ < plan_.news.size()) {
+			const NewStream &s = plan_.news[stream_];
+			if (in_new_ < s.offset) {
+				to = new_data_.subspan(static_cast<std::size_t>(in_new_),
+						       static_cast<std::size_t>(s.offset - in_new_));
+			} else if (in_stream_ < s.plain) {
+				to = windows_.subspan(static_cast<std::size_t>(window_ + in_stream_),
+						      static_cast<std::size_t>(s.plain - in_stream_));
+				moved = &in_stream_;
+			} else {
+				window_ += s.plain + deflate::kPadding;
+				in_stream_ = 0;
+				in_new_ = s.offset + s.compressed;
+				++stream_;
+				continue;
+			}
+		} else {
+			to = new_data_.subspan(static_cast<std::size_t>(in_new_));
+		}
+		const std::size_t count = std::min(to.size(), data.size());
+		if (count == 0) {
+			return false;
+		}
+		std::memcpy(to.data(), data.data(), count);
+		*moved += count;
+		data = data.subspan(count);
+	}
+	return true;
 }
 
 bool expand(std::span<const std::byte> old_data, const TransformPlan &plan, std::span<std::byte> old_plain,
@@ -279,53 +362,73 @@ bool expand(std::span<const std::byte> old_data, const TransformPlan &plan, std:
 	return std::ranges::all_of(ok, [](char v) { return v != 0; });
 }
 
-std::expected<void, ErrorCode> contract(std::span<const std::byte> new_plain, const TransformPlan &plan,
+std::expected<void, ErrorCode> check_recipes(const TransformPlan &plan, std::span<const std::byte> recipes)
+{
+	if (recipes.size() != plan.recipe_size) {
+		return std::unexpected(ErrorCode::kInvalidPatch);
+	}
+	std::uint64_t at = 0;
+	for (const NewStream &s : plan.news) {
+		switch (deflate::check_recipe(
+			recipes.subspan(static_cast<std::size_t>(at), static_cast<std::size_t>(s.recipe)), s.plain)) {
+		case deflate::RecipeKind::kValid:
+			break;
+		case deflate::RecipeKind::kReserved:
+			return std::unexpected(ErrorCode::kUnsupported);
+		case deflate::RecipeKind::kMalformed:
+			return std::unexpected(ErrorCode::kInvalidPatch);
+		}
+		at += s.recipe;
+	}
+	return {};
+}
+
+std::expected<void, ErrorCode> contract(std::span<const std::byte> windows, const TransformPlan &plan,
 					std::span<const std::byte> recipes, std::span<std::byte> new_data,
 					Workers *workers, const std::stop_token &stop)
 {
-	if (new_plain.size() != plan.new_plain_size || recipes.size() != plan.recipe_size) {
+	if (windows.size() != window_size(plan) || recipes.size() != plan.recipe_size ||
+	    (!plan.news.empty() && plan.news.back().offset + plan.news.back().compressed > new_data.size())) {
 		return std::unexpected(ErrorCode::kInvalidPatch);
 	}
-	const std::vector<Place> at = places<NewStream>(plan.news);
-	std::vector<std::uint64_t> recipe_at(plan.news.size() + 1, 0);
-	for (std::size_t i = 0; i < plan.news.size(); ++i) {
-		recipe_at[i + 1] = recipe_at[i] + plan.news[i].recipe;
-	}
-	// What lies between the streams is copied; each stream is rebuilt in pieces, every piece of every stream side by
-	// side.
-	for (std::size_t i = 0; i <= plan.news.size(); ++i) {
-		const std::uint64_t from = i == 0 ? 0 : at[i - 1].to + plan.news[i - 1].plain;
-		const std::uint64_t to = i == 0 ? 0 : plan.news[i - 1].offset + plan.news[i - 1].compressed;
-		const std::uint64_t until = i < plan.news.size() ? plan.news[i].offset : new_data.size();
-		if (until != to) {
-			std::memcpy(new_data.data() + to, new_plain.data() + from,
-				    static_cast<std::size_t>(until - to));
-		}
-	}
-	std::vector<std::vector<std::byte>> windows(plan.news.size());
+	// Each stream is rebuilt in pieces, every piece of every stream side by side.
 	std::vector<deflate::Rebuild> rebuilds;
 	rebuilds.reserve(plan.news.size());
-	std::vector<std::pair<std::size_t, std::size_t>> pieces;
-	for (std::size_t i = 0; i < plan.news.size(); ++i) {
-		const NewStream &s = plan.news[i];
-		windows[i] = deflate::padded(
-			new_plain.subspan(static_cast<std::size_t>(at[i].to), static_cast<std::size_t>(s.plain)));
-		rebuilds.emplace_back(windows[i],
-			recipes.subspan(static_cast<std::size_t>(recipe_at[i]), static_cast<std::size_t>(s.recipe)));
+	std::size_t piece_count = 0;
+	std::uint64_t window_at = 0;
+	std::uint64_t recipe_at = 0;
+	std::uint64_t compressed = 0;
+	for (const NewStream &s : plan.news) {
+		rebuilds.emplace_back(windows.subspan(static_cast<std::size_t>(window_at),
+						      static_cast<std::size_t>(s.plain + deflate::kPadding)),
+				      recipes.subspan(static_cast<std::size_t>(recipe_at),
+						      static_cast<std::size_t>(s.recipe)));
 		if (!rebuilds.back().valid()) {
 			return std::unexpected(rebuilds.back().reserved() ? ErrorCode::kUnsupported
 									  : ErrorCode::kInvalidPatch);
 		}
-		for (std::size_t piece = 0; piece < rebuilds.back().pieces(); ++piece) {
+		piece_count += rebuilds.back().pieces();
+		window_at += s.plain + deflate::kPadding;
+		recipe_at += s.recipe;
+		compressed += s.compressed;
+	}
+	std::vector<std::pair<std::size_t, std::size_t>> pieces;
+	pieces.reserve(piece_count);
+	for (std::size_t i = 0; i < rebuilds.size(); ++i) {
+		for (std::size_t piece = 0; piece < rebuilds[i].pieces(); ++piece) {
 			pieces.emplace_back(i, piece);
 		}
 	}
+	const bool side_by_side = workers != nullptr && workers->count() > 1 && pieces.size() > 1;
+	const std::size_t threads = side_by_side ? std::min<std::size_t>(workers->count(), pieces.size()) : 1;
+	// What the pieces write: new's streams, and a chunk per thread that its piece has not filled yet.
+	std::atomic<std::uint64_t> budget{compressed + (threads * deflate::kOutputChunk)};
 	const auto run = [&](std::size_t k) {
 		if (!stop.stop_requested()) {
-			rebuilds[pieces[k].first].run(pieces[k].second);
+			rebuilds[pieces[k].first].run(pieces[k].second, &budget);
 		}
 	};
-	if (workers != nullptr && workers->count() > 1 && pieces.size() > 1) {
+	if (side_by_side) {
 		workers->run(pieces.size(), run);
 	} else {
 		for (std::size_t k = 0; k < pieces.size(); ++k) {
@@ -337,11 +440,19 @@ std::expected<void, ErrorCode> contract(std::span<const std::byte> new_plain, co
 		return std::unexpected(ErrorCode::kCancelled);
 	}
 	for (std::size_t i = 0; i < plan.news.size(); ++i) {
-		const std::optional<std::vector<std::byte>> rebuilt = rebuilds[i].join();
-		if (!rebuilt || rebuilt->size() != plan.news[i].compressed) {
+		const NewStream &s = plan.news[i];
+		auto out = new_data.subspan(static_cast<std::size_t>(s.offset), static_cast<std::size_t>(s.compressed));
+		auto write = [&](std::span<const std::byte> bytes) {
+			if (bytes.size() > out.size()) {
+				return false;
+			}
+			std::ranges::copy(bytes, out.begin());
+			out = out.subspan(bytes.size());
+			return true;
+		};
+		if (!rebuilds[i].join(writer(write), s.compressed)) {
 			return std::unexpected(ErrorCode::kInvalidPatch);
 		}
-		std::ranges::copy(*rebuilt, new_data.begin() + static_cast<std::ptrdiff_t>(plan.news[i].offset));
 	}
 	return {};
 }

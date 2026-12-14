@@ -1529,6 +1529,12 @@ std::expected<std::vector<std::byte>, Error> read_recipes(PatchInput &input, con
 	if (std::expected<void, Error> ended = body.end("the recipes' frame holds more than the recipes"); !ended) {
 		return std::unexpected(std::move(ended.error()));
 	}
+	if (const std::expected<void, ErrorCode> checked = check_recipes(plan, recipes); !checked) {
+		return std::unexpected(make_error(checked.error(), input.offset(),
+						  checked.error() == ErrorCode::kUnsupported
+							  ? "a recipe names an unknown baseline"
+							  : "a recipe is malformed"));
+	}
 	// A nested transform would only cost more memory.
 	if (input.ensure(6) && (input.pending()[5] & std::byte{kTransformed}) != std::byte{0}) {
 		return std::unexpected(
@@ -1546,10 +1552,7 @@ PatchInfo transformed_info(const Header &header, const TransformPlan &plan, Patc
 	inner.old_hash = header.old_hash;
 	inner.new_hash = header.new_hash;
 	inner.hash_size = static_cast<std::uint32_t>(header.hash_size());
-	const std::uint64_t held = transform_memory(header, plan);
-	inner.memory = inner.memory > std::numeric_limits<std::uint64_t>::max() - held
-			       ? std::numeric_limits<std::uint64_t>::max()
-			       : inner.memory + held;
+	inner.memory = transform_memory(header, plan).total(inner.memory);
 	inner.compressed_streams = plan.news.size();
 	return inner;
 }
@@ -1605,8 +1608,8 @@ std::expected<PatchInfo, Error> verify(PatchReader patch, const ApplyOptions &op
 			if (!plan) {
 				return std::unexpected(std::move(plan.error()));
 			}
-			const std::uint64_t held = transform_memory(*header, *plan);
-			if (held > limit) {
+			const TransformMemory memory = transform_memory(*header, *plan);
+			if (memory.total(0) > limit) {
 				return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
 								  "the patch needs more memory than allowed"));
 			}
@@ -1615,7 +1618,7 @@ std::expected<PatchInfo, Error> verify(PatchReader patch, const ApplyOptions &op
 				return std::unexpected(std::move(recipes.error()));
 			}
 			ApplyOptions inner = options;
-			inner.memory_limit = limit - held;
+			inner.memory_limit = limit - memory.shared - memory.inner;
 			std::expected<PatchInfo, Error> info =
 				verify(PatchReader{.context = &input, .read = read_rest}, inner);
 			if (!info) {
@@ -1715,8 +1718,8 @@ std::expected<void, Error> apply_transformed(OldReader old_file, const std::span
 		}
 		const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit
 								      : default_apply_memory_limit();
-		const std::uint64_t held = transform_memory(header, *plan);
-		if (held > limit) {
+		const TransformMemory held = transform_memory(header, *plan);
+		if (held.total(0) > limit) {
 			return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
 							  "the patch needs more memory than allowed"));
 		}
@@ -1736,7 +1739,7 @@ std::expected<void, Error> apply_transformed(OldReader old_file, const std::span
 			}
 			old_data = old_copy;
 		}
-		Workers workers(std::max(1U, threads.finder));
+		Workers workers(std::max(1U, std::min(threads.finder, kRebuildThreads)));
 		if (options.verify_old && !header.matches(header.old_hash, hash_of(old_data, &workers))) {
 			return std::unexpected(make_error(ErrorCode::kOldMismatch, input.offset(),
 							  "the old file's hash does not match"));
@@ -1751,32 +1754,28 @@ std::expected<void, Error> apply_transformed(OldReader old_file, const std::span
 					   "a stream of the old file does not inflate as the patch states"));
 		}
 		std::vector<std::byte>{}.swap(old_copy);
-		std::vector<std::byte> new_plain;
-		new_plain.reserve(static_cast<std::size_t>(plan->new_plain_size));
+		std::vector<std::byte> windows(static_cast<std::size_t>(window_size(*plan)));
+		std::vector<std::byte> new_data(static_cast<std::size_t>(header.new_size));
+		Spread spread(*plan, windows, new_data);
 		auto sink = [&](std::span<const std::byte> data) {
-			if (data.size() > new_plain.capacity() - new_plain.size()) {
-				return false;
-			}
-			new_plain.insert(new_plain.end(), data.begin(), data.end());
-			return true;
+			return spread.write(data);
 		};
 		ApplyOptions inner = options;
 		inner.verify_old = false;
-		inner.memory_limit = limit - held;
+		inner.memory_limit = limit - held.shared - held.inner;
 		const PatchReader rest{.context = &input, .read = read_rest};
 		if (std::expected<void, Error> applied = apply_in_memory(old_plain, rest, writer(sink), inner, threads);
 		    !applied) {
 			return applied;
 		}
-		if (new_plain.size() != plan->new_plain_size) {
+		if (!spread.done()) {
 			return std::unexpected(
 				make_error(ErrorCode::kInvalidPatch, input.offset(),
 					   "the inner patch does not make new with its streams inflated"));
 		}
 		std::vector<std::byte>{}.swap(old_plain);
-		std::vector<std::byte> new_data(static_cast<std::size_t>(header.new_size));
 		if (const std::expected<void, ErrorCode> contracted =
-			    contract(new_plain, *plan, *recipes, new_data, &workers, options.stop);
+			    contract(windows, *plan, *recipes, new_data, &workers, options.stop);
 		    !contracted) {
 			if (contracted.error() == ErrorCode::kCancelled || options.stop.stop_requested()) {
 				return std::unexpected(make_error(ErrorCode::kCancelled, input.offset(), "cancelled"));

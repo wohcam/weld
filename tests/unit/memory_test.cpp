@@ -3,6 +3,7 @@
 #include "exe/exe_predict.hpp"
 #include "test_data.hpp"
 #include "test_threads.hpp"
+#include "transform/deflate.hpp"
 
 #include <weld/weld.hpp>
 
@@ -13,12 +14,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <ios>
 #include <iterator>
 #include <limits>
 #include <new>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -39,17 +42,49 @@ std::atomic<std::uint64_t> &allocated() noexcept
 	return total;
 }
 
+// Bytes allocated and not yet freed, and the most of them at once since peak was last set.
+std::atomic<std::uint64_t> &live() noexcept
+{
+	static std::atomic<std::uint64_t> bytes{0};
+	return bytes;
+}
+
+std::atomic<std::uint64_t> &peak() noexcept
+{
+	static std::atomic<std::uint64_t> bytes{0};
+	return bytes;
+}
+
+// Each block starts with its size, as far ahead as malloc aligns.
+constexpr std::size_t kPrefix = alignof(std::max_align_t);
+
 void *allocate(std::size_t size) noexcept
 {
 	if (counting()) {
 		allocated() += size;
 	}
 	// NOLINTNEXTLINE(cppcoreguidelines-no-malloc): a replaced operator new cannot allocate with new.
-	return std::malloc(size == 0 ? 1 : size);
+	auto *block = static_cast<std::byte *>(std::malloc(kPrefix + size));
+	if (block == nullptr) {
+		return nullptr;
+	}
+	std::memcpy(block, &size, sizeof size);
+	const std::uint64_t now = live() += size;
+	std::uint64_t most = peak().load();
+	while (now > most && !peak().compare_exchange_weak(most, now)) {
+	}
+	return block + kPrefix;
 }
 
-void release(void *block) noexcept
+void release(void *memory) noexcept
 {
+	if (memory == nullptr) {
+		return;
+	}
+	auto *block = static_cast<std::byte *>(memory) - kPrefix;
+	std::size_t size = 0;
+	std::memcpy(&size, block, sizeof size);
+	live() -= size;
 	// NOLINTNEXTLINE(cppcoreguidelines-no-malloc): frees what allocate took from malloc.
 	std::free(block);
 }
@@ -216,6 +251,74 @@ TEST(ApplyMemory, ExecutableAwareAllocationsStayWithinTheHeader)
 						<< seed << (in_memory ? " in memory" : "");
 				}
 			}
+		}
+	}
+}
+
+// gzip members of each text, deflated as zlib's level 6 would.
+Bytes gzip_members(const std::vector<Bytes> &texts)
+{
+	const Bytes level6{std::byte{6}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}};
+	Bytes out;
+	for (const Bytes &text : texts) {
+		const Bytes head{std::byte{0x1F}, std::byte{0x8B}, std::byte{8}, std::byte{0}, std::byte{0},
+				 std::byte{0},    std::byte{0},    std::byte{0}, std::byte{0}, std::byte{0xFF}};
+		out.insert(out.end(), head.begin(), head.end());
+		const std::optional<Bytes> stream = weld::detail::deflate::rebuild(text, level6);
+		if (!stream) {
+			return {};
+		}
+		out.insert(out.end(), stream->begin(), stream->end());
+		out.insert(out.end(), 8, std::byte{0});
+	}
+	return out;
+}
+
+// A transformed patch holds old, new and their streams' plaintext, the inner patch's needs while it runs, and then
+// what rebuilding new's streams in pieces on threads holds; the most held at once stays within the figure.
+TEST(ApplyMemory, TransformedAllocationsPeakWithinTheFigure)
+{
+	std::vector<Bytes> texts;
+	for (const std::size_t size : {std::size_t{2'500'000}, std::size_t{100'000}, std::size_t{3000}}) {
+		texts.push_back(weld_test::random_bytes(size, static_cast<std::uint32_t>(size), 12));
+	}
+	std::vector<Bytes> edited = texts;
+	for (Bytes &text : edited) {
+		text = weld_test::mutate(text, 3, 5);
+	}
+	const Bytes old_data = gzip_members(texts);
+	const Bytes new_data = gzip_members(edited);
+	ASSERT_FALSE(old_data.empty() || new_data.empty());
+	const auto patch = weld::diff(old_data, new_data, {.level = 3});
+	ASSERT_TRUE(patch.has_value());
+	const auto info = weld::inspect(*patch);
+	ASSERT_TRUE(info.has_value());
+	ASSERT_EQ(info->compressed_streams, texts.size());
+	for (const bool in_memory : {false, true}) {
+		for (const weld::detail::ApplyThreads &threads :
+		     {weld::detail::ApplyThreads{}, weld::detail::ApplyThreads{.finder = 4}}) {
+			weld::detail::SpanOld old_file{old_data};
+			weld::detail::SpanSource source{*patch};
+			std::uint64_t written = 0;
+			auto sink = [&](std::span<const std::byte> data) {
+				written += data.size();
+				return true;
+			};
+			const weld::detail::BufferSizes sizes{.map_from = std::numeric_limits<std::size_t>::max()};
+			const std::uint64_t before = live().load();
+			peak() = before;
+			const auto result =
+				in_memory
+					? weld::detail::apply_in_memory(old_data, weld::detail::patch_reader(source),
+									weld::detail::writer(sink), {}, threads,
+									nullptr, sizes)
+					: weld::detail::apply_buffered(weld::detail::old_reader(old_file),
+								       weld::detail::patch_reader(source),
+								       weld::detail::writer(sink), {}, threads, sizes);
+			ASSERT_TRUE(result.has_value()) << result.error().detail;
+			EXPECT_EQ(written, new_data.size());
+			EXPECT_LE(peak().load() - before, info->memory)
+				<< (in_memory ? "in memory " : "") << threads.finder;
 		}
 	}
 }

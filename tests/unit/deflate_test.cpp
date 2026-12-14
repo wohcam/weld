@@ -165,20 +165,26 @@ TEST(Deflate, ReservedBaselinesAreUnsupported)
 	if (!parsed || !recipe) {
 		return;
 	}
-	const Bytes reserved_window = deflate::padded(parsed->plain);
 	const auto with_first = [&](unsigned first) {
 		Bytes changed = *recipe;
 		changed[0] = static_cast<std::byte>(first);
 		return changed;
 	};
+	const Bytes window = deflate::padded(parsed->plain);
 	for (const unsigned first : {10U, 128U, 255U}) {
-		const deflate::Rebuild rebuild(reserved_window, with_first(first));
+		const deflate::Rebuild rebuild(window, with_first(first));
 		EXPECT_FALSE(rebuild.valid()) << first;
 		EXPECT_TRUE(rebuild.reserved()) << first;
 	}
-	const deflate::Rebuild zero(reserved_window, with_first(0));
+	const deflate::Rebuild zero(window, with_first(0));
 	EXPECT_FALSE(zero.valid());
 	EXPECT_FALSE(zero.reserved());
+	EXPECT_EQ(deflate::check_recipe(*recipe, data.size()), deflate::RecipeKind::kValid);
+	EXPECT_EQ(deflate::check_recipe(with_first(0), data.size()), deflate::RecipeKind::kMalformed);
+	// The first byte comes before the limits of baselines 1 to 9.
+	constexpr std::uint64_t kTooLong = std::uint64_t{1} << 31U;
+	EXPECT_EQ(deflate::check_recipe(*recipe, kTooLong), deflate::RecipeKind::kMalformed);
+	EXPECT_EQ(deflate::check_recipe(with_first(10), kTooLong), deflate::RecipeKind::kReserved);
 
 	weld::detail::TransformPlan plan;
 	plan.news = {{.offset = 0, .compressed = compressed.size(), .plain = data.size(), .recipe = recipe->size()},
@@ -188,14 +194,14 @@ TEST(Deflate, ReservedBaselinesAreUnsupported)
 		      .recipe = recipe->size()}};
 	plan.recipe_size = 2 * recipe->size();
 	plan.new_plain_size = 2 * data.size();
-	Bytes new_plain = data;
-	new_plain.insert(new_plain.end(), data.begin(), data.end());
+	Bytes windows = window;
+	windows.insert(windows.end(), window.begin(), window.end());
 	Bytes new_data(2 * compressed.size());
 	const auto contract = [&](unsigned first, unsigned second) {
 		Bytes recipes = with_first(first);
 		const Bytes next = with_first(second);
 		recipes.insert(recipes.end(), next.begin(), next.end());
-		return weld::detail::contract(new_plain, plan, recipes, new_data);
+		return weld::detail::contract(windows, plan, recipes, new_data);
 	};
 	EXPECT_TRUE(contract(6, 6).has_value());
 	Bytes twice = compressed;
@@ -204,6 +210,15 @@ TEST(Deflate, ReservedBaselinesAreUnsupported)
 	EXPECT_EQ(contract(6, 10), std::unexpected(weld::ErrorCode::kUnsupported));
 	EXPECT_EQ(contract(10, 0), std::unexpected(weld::ErrorCode::kUnsupported));
 	EXPECT_EQ(contract(0, 10), std::unexpected(weld::ErrorCode::kInvalidPatch));
+	const auto check = [&](unsigned first, unsigned second) {
+		Bytes recipes = with_first(first);
+		const Bytes next = with_first(second);
+		recipes.insert(recipes.end(), next.begin(), next.end());
+		return weld::detail::check_recipes(plan, recipes);
+	};
+	EXPECT_TRUE(check(6, 6).has_value());
+	EXPECT_EQ(check(6, 10), std::unexpected(weld::ErrorCode::kUnsupported));
+	EXPECT_EQ(check(0, 10), std::unexpected(weld::ErrorCode::kInvalidPatch));
 }
 
 TEST(Deflate, InflateFillsExactlyOrFails)
@@ -251,6 +266,102 @@ TEST(Deflate, BadRecipesAreRefused)
 		// Any outcome but a crash will do: the patch's hash check catches a stream that comes out wrong.
 		static_cast<void>(deflate::rebuild(plain, noise));
 	}
+}
+
+// A fixed-code block of literals: one block, the last.
+Bytes fixed_literals(const Bytes &plain)
+{
+	Bytes out;
+	std::uint32_t buffer = 0;
+	unsigned held = 0;
+	const auto bits = [&](std::uint32_t value, unsigned count) {
+		buffer |= value << held;
+		held += count;
+		while (held >= 8) {
+			out.push_back(static_cast<std::byte>(buffer & 0xFFU));
+			buffer >>= 8U;
+			held -= 8;
+		}
+	};
+	// Huffman codes go out from their top bit.
+	const auto code = [&](std::uint32_t value, unsigned count) {
+		for (unsigned i = count; i-- > 0;) {
+			bits((value >> i) & 1U, 1);
+		}
+	};
+	bits(1, 1);
+	bits(1, 2);
+	for (const std::byte b : plain) {
+		const auto v = std::to_integer<std::uint32_t>(b);
+		if (v < 144) {
+			code(0x30 + v, 8);
+		} else {
+			code(0x190 + v - 144, 9);
+		}
+	}
+	code(0, 7);
+	if (held != 0) {
+		out.push_back(static_cast<std::byte>(buffer & 0xFFU));
+	}
+	return out;
+}
+
+// A block holds at most kMaxBlockTokens tokens, which bounds what rebuilding one holds: a stream with a longer block
+// gets no recipe, and a recipe that makes one does not rebuild.
+TEST(Deflate, BlocksOfMoreThanTheMostTokensAreRefused)
+{
+	const auto most = static_cast<std::size_t>(deflate::kMaxBlockTokens);
+	const Bytes plain = weld_test::random_bytes(most + 1000, 21);
+	const Bytes compressed = fixed_literals(plain);
+	Bytes inflated(plain.size());
+	ASSERT_TRUE(deflate::inflate(compressed, inflated));
+	ASSERT_EQ(inflated, plain);
+	const std::optional<deflate::Stream> parsed = deflate::parse(compressed, std::uint64_t{1} << 32);
+	ASSERT_TRUE(parsed.has_value());
+	EXPECT_EQ(parsed ? parsed->blocks.front().count : 0U, plain.size());
+	EXPECT_FALSE(parsed && deflate::make_recipe(*parsed, 6).has_value());
+	EXPECT_EQ(round_trip(fixed_literals(Bytes(plain.begin(), plain.begin() + static_cast<std::ptrdiff_t>(most)))),
+		  fixed_literals(Bytes(plain.begin(), plain.begin() + static_cast<std::ptrdiff_t>(most))));
+
+	// Level 1, no token fixes, one block fix ending the first block after count tokens and coding it with the fixed
+	// codes, no tail bits and no checkpoints.
+	const auto recipe = [](std::uint64_t count) {
+		Bytes r{std::byte{1}, std::byte{0}, std::byte{1}, std::byte{0}, std::byte{1U | (1U << 2U)}};
+		for (; count >= 0x80; count >>= 7U) {
+			r.push_back(static_cast<std::byte>((count & 0x7FU) | 0x80U));
+		}
+		r.push_back(static_cast<std::byte>(count));
+		r.push_back(std::byte{0});
+		r.push_back(std::byte{0});
+		return r;
+	};
+	const std::optional<Bytes> at_most = deflate::rebuild(plain, recipe(most));
+	ASSERT_TRUE(at_most.has_value());
+	Bytes back(plain.size());
+	EXPECT_TRUE(at_most && deflate::inflate(*at_most, back) && back == plain);
+	EXPECT_FALSE(deflate::rebuild(plain, recipe(most + 1)).has_value());
+}
+
+// The pieces of a stream share one budget of bytes, so a recipe that makes more than its stream's bytes stops once the
+// budget runs out.
+TEST(Deflate, ContractStopsPiecesThatWriteMoreThanTheStreams)
+{
+	const Bytes data = weld_test::random_bytes(400'000, 8);
+	const Bytes compressed = zlib_deflate(data, 1);
+	ASSERT_GT(compressed.size(), 2 * deflate::kOutputChunk);
+	const Bytes recipe{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}};
+	weld::detail::TransformPlan plan;
+	plan.news = {{.offset = 0, .compressed = compressed.size(), .plain = data.size(), .recipe = recipe.size()}};
+	plan.recipe_size = recipe.size();
+	plan.new_plain_size = data.size();
+	const Bytes windows = deflate::padded(data);
+	Bytes new_data(compressed.size());
+	ASSERT_TRUE(weld::detail::contract(windows, plan, recipe, new_data).has_value());
+	EXPECT_EQ(new_data, compressed);
+	plan.news.front().compressed = compressed.size() - deflate::kOutputChunk - 1;
+	Bytes shorter(plan.news.front().compressed);
+	EXPECT_EQ(weld::detail::contract(windows, plan, recipe, shorter),
+		  std::unexpected(weld::ErrorCode::kInvalidPatch));
 }
 
 } // namespace
