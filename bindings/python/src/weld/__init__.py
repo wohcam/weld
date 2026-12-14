@@ -64,9 +64,17 @@ class WeldError(Exception):
 
 @dataclass(frozen=True)
 class Progress:
-    phase: Phase
+    """phase is an int for a phase this module does not know, which a later library may report."""
+    phase: Union[Phase, int]
     done: int
     total: int
+
+
+def _phase(value: int) -> Union[Phase, int]:
+    try:
+        return Phase(value)
+    except ValueError:
+        return value
 
 
 @dataclass(frozen=True)
@@ -245,7 +253,7 @@ class _Call:
                 value = reported.contents
                 try:
                     with lock:
-                        return 1 if progress(Progress(Phase(value.phase), value.done, value.total)) else 0
+                        return 1 if progress(Progress(_phase(value.phase), value.done, value.total)) else 0
                 except BaseException as error:  # noqa: BLE001 - kept and raised once the call returns
                     self.raised = error
                     return 1

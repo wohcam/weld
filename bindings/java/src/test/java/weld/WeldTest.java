@@ -70,6 +70,13 @@ public final class WeldTest {
         single.threads = 1;
         check(Arrays.equals(Weld.diff(old, next, single), patch), "same patch on one thread");
         check(!Weld.version().isEmpty(), "version");
+        Weld.Phase[] seen = new Weld.Phase[1];
+        check(!Weld.report((phase, done, total) -> {
+            seen[0] = phase;
+            return false;
+        }, 99, 1, 2) && seen[0] == Weld.Phase.UNKNOWN, "an unknown phase goes on");
+        check(Weld.ErrorCode.of(99) == Weld.ErrorCode.UNKNOWN && Weld.ErrorCode.of(12) == Weld.ErrorCode.INTERNAL,
+            "an unknown error code");
 
         check(codeOf(() -> Weld.inspect("not a patch at all".getBytes())) == Weld.ErrorCode.INVALID_PATCH, "bad patch");
         byte[] wrong = old.clone();

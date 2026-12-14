@@ -79,6 +79,15 @@ class Buffers(unittest.TestCase):
             weld.diff(self.old, self.new, progress=fail)
 
 
+    def test_an_unknown_phase_goes_on(self):
+        seen = []
+        call = weld._Call(lambda progress: seen.append(progress), None)
+        reported = weld._Progress(phase=99, done=1, total=2)
+        self.assertEqual(call.function(None, weld.ctypes.pointer(reported)), 0)
+        self.assertIsNone(call.raised)
+        self.assertEqual(seen, [weld.Progress(99, 1, 2)])
+
+
 class Files(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()

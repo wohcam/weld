@@ -1,10 +1,11 @@
 import CWeld
 import Foundation
 
-/// Why a call failed, as the C interface's WELD_ERROR_ codes.
+/// Why a call failed, as the C interface's WELD_ERROR_ codes; unknown stands for one a later library adds.
 public enum ErrorCode: Int32, Sendable {
     case invalidPatch = 1, unsupported, limits, oldMismatch, newMismatch, io, exists, cancelled, outOfMemory,
         invalidArgument, busy, `internal`
+    case unknown = -1
 }
 
 public struct WeldError: Error, Sendable {
@@ -14,8 +15,10 @@ public struct WeldError: Error, Sendable {
     public let detail: String
 }
 
+/// unknown stands for a phase a later library adds.
 public enum Phase: Int32, Sendable {
     case search, encode, check, rebuild, write, scan, stage, commit
+    case unknown = -1
 }
 
 public struct Progress: Sendable {
@@ -110,7 +113,7 @@ private final class ProgressBox {
 private let report: weld_progress_fn = { context, progress in
     guard let context, let progress else { return 0 }
     let box = Unmanaged<ProgressBox>.fromOpaque(context).takeUnretainedValue()
-    let phase = Phase(rawValue: progress.pointee.phase) ?? .commit
+    let phase = Phase(rawValue: progress.pointee.phase) ?? .unknown
     return box.handler(Progress(phase: phase, done: progress.pointee.done, total: progress.pointee.total)) ? 1 : 0
 }
 
@@ -119,7 +122,7 @@ private func check(_ status: Int32, _ error: inout weld_error) throws {
     let detail = withUnsafeBytes(of: &error.detail) { raw in
         String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
     }
-    throw WeldError(code: ErrorCode(rawValue: status) ?? .invalidArgument, offset: error.offset, detail: detail)
+    throw WeldError(code: ErrorCode(rawValue: status) ?? .unknown, offset: error.offset, detail: detail)
 }
 
 private func withDiffOptions<T>(_ options: DiffOptions, _ body: (UnsafePointer<weld_diff_options>) throws -> T) rethrows -> T {

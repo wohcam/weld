@@ -19,16 +19,24 @@ public final class Weld {
 
     private Weld() {}
 
+    /** In the order of the C interface's WELD_ERROR_ codes from 1; UNKNOWN stands for one a later library adds. */
     public enum ErrorCode {
         INVALID_PATCH, UNSUPPORTED, LIMITS, OLD_MISMATCH, NEW_MISMATCH, IO, EXISTS, CANCELLED, OUT_OF_MEMORY,
-        INVALID_ARGUMENT, BUSY, INTERNAL;
+        INVALID_ARGUMENT, BUSY, INTERNAL, UNKNOWN;
 
         static ErrorCode of(int code) {
-            return code >= 1 && code <= values().length ? values()[code - 1] : INVALID_ARGUMENT;
+            return code >= 1 && code < values().length ? values()[code - 1] : UNKNOWN;
         }
     }
 
-    public enum Phase { SEARCH, ENCODE, CHECK, REBUILD, WRITE, SCAN, STAGE, COMMIT }
+    /** In the order of the C interface's WELD_PHASE_ values; UNKNOWN stands for one a later library adds. */
+    public enum Phase {
+        SEARCH, ENCODE, CHECK, REBUILD, WRITE, SCAN, STAGE, COMMIT, UNKNOWN;
+
+        static Phase of(int phase) {
+            return phase >= 0 && phase < values().length - 1 ? values()[phase] : UNKNOWN;
+        }
+    }
 
     /** In the order of the C interface's WELD_PROFILE_ values. */
     public enum Profile { BALANCED, FAST, MAX }
@@ -128,8 +136,8 @@ public final class Weld {
     }
 
     // Called by weld_jni on weld's threads.
-    private static boolean report(ProgressListener listener, int phase, long done, long total) {
-        return listener.report(Phase.values()[phase], done, total);
+    static boolean report(ProgressListener listener, int phase, long done, long total) {
+        return listener.report(Phase.of(phase), done, total);
     }
 
     private static long[] applySettings(ApplyOptions o) {

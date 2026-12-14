@@ -229,8 +229,9 @@ mod sys {
     }
 }
 
-/// Why a call failed, as the C interface's WELD_ERROR_ codes.
+/// Why a call failed, as the C interface's WELD_ERROR_ codes. A later library may add codes, which come as `Unknown`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorCode {
     InvalidPatch,
     Unsupported,
@@ -285,7 +286,9 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A later library may add phases, which come as `Unknown`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Phase {
     Search,
     Encode,
@@ -295,6 +298,7 @@ pub enum Phase {
     Scan,
     Stage,
     Commit,
+    Unknown(i32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,6 +312,7 @@ pub struct Progress {
 pub type ProgressCallback<'a> = &'a (dyn Fn(Progress) -> bool + Sync);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Profile {
     Balanced = 0,
     Fast = 1,
@@ -315,6 +320,7 @@ pub enum Profile {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Codec {
     Zstd = 1,
     Lzma2 = 2,
@@ -468,7 +474,8 @@ unsafe extern "C" fn report(context: *mut c_void, progress: *const sys::Progress
         4 => Phase::Write,
         5 => Phase::Scan,
         6 => Phase::Stage,
-        _ => Phase::Commit,
+        7 => Phase::Commit,
+        other => Phase::Unknown(other),
     };
     // A panic must not cross into C: it stops the call instead.
     let stop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
