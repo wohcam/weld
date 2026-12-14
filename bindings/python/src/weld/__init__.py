@@ -138,7 +138,7 @@ class _FileOptions(ctypes.Structure):
 
 
 class _InPlaceOptions(ctypes.Structure):
-    _fields_ = [("size", ctypes.c_size_t), ("scratch_budget", ctypes.c_uint64), ("flush", ctypes.c_int),
+    _fields_ = [("size", ctypes.c_size_t), ("scratch_limit", ctypes.c_uint64), ("flush", ctypes.c_int),
                 ("journal", ctypes.c_char_p)]
 
 
@@ -439,13 +439,13 @@ def apply_file(old: PathLike, patch: PathLike, new: PathLike, *, overwrite: bool
                                     ctypes.byref(error)), error)
 
 
-def apply_in_place(file: PathLike, patch: PathLike, *, scratch_budget: int = 0, flush: bool = False,
+def apply_in_place(file: PathLike, patch: PathLike, *, scratch_limit: int = 0, flush: bool = False,
                    threads: int = 0, progress: Optional[ProgressCallback] = None,
                    cancel: Optional[Cancel] = None) -> None:
     call = _Call(progress, cancel)
     options = _apply_options(call, threads, 0, True)
     in_place = _options(_InPlaceOptions)
-    in_place.scratch_budget = scratch_budget
+    in_place.scratch_limit = scratch_limit
     in_place.flush = int(flush)
     error = _Error()
     call.check(_lib.weld_apply_in_place(_path(file), _path(patch), ctypes.byref(options), ctypes.byref(in_place),

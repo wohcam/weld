@@ -85,7 +85,7 @@ internal static unsafe partial class Native
     internal struct InPlaceOptions
     {
         public nuint Size;
-        public ulong ScratchBudget;
+        public ulong ScratchLimit;
         public int Flush;
         public IntPtr Journal;
     }

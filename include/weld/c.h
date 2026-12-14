@@ -170,7 +170,7 @@ typedef struct weld_file_options {
 typedef struct weld_in_place_options {
 	size_t size;
 	/* Bytes the journal may take on disk, or 0 for no limit. */
-	uint64_t scratch_budget;
+	uint64_t scratch_limit;
 	int flush;
 	/* The journal's path, or null for the file's name with ".weld-journal" added. */
 	const char *journal;

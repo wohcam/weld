@@ -911,7 +911,7 @@ private:
 		std::vector<std::byte> encoded = std::move(*journal_bytes);
 		const std::uint64_t scratch =
 			add(journal_.records_at, (1 + (2 * journal_.order.size())) * std::uint64_t{kRecordSize});
-		if (in_place_.scratch_budget != 0 && scratch > in_place_.scratch_budget) {
+		if (in_place_.scratch_limit != 0 && scratch > in_place_.scratch_limit) {
 			return std::unexpected(make_error(ErrorCode::kLimits, 0,
 							  "rebuilding the file in place needs a journal of " +
 								  std::to_string(scratch) +

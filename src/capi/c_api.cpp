@@ -863,7 +863,7 @@ WELD_C_API int weld_apply_in_place(const char *file, const char *patch, const we
 		if (const int status = read_options(in_place, in, error); status != WELD_OK) {
 			return status;
 		}
-		const weld::InPlaceOptions in_place_options{.scratch_budget = in.scratch_budget,
+		const weld::InPlaceOptions in_place_options{.scratch_limit = in.scratch_limit,
 							    .flush = in.flush != 0,
 							    .journal = path_of(in.journal).value_or(fs::path())};
 		weld_apply_options given{};

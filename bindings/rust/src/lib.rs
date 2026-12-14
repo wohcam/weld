@@ -69,7 +69,7 @@ mod sys {
     #[repr(C)]
     pub struct InPlaceOptions {
         pub size: usize,
-        pub scratch_budget: u64,
+        pub scratch_limit: u64,
         pub flush: c_int,
         pub journal: *const c_char,
     }

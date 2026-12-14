@@ -57,7 +57,7 @@ again.
 - `weld::apply_in_place` (`weld apply --in-place`) rebuilds a file over itself with a journal beside it instead of a
   second copy: nothing is written until the whole new file is checked, chunks are written in an order that reads old
   bytes before they are overwritten, and an apply that stops goes on from the journal when called again.
-  `InPlaceOptions::scratch_budget` (`--scratch-budget`) bounds the journal and `flush` (`--flush`) makes each step
+  `InPlaceOptions::scratch_limit` (`--scratch-limit`) bounds the journal and `flush` (`--flush`) makes each step
   durable.
 
 ### Executables

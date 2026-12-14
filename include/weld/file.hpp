@@ -38,7 +38,7 @@ WELD_EXPORT struct InPlaceOptions {
 	// Bytes the journal may take on disk, or 0 for no limit. It holds the old bytes that a chunk overwrites before
 	// another reads them, the old bytes one chunk reads from its own place, and an executable-aware patch's changed
 	// fields of old.
-	std::uint64_t scratch_budget = 0;
+	std::uint64_t scratch_limit = 0;
 	// Flush the file and the journal at each step, so that a power loss cannot lose what the journal records.
 	bool flush = false;
 	// The journal, or empty for the file's name with ".weld-journal" added.

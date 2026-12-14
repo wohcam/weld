@@ -51,7 +51,7 @@ Options:
   --no-streams      diff codes the compressed streams of zip and gzip members as they are
   --no-map-old      apply reads old without a memory mapping (Linux only)
   --resume          apply keeps an unfinished new file as <new>.weld-partial and goes on from it
-  --scratch-budget MIB
+  --scratch-limit MIB
                     the most disk an in-place apply's journal may take, 0 for no limit (default 0)
   --flush           apply flushes what it writes to disk before it reports success, and at each step in place
   --old PATH        verify also rebuilds the new file from this old file, keeping nothing; tree-verify also checks
@@ -227,12 +227,12 @@ int run(std::span<char *> argv)
 			arguments.file.flush = true;
 			arguments.in_place_options.flush = true;
 			arguments.tree.flush = true;
-		} else if (argument == "--scratch-budget") {
+		} else if (argument == "--scratch-limit") {
 			int mib = 0;
 			if (i + 1 == argv.size() || !parse_int(argv[i + 1], mib) || mib < 0) {
-				return usage("--scratch-budget needs a number of MiB");
+				return usage("--scratch-limit needs a number of MiB");
 			}
-			arguments.in_place_options.scratch_budget = static_cast<std::uint64_t>(mib) << 20;
+			arguments.in_place_options.scratch_limit = static_cast<std::uint64_t>(mib) << 20;
 			++i;
 		} else if (argument == "--no-exe") {
 			arguments.diff.executable_aware = false;

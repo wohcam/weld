@@ -266,7 +266,7 @@ TEST_F(InPlace, RefusesWithoutTouchingTheFile)
 	EXPECT_FALSE(fs::exists(journal()));
 
 	write_file(file(), old_data);
-	applied = weld::apply_in_place(file(), patch_path(), {}, {.scratch_budget = 1000});
+	applied = weld::apply_in_place(file(), patch_path(), {}, {.scratch_limit = 1000});
 	ASSERT_FALSE(applied);
 	EXPECT_EQ(applied.error().code, ErrorCode::kLimits);
 	EXPECT_EQ(read_file(file()), old_data);
@@ -314,7 +314,7 @@ TEST_F(InPlace, NeedsLittleScratchForAShiftedFile)
 	const Bytes patch = *weld::detail::diff(old_data, new_data, {.level = 3},
 						{.chunk_size = 32768, .check_buffers = std::nullopt});
 	// The journal holds about one chunk's own reads; a second copy of the file would not fit.
-	round_trip(old_data, new_data, patch, {.scratch_budget = 40000});
+	round_trip(old_data, new_data, patch, {.scratch_limit = 40000});
 }
 
 } // namespace
