@@ -16,6 +16,7 @@
 #include <ios>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <span>
 #include <random>
 #include <ranges>
@@ -537,6 +538,40 @@ TEST(TreePaths, ManifestRefusesPathsThatLeaveTheTree)
 	EXPECT_FALSE(weld::detail::decode_manifest(weld::detail::encode_manifest(manifest)));
 	manifest.new_entries.front().target = "y";
 	EXPECT_TRUE(weld::detail::decode_manifest(weld::detail::encode_manifest(manifest)));
+}
+
+// Permission bits come with bit 9 and Windows attribute bits with bit 13, in old and new entries alike.
+TEST(TreePaths, ManifestRefusesAttributesNoSystemStated)
+{
+	using weld::detail::EntryKind;
+	using weld::detail::Manifest;
+	using weld::detail::NewEntry;
+	using weld::detail::OldEntry;
+	using weld::detail::Source;
+	const auto decodes = [](std::uint64_t attributes, bool old_entry) {
+		Manifest manifest;
+		if (old_entry) {
+			manifest.old_entries.push_back(
+				OldEntry{.path = "x", .kind = EntryKind::kFolder, .attributes = attributes});
+			manifest.new_entries.push_back(NewEntry{.path = "x", .kind = EntryKind::kFolder});
+		} else {
+			manifest.new_entries.push_back(NewEntry{.path = "x",
+								.kind = EntryKind::kFolder,
+								.attributes = attributes,
+								.source = Source::kMake});
+		}
+		const std::expected<Manifest, weld::Error> decoded =
+			weld::detail::decode_manifest(weld::detail::encode_manifest(manifest));
+		return decoded ? std::optional<ErrorCode>{} : std::optional(decoded.error().code);
+	};
+	for (const bool old_entry : {false, true}) {
+		for (const std::uint64_t good : {0x000U, 0x200U, 0x3EDU, 0x2000U, 0x3C00U}) {
+			EXPECT_EQ(decodes(good, old_entry), std::nullopt) << good;
+		}
+		for (const std::uint64_t bad : {0x1EDU, 0x001U, 0x400U, 0x1C00U, 0x21EDU, 0x4000U}) {
+			EXPECT_EQ(decodes(bad, old_entry), ErrorCode::kInvalidPatch) << bad;
+		}
+	}
 }
 
 TEST(TreePaths, FuzzSeedsDecode)

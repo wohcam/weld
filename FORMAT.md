@@ -370,7 +370,7 @@ path     = shared rest_length rest
 | `old_count`, `new_count` | uleb | Entries of each list; each list is sorted by path, byte by byte, with no path twice |
 | `shared`, `rest_length`, `rest` | uleb, uleb, bytes | The path is the first `shared` bytes of the path before it in the list (none for the first) followed by `rest`. Paths are UTF-8, which an applier does not check, with `/` between components, relative to the tree, at most 4096 bytes and each component at most 255 |
 | `kind` | uleb | 0 a file, 1 a folder, 2 a symbolic link |
-| `attributes` | uleb | Bits 0 to 8: POSIX permissions, stated when bit 9 is set; bits 10, 11 and 12: Windows' read-only, hidden and system attributes, stated when bit 13 is set. Below 2^14 |
+| `attributes` | uleb | Bits 0 to 8: POSIX permissions, stated when bit 9 is set; bits 10, 11 and 12: Windows' read-only, hidden and system attributes, stated when bit 13 is set. Below 2^14; a permission bit without bit 9, or a Windows bit without bit 13, makes the patch invalid |
 | `roles` | uleb | Of an old entry: bit 0, its bytes are part of the old files (files only); bit 1, the update removes it; bit 2, it stays but its attributes change to its new entry's. Bits 1 and 2 are never set together |
 | `size` | uleb | Bytes of a file |
 | `source` | uleb | Of a new entry: 0, the old tree holds it at its place as it is; 1, a file is the next `size` bytes of the new files, a folder or a link is made; 2, a file is a copy of old entry `from`; 3, a file is a copy of new entry `from`, an earlier one. Folders and links are 0 or 1 |

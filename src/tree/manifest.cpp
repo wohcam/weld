@@ -32,6 +32,14 @@ constexpr std::uint64_t kTimes = 1;
 constexpr std::uint64_t kHoles = 2;
 constexpr std::uint64_t kMaxAttributes = (std::uint64_t{1} << 14) - 1;
 
+// Attribute bits come with the bit of the system that states them.
+constexpr bool stated(std::uint64_t attributes) noexcept
+{
+	return attributes <= kMaxAttributes &&
+	       ((attributes & kPermissions) == 0 || (attributes & kPermissionsStated) != 0) &&
+	       ((attributes & (kReadOnly | kHidden | kSystem)) == 0 || (attributes & kWindowsStated) != 0);
+}
+
 char lower(char c) noexcept
 {
 	return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
@@ -352,7 +360,7 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes)
 			const std::optional<EntryKind> kind = kind_number ? kind_of(*kind_number) : std::nullopt;
 			const std::optional<std::uint64_t> attributes = in.uleb();
 			const std::optional<std::uint64_t> roles = in.uleb();
-			if (!path || !kind || !attributes || *attributes > kMaxAttributes || !roles ||
+			if (!path || !kind || !attributes || !stated(*attributes) || !roles ||
 			    *roles > (kDonor | kRemoved | kRestyled)) {
 				return std::unexpected(invalid("an old entry of the manifest is malformed"));
 			}
@@ -388,7 +396,7 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes)
 			const std::optional<EntryKind> kind = kind_number ? kind_of(*kind_number) : std::nullopt;
 			const std::optional<std::uint64_t> attributes = in.uleb();
 			const std::optional<std::uint64_t> source = in.uleb();
-			if (!path || !kind || !attributes || *attributes > kMaxAttributes || !source ||
+			if (!path || !kind || !attributes || !stated(*attributes) || !source ||
 			    *source > static_cast<std::uint64_t>(Source::kNew)) {
 				return std::unexpected(invalid("a new entry of the manifest is malformed"));
 			}
