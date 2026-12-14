@@ -464,6 +464,76 @@ TEST(Deflate, TailBitsPastTheLastByteAreRefused)
 	}
 }
 
+// Where each field of each checkpoint of a recipe starts, and its value.
+std::vector<std::vector<std::pair<std::size_t, std::uint64_t>>> checkpoint_fields(const Bytes &recipe)
+{
+	std::size_t at = 1;
+	const auto uleb = [&] {
+		std::uint64_t value = 0;
+		for (unsigned shift = 0;; shift += 7) {
+			const auto b = std::to_integer<unsigned>(recipe.at(at++));
+			value |= std::uint64_t{b & 0x7FU} << shift;
+			if ((b & 0x80U) == 0) {
+				return value;
+			}
+		}
+	};
+	for (std::uint64_t i = 0, fixes = uleb(); i < fixes; ++i) {
+		uleb();
+		if (uleb() != 0) {
+			uleb();
+		}
+	}
+	for (std::uint64_t i = 0, fixes = uleb(); i < fixes; ++i) {
+		uleb();
+		const auto kind = std::to_integer<unsigned>(recipe.at(at++));
+		if ((kind & 3U) == 1 || (kind & 3U) == 2) {
+			uleb();
+		}
+		if (((kind >> 2U) & 3U) == 2) {
+			at += static_cast<std::size_t>(uleb());
+		}
+	}
+	++at;
+	std::vector<std::vector<std::pair<std::size_t, std::uint64_t>>> checkpoints(static_cast<std::size_t>(uleb()));
+	for (auto &fields : checkpoints) {
+		for (unsigned f = 0; f < 8; ++f) {
+			const std::size_t start = at;
+			fields.emplace_back(start, f == 2 ? std::to_integer<unsigned>(recipe.at(at++)) : uleb());
+		}
+	}
+	return checkpoints;
+}
+
+// A piece that reaches a checkpoint compares every field the checkpoint states with its own state, so a checkpoint
+// whose pending match starts elsewhere than deflate's is refused even where no match is pending and the bytes would
+// come out the same.
+TEST(Deflate, APieceComparesEveryFieldOfTheCheckpointItReaches)
+{
+	const Bytes data = sample(2'500'000, 14);
+	const std::optional<deflate::Stream> parsed = deflate::parse(zlib_deflate(data, 6), std::uint64_t{1} << 32);
+	ASSERT_TRUE(parsed.has_value());
+	const Bytes recipe = parsed ? deflate::make_recipe(*parsed, 6).value_or(Bytes{}) : Bytes{};
+	ASSERT_FALSE(recipe.empty());
+	ASSERT_EQ(deflate::rebuild(data, recipe), zlib_deflate(data, 6));
+	std::uint64_t position = 0;
+	bool changed = false;
+	for (const auto &fields : checkpoint_fields(recipe)) {
+		position += fields[0].second;
+		// Field 3 is the pending match's length and field 4 how far back it starts.
+		if (fields[3].second >= 3 || fields[4].second >= position) {
+			continue;
+		}
+		Bytes other(recipe.begin(), recipe.begin() + static_cast<std::ptrdiff_t>(fields[4].first));
+		put_uleb(other, fields[4].second + 1);
+		other.insert(other.end(), recipe.begin() + static_cast<std::ptrdiff_t>(fields[5].first), recipe.end());
+		EXPECT_FALSE(deflate::rebuild(data, other).has_value());
+		changed = true;
+		break;
+	}
+	EXPECT_TRUE(changed);
+}
+
 // A fixed-code block of literals: one block, the last.
 Bytes fixed_literals(const Bytes &plain)
 {

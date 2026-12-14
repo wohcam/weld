@@ -261,8 +261,10 @@ the pending match's length and its distance back (`match_back`), the start of zl
 and the tokens emitted and blocks begun before it (each counted from the checkpoint before). Every position before
 it, or up to it with bit 1, is then in the hash chains, as deflate's slow levels insert them all, so the chains are
 those of the last 32768 of them inserted in order. An applier may rebuild the stream from its start or from any
-checkpoint up to the next, side by side, and join the pieces' bits; a stream that does not come out the same either
-way makes the patch invalid, as does a count of checkpoints above `plain_size`, and a checkpoint whose `step` or
+checkpoint up to the next, side by side, and join the pieces' bits. Every field of a checkpoint must be deflate's
+state there as a rebuild from the start finds it, where it next looks at a position just after a block began with
+that position and as many tokens emitted and blocks begun; a checkpoint that differs in any field, or a stream that
+does not come out the same either way, makes the patch invalid, as does a count of checkpoints above `plain_size`, and a checkpoint whose `step` or
 `blocks` is 0, whose `back` is above 1, `flags` above 31, `match_length` above 258 or `emissions` or `blocks` above
 `plain_size`, whose `back`, `match_back`, or `base` times 32768, goes past its position, whose position is past the
 end of the plaintext, or that has `flags` bit 1 at the end of the plaintext.
