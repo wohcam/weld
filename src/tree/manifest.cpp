@@ -506,8 +506,8 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes,
 			return std::unexpected(invalid(wrong));
 		}
 		return manifest;
-	} catch (const std::exception &) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	} catch (...) {
+		return std::unexpected(caught_error());
 	}
 }
 

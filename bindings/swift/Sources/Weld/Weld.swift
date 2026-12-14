@@ -4,7 +4,7 @@ import Foundation
 /// Why a call failed, as the C interface's WELD_ERROR_ codes.
 public enum ErrorCode: Int32, Sendable {
     case invalidPatch = 1, unsupported, limits, oldMismatch, newMismatch, io, exists, cancelled, outOfMemory,
-        invalidArgument
+        invalidArgument, busy, `internal`
 }
 
 public struct WeldError: Error, Sendable {

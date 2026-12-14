@@ -1486,8 +1486,8 @@ std::expected<void, Error> predict_old(FrameReader &body, PatchInput &input, con
 			found_total += found_count;
 		}
 		overlay.set_count(found_total);
-	} catch (const std::exception &) {
-		return failed(ErrorCode::kOutOfMemory, "out of memory");
+	} catch (...) {
+		return std::unexpected(caught_error(map_end ? *map_end : input.offset()));
 	}
 	return {};
 }
@@ -1561,32 +1561,35 @@ PatchInfo transformed_info(const Header &header, const TransformPlan &plan, Patc
 
 std::expected<PatchInfo, Error> inspect(PatchReader patch) noexcept
 {
-	std::array<std::byte, kHeaderBufferSize> buffer{};
-	PatchInput input(patch, buffer);
-	std::expected<Header, Error> header = decode_header(input);
-	if (!header) {
-		return std::unexpected(std::move(header.error()));
-	}
-	if (!header->transformed()) {
-		return patch_info(*header);
-	}
-	std::expected<TransformPlan, Error> plan = decode_plan(input, *header);
-	if (!plan) {
-		return std::unexpected(std::move(plan.error()));
-	}
-	for (std::uint64_t left = plan->recipe_frame.size; left > 0;) {
-		if (!input.fill()) {
-			return std::unexpected(input_error(input, "the patch ends inside the recipes' frame"));
+	return guarded([&]() -> std::expected<PatchInfo, Error> {
+		std::array<std::byte, kHeaderBufferSize> buffer{};
+		PatchInput input(patch, buffer);
+		std::expected<Header, Error> header = decode_header(input);
+		if (!header) {
+			return std::unexpected(std::move(header.error()));
 		}
-		const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(input.pending().size(), left));
-		input.consume(count);
-		left -= count;
-	}
-	std::expected<Header, Error> inner = read_inner_header(input, *plan);
-	if (!inner) {
-		return std::unexpected(std::move(inner.error()));
-	}
-	return transformed_info(*header, *plan, patch_info(*inner));
+		if (!header->transformed()) {
+			return patch_info(*header);
+		}
+		std::expected<TransformPlan, Error> plan = decode_plan(input, *header);
+		if (!plan) {
+			return std::unexpected(std::move(plan.error()));
+		}
+		for (std::uint64_t left = plan->recipe_frame.size; left > 0;) {
+			if (!input.fill()) {
+				return std::unexpected(input_error(input, "the patch ends inside the recipes' frame"));
+			}
+			const auto count =
+				static_cast<std::size_t>(std::min<std::uint64_t>(input.pending().size(), left));
+			input.consume(count);
+			left -= count;
+		}
+		std::expected<Header, Error> inner = read_inner_header(input, *plan);
+		if (!inner) {
+			return std::unexpected(std::move(inner.error()));
+		}
+		return transformed_info(*header, *plan, patch_info(*inner));
+	});
 }
 
 namespace {
@@ -1630,8 +1633,8 @@ std::expected<PatchInfo, Error> verify_decoded(PatchInput &input, const Header &
 			    !read) {
 				return std::unexpected(std::move(read.error()));
 			}
-		} catch (const std::exception &) {
-			return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+		} catch (...) {
+			return std::unexpected(caught_error(input.offset()));
 		}
 	}
 	std::size_t first = 0;
@@ -1674,42 +1677,46 @@ std::expected<PatchInfo, Error> verify_decoded(PatchInput &input, const Header &
 
 std::expected<PatchInfo, Error> verify(PatchReader patch, const ApplyOptions &options) noexcept
 {
-	std::array<std::byte, kHeaderBufferSize> head{};
-	PatchInput input(patch, head);
-	std::expected<Header, Error> header = decode_header(input);
-	if (!header) {
-		return std::unexpected(std::move(header.error()));
-	}
-	const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit : default_apply_memory_limit();
-	if (!header->transformed()) {
-		return verify_decoded(input, *header, limit, options);
-	}
-	try {
-		std::expected<TransformPlan, Error> plan = decode_plan(input, *header, limit);
-		if (!plan) {
-			return std::unexpected(std::move(plan.error()));
+	return guarded([&]() -> std::expected<PatchInfo, Error> {
+		std::array<std::byte, kHeaderBufferSize> head{};
+		PatchInput input(patch, head);
+		std::expected<Header, Error> header = decode_header(input);
+		if (!header) {
+			return std::unexpected(std::move(header.error()));
 		}
-		const TransformMemory memory = transform_memory(*header, *plan);
-		if (memory.total(0) > limit) {
-			return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
-							  "the patch needs more memory than allowed"));
+		const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit
+								      : default_apply_memory_limit();
+		if (!header->transformed()) {
+			return verify_decoded(input, *header, limit, options);
 		}
-		if (std::expected<std::vector<std::byte>, Error> recipes = read_recipes(input, *plan); !recipes) {
-			return std::unexpected(std::move(recipes.error()));
+		try {
+			std::expected<TransformPlan, Error> plan = decode_plan(input, *header, limit);
+			if (!plan) {
+				return std::unexpected(std::move(plan.error()));
+			}
+			const TransformMemory memory = transform_memory(*header, *plan);
+			if (memory.total(0) > limit) {
+				return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
+								  "the patch needs more memory than allowed"));
+			}
+			if (std::expected<std::vector<std::byte>, Error> recipes = read_recipes(input, *plan);
+			    !recipes) {
+				return std::unexpected(std::move(recipes.error()));
+			}
+			const std::expected<Header, Error> inner = read_inner_header(input, *plan);
+			if (!inner) {
+				return std::unexpected(inner.error());
+			}
+			std::expected<PatchInfo, Error> info =
+				verify_decoded(input, *inner, limit - memory.shared - memory.inner, options);
+			if (!info) {
+				return info;
+			}
+			return transformed_info(*header, *plan, *info);
+		} catch (...) {
+			return std::unexpected(caught_error(input.offset()));
 		}
-		const std::expected<Header, Error> inner = read_inner_header(input, *plan);
-		if (!inner) {
-			return std::unexpected(inner.error());
-		}
-		std::expected<PatchInfo, Error> info =
-			verify_decoded(input, *inner, limit - memory.shared - memory.inner, options);
-		if (!info) {
-			return info;
-		}
-		return transformed_info(*header, *plan, *info);
-	} catch (const std::exception &) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
-	}
+	});
 }
 
 namespace {
@@ -1829,8 +1836,8 @@ std::expected<void, Error> apply_transformed(OldReader old_file, const std::span
 				make_error(ErrorCode::kIo, input.offset(), "writing the new file failed"));
 		}
 		return {};
-	} catch (const std::exception &) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+	} catch (...) {
+		return std::unexpected(caught_error(input.offset()));
 	}
 }
 
@@ -2079,66 +2086,68 @@ std::expected<PatchInfo, Error> verify(std::span<const std::byte> patch, const A
 std::expected<std::vector<std::byte>, Error>
 apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, const ApplyOptions &options) noexcept
 {
-	if (options.threads < 0) {
-		return std::unexpected(
-			detail::make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
-	}
-	std::vector<std::byte> result;
-	const unsigned threads = detail::thread_count(options.threads);
-	// The new file is made whole up front, so it is held to the memory apply may use.
-	const detail::OutputTarget target{
-		.context = &result,
-		.make = [](void *context, std::uint64_t size) noexcept -> std::expected<std::span<std::byte>, Error> {
-			auto &bytes = *static_cast<std::vector<std::byte> *>(context);
-			try {
-				bytes.resize(static_cast<std::size_t>(size));
-			} catch (const std::exception &) {
-				return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
-			}
-			return std::span(bytes);
-		},
-		.reuse = false};
-	std::expected<bool, Error> parallel = detail::apply_parallel(
-		old_data, nullptr, patch, target, options, threads,
-		options.memory_limit != 0 ? options.memory_limit : detail::default_apply_memory_limit());
-	if (!parallel) {
-		return std::unexpected(std::move(parallel.error()));
-	}
-	if (*parallel) {
-		return result;
-	}
-	// Grown as it is written, the result would be copied about twice over. The reservation stops at the size of the
-	// inputs, which the caller holds already, whatever size a patch states.
-	if (const std::expected<PatchInfo, Error> info = inspect(patch); info) {
-		try {
-			result.reserve(static_cast<std::size_t>(
-				std::min<std::uint64_t>(info->new_size, old_data.size() + patch.size())));
-		} catch (const std::exception &) {
-			return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
-		}
-	}
-	bool out_of_memory = false;
-	auto sink = [&](std::span<const std::byte> data) noexcept {
-		try {
-			result.insert(result.end(), data.begin(), data.end());
-			return true;
-		} catch (const std::exception &) {
-			out_of_memory = true;
-			return false;
-		}
-	};
-	detail::SpanSource source{patch};
-	std::expected<void, Error> applied = detail::apply_in_memory(
-		old_data, detail::patch_reader(source), detail::writer(sink), options,
-		threads > 1 ? detail::apply_threads(patch.size(), threads) : detail::ApplyThreads{});
-	if (!applied) {
-		if (out_of_memory) {
+	return detail::guarded([&]() -> std::expected<std::vector<std::byte>, Error> {
+		if (options.threads < 0) {
 			return std::unexpected(
-				detail::make_error(ErrorCode::kOutOfMemory, applied.error().offset, "out of memory"));
+				detail::make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
 		}
-		return std::unexpected(std::move(applied.error()));
-	}
-	return result;
+		std::vector<std::byte> result;
+		const unsigned threads = detail::thread_count(options.threads);
+		// The new file is made whole up front, so it is held to the memory apply may use.
+		const detail::OutputTarget target{.context = &result,
+						  .make = [](void *context, std::uint64_t size) noexcept
+							  -> std::expected<std::span<std::byte>, Error> {
+							  auto &bytes = *static_cast<std::vector<std::byte> *>(context);
+							  try {
+								  bytes.resize(static_cast<std::size_t>(size));
+							  } catch (...) {
+								  return std::unexpected(detail::caught_error());
+							  }
+							  return std::span(bytes);
+						  },
+						  .reuse = false};
+		std::expected<bool, Error> parallel = detail::apply_parallel(
+			old_data, nullptr, patch, target, options, threads,
+			options.memory_limit != 0 ? options.memory_limit : detail::default_apply_memory_limit());
+		if (!parallel) {
+			return std::unexpected(std::move(parallel.error()));
+		}
+		if (*parallel) {
+			return result;
+		}
+		// Grown as it is written, the result would be copied about twice over. The reservation stops at the size of the
+		// inputs, which the caller holds already, whatever size a patch states.
+		if (const std::expected<PatchInfo, Error> info = inspect(patch); info) {
+			try {
+				result.reserve(static_cast<std::size_t>(
+					std::min<std::uint64_t>(info->new_size, old_data.size() + patch.size())));
+			} catch (...) {
+				return std::unexpected(detail::caught_error());
+			}
+		}
+		bool out_of_memory = false;
+		auto sink = [&](std::span<const std::byte> data) noexcept {
+			try {
+				result.insert(result.end(), data.begin(), data.end());
+				return true;
+			} catch (const std::exception &) {
+				out_of_memory = true;
+				return false;
+			}
+		};
+		detail::SpanSource source{patch};
+		std::expected<void, Error> applied = detail::apply_in_memory(
+			old_data, detail::patch_reader(source), detail::writer(sink), options,
+			threads > 1 ? detail::apply_threads(patch.size(), threads) : detail::ApplyThreads{});
+		if (!applied) {
+			if (out_of_memory) {
+				return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory,
+									  applied.error().offset, "out of memory"));
+			}
+			return std::unexpected(std::move(applied.error()));
+		}
+		return result;
+	});
 }
 
 } // namespace weld

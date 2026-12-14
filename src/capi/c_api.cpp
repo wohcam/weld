@@ -1,3 +1,4 @@
+#include "core/error.hpp"
 #include "core/parallel.hpp"
 #include "engine/memory_io.hpp"
 
@@ -13,7 +14,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <expected>
 #include <filesystem>
 #include <new>
@@ -459,6 +459,10 @@ WELD_C_API const char *weld_error_name(int code)
 		return "out of memory";
 	case WELD_ERROR_INVALID_ARGUMENT:
 		return "invalid argument";
+	case WELD_ERROR_BUSY:
+		return "busy";
+	case WELD_ERROR_INTERNAL:
+		return "internal error";
 	default:
 		return "unknown error";
 	}
@@ -472,7 +476,7 @@ WELD_C_API int weld_set_allocator(const weld_allocator *allocator)
 		return status;
 	}
 	if (blocks_out.load(std::memory_order_acquire) != 0) {
-		return WELD_ERROR_EXISTS;
+		return WELD_ERROR_BUSY;
 	}
 	const bool given = read.allocate != nullptr && read.deallocate != nullptr;
 	chosen = given ? read : weld_allocator{};
@@ -511,7 +515,11 @@ WELD_C_API void weld_tree_options_init(weld_tree_options *options, std::size_t s
 
 WELD_C_API weld_cancel *weld_cancel_create(void)
 {
-	return new (std::nothrow) weld_cancel;
+	try {
+		return new weld_cancel;
+	} catch (...) {
+		return nullptr;
+	}
 }
 
 WELD_C_API void weld_cancel_request(weld_cancel *cancel)
@@ -539,11 +547,16 @@ WELD_C_API int weld_inspect(const std::uint8_t *patch, std::size_t patch_size, w
 	if (const int status = check_result(info, error); status != WELD_OK) {
 		return status;
 	}
-	const std::expected<weld::PatchInfo, weld::Error> inspected = weld::inspect(bytes_of(patch, patch_size));
-	if (inspected) {
-		put_result(c_info(*inspected), info);
+	try {
+		const std::expected<weld::PatchInfo, weld::Error> inspected =
+			weld::inspect(bytes_of(patch, patch_size));
+		if (inspected) {
+			put_result(c_info(*inspected), info);
+		}
+		return result(inspected, error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
-	return result(inspected, error);
 }
 
 WELD_C_API int weld_verify(const std::uint8_t *patch, std::size_t patch_size, const weld_apply_options *options,
@@ -567,8 +580,8 @@ WELD_C_API int weld_verify(const std::uint8_t *patch, std::size_t patch_size, co
 			put_result(c_info(*verified), info);
 		}
 		return result(verified, error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -646,8 +659,8 @@ WELD_C_API int weld_apply(const std::uint8_t *old_data, std::size_t old_size, co
 			return true;
 		};
 		return result(weld::apply(old_file, source, sink, apply), error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -671,8 +684,8 @@ WELD_C_API int weld_diff(const std::uint8_t *old_data, std::size_t old_size, con
 		return result(weld::diff(bytes_of(old_data, old_size), bytes_of(new_data, new_size), sink,
 					 diff_options(given, stop)),
 			      error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -705,8 +718,8 @@ WELD_C_API int weld_diff_buffer(const std::uint8_t *old_data, std::size_t old_si
 		*patch = copy;
 		*patch_size = made->size();
 		return done(error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -725,8 +738,8 @@ WELD_C_API int weld_inspect_file(const char *patch, weld_patch_info *info, weld_
 			put_result(c_info(*inspected), info);
 		}
 		return result(inspected, error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -752,8 +765,8 @@ WELD_C_API int weld_verify_file(const char *patch, const char *old_file, const w
 			put_result(c_info(*verified), info);
 		}
 		return result(verified, error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -780,8 +793,8 @@ WELD_C_API int weld_apply_file(const char *old_file, const char *patch, const ch
 		return result(weld::apply_file(*old_path, *patch_path, *new_path, apply_options(given, stop),
 					       file_options(files)),
 			      error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -809,8 +822,8 @@ WELD_C_API int weld_apply_in_place(const char *file, const char *patch, const we
 		return result(weld::apply_in_place(*file_path, *patch_path, apply_options(given, stop),
 						   in_place_options),
 			      error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -837,8 +850,8 @@ WELD_C_API int weld_diff_file(const char *old_file, const char *new_file, const 
 		return result(weld::diff_file(*old_path, *new_path, *patch_path, diff_options(given, stop),
 					      file_options(files)),
 			      error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -865,8 +878,8 @@ WELD_C_API int weld_diff_tree(const char *old_tree, const char *new_tree, const 
 		return result(weld::diff_tree(*old_path, *new_path, *patch_path, diff_options(given, stop),
 					      tree_options(trees)),
 			      error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -891,8 +904,8 @@ WELD_C_API int weld_apply_tree(const char *tree, const char *patch, const weld_a
 		return result(weld::apply_tree(*tree_path, *patch_path, apply_options(given, stop),
 					       tree_options(trees)),
 			      error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -908,8 +921,8 @@ WELD_C_API int weld_rollback_tree(const char *tree, const weld_tree_options *tre
 			return status;
 		}
 		return result(weld::rollback_tree(*tree_path, tree_options(trees)), error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -933,8 +946,8 @@ WELD_C_API int weld_inspect_tree(const char *patch, weld_tree_info *info, weld_p
 			put_result(c_info(inspected->patch), patch_info);
 		}
 		return result(inspected, error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 
@@ -964,8 +977,8 @@ WELD_C_API int weld_verify_tree(const char *patch, const char *old_tree, const w
 			put_result(c_info(verified->patch), patch_info);
 		}
 		return result(verified, error);
-	} catch (const std::exception &) {
-		return out_of_memory(error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
 	}
 }
 

@@ -39,6 +39,8 @@ const (
 	Cancelled
 	OutOfMemory
 	InvalidArgument
+	Busy
+	Internal
 )
 
 // Error is a failed call: its code, the bytes of the patch read when it was found, and what went wrong.

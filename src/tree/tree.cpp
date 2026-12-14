@@ -23,7 +23,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -330,8 +329,8 @@ std::expected<void, Error> hash_files(const fs::path &root, std::span<Scanned> e
 				hasher.update(part);
 			}
 			entry.hash = hasher.digest();
-		} catch (const std::exception &) {
-			errors[i] = make_error(ErrorCode::kOutOfMemory, 0, "out of memory");
+		} catch (...) {
+			errors[i] = caught_error();
 		}
 	});
 	if (stop.stop_requested()) {
@@ -367,8 +366,8 @@ std::expected<void, Error> read_files(std::span<const fs::path> places, std::spa
 			if (!read) {
 				errors[i] = std::move(read.error());
 			}
-		} catch (const std::exception &) {
-			errors[i] = make_error(ErrorCode::kOutOfMemory, 0, "out of memory");
+		} catch (...) {
+			errors[i] = caught_error();
 		}
 	});
 	if (stop.stop_requested()) {
@@ -1721,8 +1720,8 @@ std::expected<void, Error> apply_tree(const fs::path &tree, const fs::path &patc
 {
 	try {
 		return run_apply(tree, patch, options, tree_options, faults);
-	} catch (const std::exception &) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	} catch (...) {
+		return std::unexpected(caught_error());
 	}
 }
 
@@ -1731,8 +1730,8 @@ std::expected<void, Error> rollback_tree(const fs::path &tree, const TreeOptions
 {
 	try {
 		return run_rollback(tree, tree_options, faults);
-	} catch (const std::exception &) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	} catch (...) {
+		return std::unexpected(caught_error());
 	}
 }
 
@@ -1746,8 +1745,8 @@ std::expected<void, Error> diff_tree(const std::filesystem::path &old_tree, cons
 {
 	try {
 		return detail::run_diff(old_tree, new_tree, patch, options, tree_options);
-	} catch (const std::exception &) {
-		return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	} catch (...) {
+		return std::unexpected(detail::caught_error());
 	}
 }
 
@@ -1770,8 +1769,8 @@ std::expected<TreeInfo, Error> inspect_tree(const std::filesystem::path &patch) 
 			return std::unexpected(std::move(read.error()));
 		}
 		return detail::info_of(*read);
-	} catch (const std::exception &) {
-		return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	} catch (...) {
+		return std::unexpected(detail::caught_error());
 	}
 }
 
@@ -1793,8 +1792,8 @@ std::expected<TreeInfo, Error> verify_tree(const std::filesystem::path &patch, c
 			return std::unexpected(std::move(checked.error()));
 		}
 		return detail::info_of(*read);
-	} catch (const std::exception &) {
-		return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	} catch (...) {
+		return std::unexpected(detail::caught_error());
 	}
 }
 

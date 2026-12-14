@@ -190,7 +190,7 @@ int main(void)
 		diff_options.threads = 1;
 		CHECK(weld_diff_buffer(old_data, kSize, new_data, kSize, &patch, &patch_size, &diff_options, &error) ==
 		      WELD_OK);
-		CHECK(weld_set_allocator(NULL) == WELD_ERROR_EXISTS);
+		CHECK(weld_set_allocator(NULL) == WELD_ERROR_BUSY);
 		weld_apply_options_init(&apply_options, sizeof apply_options);
 		apply_options.threads = 1;
 		CHECK(weld_apply(old_data, kSize, patch, patch_size, rebuilt, kSize, &apply_options, &error) ==

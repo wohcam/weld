@@ -1,6 +1,8 @@
+#include "core/error.hpp"
 #include "test_data.hpp"
 
 #include <weld/c.h>
+#include <weld/error.hpp>
 #include <weld/file.hpp>
 #include <weld/patch.hpp>
 #include <weld/tree.hpp>
@@ -16,8 +18,11 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <new>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -233,9 +238,50 @@ TEST(CInterface, ReportsErrors)
 	EXPECT_EQ(weld_apply_file(nullptr, "patch", "new", nullptr, nullptr, &error), WELD_ERROR_INVALID_ARGUMENT);
 	EXPECT_EQ(weld_inspect_file("no such patch.weld", nullptr, &error), WELD_ERROR_IO);
 	EXPECT_STREQ(weld_error_name(WELD_ERROR_OLD_MISMATCH), "old file mismatch");
+	EXPECT_STREQ(weld_error_name(WELD_ERROR_BUSY), "busy");
+	EXPECT_STREQ(weld_error_name(WELD_ERROR_INTERNAL), "internal error");
 	EXPECT_STREQ(weld_error_name(99), "unknown error");
 	// Linked statically, weld uses the program's operator new.
 	EXPECT_EQ(weld_set_allocator(nullptr), WELD_ERROR_UNSUPPORTED);
+}
+
+// clang-cl's AddressSanitizer with -fsanitize=fuzzer-no-link stops the process at a breakpoint when an exception is
+// thrown, even one the program catches.
+constexpr bool kThrowingStopsTheProcess =
+#if defined(_WIN32) && defined(__clang__) && defined(__SANITIZE_ADDRESS__)
+	__has_feature(coverage_sanitizer);
+#else
+	false;
+#endif
+
+template<class Throw> weld::Error caught(const Throw &thrower)
+{
+	try {
+		thrower();
+	} catch (...) {
+		return weld::detail::caught_error();
+	}
+	return {};
+}
+
+TEST(Errors, EachExceptionMapsToOneCode)
+{
+	if (kThrowingStopsTheProcess) {
+		GTEST_SKIP() << "an exception stops the process in this build";
+	}
+	using weld::ErrorCode;
+	EXPECT_EQ(caught([] { throw std::bad_alloc(); }).code, ErrorCode::kOutOfMemory);
+	EXPECT_EQ(caught([] { throw std::bad_array_new_length(); }).code, ErrorCode::kOutOfMemory);
+	EXPECT_EQ(caught([] { throw std::length_error("too long"); }).code, ErrorCode::kOutOfMemory);
+	const weld::Error io = caught(
+		[] { throw std::filesystem::filesystem_error("cannot", std::error_code(2, std::system_category())); });
+	EXPECT_EQ(io.code, ErrorCode::kIo);
+	EXPECT_EQ(io.system_error, 2U);
+	EXPECT_EQ(caught([] { throw std::system_error(std::error_code(5, std::system_category())); }).code,
+		  ErrorCode::kIo);
+	EXPECT_EQ(caught([] { throw std::runtime_error("unexpected"); }).code, ErrorCode::kInternal);
+	EXPECT_EQ(caught([] { throw 42; }).code, ErrorCode::kInternal);
+	EXPECT_EQ(weld::Error{}.code, ErrorCode::kInternal);
 }
 
 TEST(CInterface, WritesTheWholeErrorWithTheSystemCode)

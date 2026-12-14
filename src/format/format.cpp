@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <expected>
 #include <limits>
 #include <memory>
@@ -432,8 +431,8 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 		std::shared_ptr<std::vector<ExeElement>> listed;
 		try {
 			listed = std::make_shared<std::vector<ExeElement>>();
-		} catch (const std::exception &) {
-			return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+		} catch (...) {
+			return std::unexpected(caught_error(input.offset()));
 		}
 		std::uint64_t end = 0;
 		for (std::uint64_t i = 0; i < count; ++i) {
@@ -476,9 +475,8 @@ std::expected<Header, Error> decode_header(PatchInput &input) noexcept
 			exe.table_entries += element.table_entries;
 			try {
 				listed->push_back(element);
-			} catch (const std::exception &) {
-				return std::unexpected(
-					make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+			} catch (...) {
+				return std::unexpected(caught_error(input.offset()));
 			}
 		}
 		exe.format = listed->front().format;

@@ -114,8 +114,7 @@ Error system_error(std::string_view what, const std::filesystem::path &path, std
 	} catch (const std::exception &) {
 		out = make_error(ErrorCode::kIo, 0, what);
 	}
-	// Both the system and the generic category hold errno values here.
-	out.system_error = static_cast<std::uint32_t>(error.value());
+	out.system_error = system_code(error);
 	return out;
 }
 

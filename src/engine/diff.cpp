@@ -29,7 +29,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <expected>
 #include <iterator>
 #include <limits>
@@ -1347,8 +1346,8 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 			return std::unexpected(std::move(checked.error()));
 		}
 		return std::move(*transformed);
-	} catch (const std::exception &) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	} catch (...) {
+		return std::unexpected(caught_error());
 	}
 }
 
@@ -1359,8 +1358,8 @@ std::expected<std::vector<std::byte>, Error> diff_executable(std::span<const std
 {
 	try {
 		return executable_patch(old_data, new_data, map, resolved(options), layout);
-	} catch (const std::exception &) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	} catch (...) {
+		return std::unexpected(caught_error());
 	}
 }
 

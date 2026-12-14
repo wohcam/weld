@@ -19,7 +19,6 @@ import std;
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <expected>
 #include <limits>
 #include <optional>
@@ -236,8 +235,8 @@ std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header 
 			return malformed("new's streams are too large");
 		}
 		plan.new_plain_size = header.new_size - compressed_total + plain_total;
-	} catch (const std::exception &) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, input.offset(), "out of memory"));
+	} catch (...) {
+		return std::unexpected(caught_error(input.offset()));
 	}
 	std::expected<Frame, Error> frame = get_frame(input, header.flags);
 	if (!frame) {

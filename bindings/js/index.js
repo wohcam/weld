@@ -6,7 +6,7 @@ const addon = require(process.env.WELD_NODE_ADDON || path.join(__dirname, 'build
 
 const ErrorCode = Object.freeze({
   INVALID_PATCH: 1, UNSUPPORTED: 2, LIMITS: 3, OLD_MISMATCH: 4, NEW_MISMATCH: 5, IO: 6, EXISTS: 7, CANCELLED: 8,
-  OUT_OF_MEMORY: 9, INVALID_ARGUMENT: 10,
+  OUT_OF_MEMORY: 9, INVALID_ARGUMENT: 10, BUSY: 11, INTERNAL: 12,
 });
 const Phase = Object.freeze({ SEARCH: 0, ENCODE: 1, CHECK: 2, REBUILD: 3, WRITE: 4, SCAN: 5, STAGE: 6, COMMIT: 7 });
 const Profile = Object.freeze({ BALANCED: 0, FAST: 1, MAX: 2 });

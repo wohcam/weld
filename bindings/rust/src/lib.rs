@@ -242,6 +242,8 @@ pub enum ErrorCode {
     Cancelled,
     OutOfMemory,
     InvalidArgument,
+    Busy,
+    Internal,
     Unknown(i32),
 }
 
@@ -258,6 +260,8 @@ impl ErrorCode {
             8 => Self::Cancelled,
             9 => Self::OutOfMemory,
             10 => Self::InvalidArgument,
+            11 => Self::Busy,
+            12 => Self::Internal,
             other => Self::Unknown(other),
         }
     }

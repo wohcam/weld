@@ -36,6 +36,8 @@ class ErrorCode(enum.IntEnum):
     CANCELLED = 8
     OUT_OF_MEMORY = 9
     INVALID_ARGUMENT = 10
+    BUSY = 11
+    INTERNAL = 12
 
 
 class Phase(enum.IntEnum):

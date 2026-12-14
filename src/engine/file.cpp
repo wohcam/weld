@@ -259,168 +259,177 @@ namespace weld {
 
 std::expected<PatchInfo, Error> inspect_file(const std::filesystem::path &patch) noexcept
 {
-	std::expected<detail::InputFile, Error> file = detail::InputFile::open(patch);
-	if (!file) {
-		return std::unexpected(std::move(file.error()));
-	}
-	detail::PatchFile source{&*file};
-	std::expected<PatchInfo, Error> info = inspect(source);
-	if (!info && source.failed) {
-		return std::unexpected(file->error());
-	}
-	return info;
+	return detail::guarded([&]() -> std::expected<PatchInfo, Error> {
+		std::expected<detail::InputFile, Error> file = detail::InputFile::open(patch);
+		if (!file) {
+			return std::unexpected(std::move(file.error()));
+		}
+		detail::PatchFile source{&*file};
+		std::expected<PatchInfo, Error> info = inspect(source);
+		if (!info && source.failed) {
+			return std::unexpected(file->error());
+		}
+		return info;
+	});
 }
 
 std::expected<PatchInfo, Error> verify_file(const std::filesystem::path &patch, const std::filesystem::path &old_file,
 					    const ApplyOptions &options) noexcept
 {
-	if (options.threads < 0) {
-		return std::unexpected(
-			detail::make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
-	}
-	std::expected<detail::InputFile, Error> patch_input = detail::InputFile::open(patch);
-	if (!patch_input) {
-		return std::unexpected(std::move(patch_input.error()));
-	}
-	detail::PatchFile source{&*patch_input};
-	if (old_file.empty()) {
-		std::expected<PatchInfo, Error> info = verify(source, options);
-		if (!info && source.failed) {
-			return std::unexpected(patch_input->error());
+	return detail::guarded([&]() -> std::expected<PatchInfo, Error> {
+		if (options.threads < 0) {
+			return std::unexpected(
+				detail::make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
 		}
-		return info;
-	}
-	std::expected<detail::InputFile, Error> old_input = detail::InputFile::open(old_file);
-	if (!old_input) {
-		return std::unexpected(std::move(old_input.error()));
-	}
-	detail::OldFile old_source{&*old_input};
-	auto discard = [](std::span<const std::byte> /*data*/) noexcept {
-		return true;
-	};
-	const unsigned threads = detail::thread_count(options.threads);
-	std::expected<void, Error> applied = detail::apply_buffered(
-		detail::old_reader(old_source), detail::patch_reader(source), detail::writer(discard), options,
-		threads > 1 ? detail::apply_threads(patch_input->size(), threads) : detail::ApplyThreads{}, {});
-	if (!applied) {
-		const detail::NewFile none{};
-		return std::unexpected(detail::explain(std::move(applied.error()), old_source, source, none));
-	}
-	detail::PatchFile header{&*patch_input};
-	return inspect(header);
+		std::expected<detail::InputFile, Error> patch_input = detail::InputFile::open(patch);
+		if (!patch_input) {
+			return std::unexpected(std::move(patch_input.error()));
+		}
+		detail::PatchFile source{&*patch_input};
+		if (old_file.empty()) {
+			std::expected<PatchInfo, Error> info = verify(source, options);
+			if (!info && source.failed) {
+				return std::unexpected(patch_input->error());
+			}
+			return info;
+		}
+		std::expected<detail::InputFile, Error> old_input = detail::InputFile::open(old_file);
+		if (!old_input) {
+			return std::unexpected(std::move(old_input.error()));
+		}
+		detail::OldFile old_source{&*old_input};
+		auto discard = [](std::span<const std::byte> /*data*/) noexcept {
+			return true;
+		};
+		const unsigned threads = detail::thread_count(options.threads);
+		std::expected<void, Error> applied = detail::apply_buffered(
+			detail::old_reader(old_source), detail::patch_reader(source), detail::writer(discard), options,
+			threads > 1 ? detail::apply_threads(patch_input->size(), threads) : detail::ApplyThreads{}, {});
+		if (!applied) {
+			const detail::NewFile none{};
+			return std::unexpected(detail::explain(std::move(applied.error()), old_source, source, none));
+		}
+		detail::PatchFile header{&*patch_input};
+		return inspect(header);
+	});
 }
 
 std::expected<void, Error> apply_file(const std::filesystem::path &old_file, const std::filesystem::path &patch,
 				      const std::filesystem::path &new_file, const ApplyOptions &options,
 				      const FileOptions &file_options) noexcept
 {
-	if (std::expected<void, Error> checked = detail::check_output(new_file, old_file, patch); !checked) {
-		return checked;
-	}
-	std::expected<detail::InputFile, Error> old_input = detail::InputFile::open(old_file);
-	if (!old_input) {
-		return std::unexpected(std::move(old_input.error()));
-	}
-	std::expected<detail::InputFile, Error> patch_input = detail::InputFile::open(patch);
-	if (!patch_input) {
-		return std::unexpected(std::move(patch_input.error()));
-	}
-	std::expected<detail::OutputFile, Error> output =
-		detail::OutputFile::create(new_file, file_options.overwrite, file_options.flush, file_options.resume);
-	if (!output) {
-		return std::unexpected(std::move(output.error()));
-	}
-	if (options.threads < 0) {
-		return std::unexpected(
-			detail::make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
-	}
+	return detail::guarded([&]() -> std::expected<void, Error> {
+		if (std::expected<void, Error> checked = detail::check_output(new_file, old_file, patch); !checked) {
+			return checked;
+		}
+		std::expected<detail::InputFile, Error> old_input = detail::InputFile::open(old_file);
+		if (!old_input) {
+			return std::unexpected(std::move(old_input.error()));
+		}
+		std::expected<detail::InputFile, Error> patch_input = detail::InputFile::open(patch);
+		if (!patch_input) {
+			return std::unexpected(std::move(patch_input.error()));
+		}
+		std::expected<detail::OutputFile, Error> output = detail::OutputFile::create(
+			new_file, file_options.overwrite, file_options.flush, file_options.resume);
+		if (!output) {
+			return std::unexpected(std::move(output.error()));
+		}
+		if (options.threads < 0) {
+			return std::unexpected(
+				detail::make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
+		}
 #if defined(__linux__) || defined(_WIN32)
-	std::expected<bool, Error> parallel =
-		detail::apply_side_by_side(*old_input, *patch_input, *output, options, file_options);
-	if (!parallel) {
-		return std::unexpected(std::move(parallel.error()));
-	}
-	if (*parallel) {
-		return output->commit();
-	}
+		std::expected<bool, Error> parallel =
+			detail::apply_side_by_side(*old_input, *patch_input, *output, options, file_options);
+		if (!parallel) {
+			return std::unexpected(std::move(parallel.error()));
+		}
+		if (*parallel) {
+			return output->commit();
+		}
 #endif
-	const unsigned threads = detail::thread_count(options.threads);
-	detail::OldFile old_source{&*old_input};
-	detail::PatchFile patch_source{&*patch_input};
-	detail::NewFile sink{&*output};
-	std::expected<void, Error> applied = detail::apply_files(
-		*old_input, old_source, patch_source, sink,
-		threads > 1 ? detail::apply_threads(patch_input->size(), threads) : detail::ApplyThreads{}, options,
-		file_options);
-	if (!applied) {
-		return std::unexpected(detail::explain(std::move(applied.error()), old_source, patch_source, sink));
-	}
-	return output->commit();
+		const unsigned threads = detail::thread_count(options.threads);
+		detail::OldFile old_source{&*old_input};
+		detail::PatchFile patch_source{&*patch_input};
+		detail::NewFile sink{&*output};
+		std::expected<void, Error> applied = detail::apply_files(
+			*old_input, old_source, patch_source, sink,
+			threads > 1 ? detail::apply_threads(patch_input->size(), threads) : detail::ApplyThreads{},
+			options, file_options);
+		if (!applied) {
+			return std::unexpected(
+				detail::explain(std::move(applied.error()), old_source, patch_source, sink));
+		}
+		return output->commit();
+	});
 }
 
 std::expected<void, Error> diff_file(const std::filesystem::path &old_file, const std::filesystem::path &new_file,
 				     const std::filesystem::path &patch, const DiffOptions &options,
 				     const FileOptions &file_options) noexcept
 {
-	if (std::expected<void, Error> checked = detail::check_output(patch, old_file, new_file); !checked) {
-		return checked;
-	}
-	// With a budget the inputs are mapped without reading them ahead and their pages dropped as diff goes. Inputs
-	// larger together than the budget bound the search too.
-	std::uint64_t new_size = 0;
-	bool bounded = false;
-	if (options.memory_budget != 0) {
-		const std::expected<detail::InputFile, Error> old_input = detail::InputFile::open(old_file);
-		const std::expected<detail::InputFile, Error> new_input = detail::InputFile::open(new_file);
-		if (old_input && new_input) {
-			new_size = new_input->size();
-			bounded = old_input->size() + new_size > options.memory_budget;
+	return detail::guarded([&]() -> std::expected<void, Error> {
+		if (std::expected<void, Error> checked = detail::check_output(patch, old_file, new_file); !checked) {
+			return checked;
 		}
-	}
-	const bool dropped = options.memory_budget != 0;
-	std::expected<detail::MappedFile, Error> old_data = detail::MappedFile::open(old_file, !dropped);
-	if (!old_data) {
-		return std::unexpected(std::move(old_data.error()));
-	}
-	std::expected<detail::MappedFile, Error> new_data = detail::MappedFile::open(new_file, !dropped);
-	if (!new_data) {
-		return std::unexpected(std::move(new_data.error()));
-	}
-	std::expected<detail::OutputFile, Error> output =
-		detail::OutputFile::create(patch, file_options.overwrite, file_options.flush);
-	if (!output) {
-		return std::unexpected(std::move(output.error()));
-	}
-	const auto run = [&]() -> std::expected<std::vector<std::byte>, Error> {
-		if (!dropped) {
-			return detail::diff(old_data->bytes(), new_data->bytes(), options, {});
+		// With a budget the inputs are mapped without reading them ahead and their pages dropped as diff goes. Inputs
+		// larger together than the budget bound the search too.
+		std::uint64_t new_size = 0;
+		bool bounded = false;
+		if (options.memory_budget != 0) {
+			const std::expected<detail::InputFile, Error> old_input = detail::InputFile::open(old_file);
+			const std::expected<detail::InputFile, Error> new_input = detail::InputFile::open(new_file);
+			if (old_input && new_input) {
+				new_size = new_input->size();
+				bounded = old_input->size() + new_size > options.memory_budget;
+			}
 		}
-		std::optional<detail::Trimmer> trimmer;
-		try {
-			trimmer.emplace(*old_data, *new_data);
-		} catch (const std::exception &) {
-			return std::unexpected(detail::make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+		const bool dropped = options.memory_budget != 0;
+		std::expected<detail::MappedFile, Error> old_data = detail::MappedFile::open(old_file, !dropped);
+		if (!old_data) {
+			return std::unexpected(std::move(old_data.error()));
 		}
-		detail::DiffLayout layout;
-		layout.inputs_held = detail::kTrimmedInputs;
-		layout.release = detail::drop_resident;
-		if (bounded) {
-			layout.bounded = true;
-			// Chunks small enough that every thread building one at once holds a small share of the budget.
-			layout.chunk_size =
-				std::min(detail::chunk_size_for(new_size),
-					 std::max(detail::kMinChunk, std::bit_floor(options.memory_budget / 256)));
+		std::expected<detail::MappedFile, Error> new_data = detail::MappedFile::open(new_file, !dropped);
+		if (!new_data) {
+			return std::unexpected(std::move(new_data.error()));
 		}
-		return detail::diff(old_data->bytes(), new_data->bytes(), options, layout);
-	};
-	std::expected<std::vector<std::byte>, Error> made = run();
-	if (!made) {
-		return std::unexpected(std::move(made.error()));
-	}
-	if (!output->write(*made)) {
-		return std::unexpected(output->error());
-	}
-	return output->commit();
+		std::expected<detail::OutputFile, Error> output =
+			detail::OutputFile::create(patch, file_options.overwrite, file_options.flush);
+		if (!output) {
+			return std::unexpected(std::move(output.error()));
+		}
+		const auto run = [&]() -> std::expected<std::vector<std::byte>, Error> {
+			if (!dropped) {
+				return detail::diff(old_data->bytes(), new_data->bytes(), options, {});
+			}
+			std::optional<detail::Trimmer> trimmer;
+			try {
+				trimmer.emplace(*old_data, *new_data);
+			} catch (...) {
+				return std::unexpected(detail::caught_error());
+			}
+			detail::DiffLayout layout;
+			layout.inputs_held = detail::kTrimmedInputs;
+			layout.release = detail::drop_resident;
+			if (bounded) {
+				layout.bounded = true;
+				// Chunks small enough that every thread building one at once holds a small share of the budget.
+				layout.chunk_size = std::min(detail::chunk_size_for(new_size),
+							     std::max(detail::kMinChunk,
+								      std::bit_floor(options.memory_budget / 256)));
+			}
+			return detail::diff(old_data->bytes(), new_data->bytes(), options, layout);
+		};
+		std::expected<std::vector<std::byte>, Error> made = run();
+		if (!made) {
+			return std::unexpected(std::move(made.error()));
+		}
+		if (!output->write(*made)) {
+			return std::unexpected(output->error());
+		}
+		return output->commit();
+	});
 }
 
 } // namespace weld

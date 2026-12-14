@@ -24,12 +24,16 @@ WELD_EXPORT enum class ErrorCode : std::uint8_t {
 	kCancelled,
 	kOutOfMemory,
 	kInvalidArgument,
+	// weld_set_allocator while calls run or memory weld allocated is held.
+	kBusy,
+	// An exception that weld did not expect, such as one a callback threw.
+	kInternal,
 };
 
 // The members leave no tail padding, which a std::expected could otherwise lay out differently from one compile to
 // another.
 WELD_EXPORT struct Error {
-	ErrorCode code = ErrorCode::kInvalidArgument;
+	ErrorCode code = ErrorCode::kInternal;
 	// The code of the system call that failed, GetLastError's on Windows and errno elsewhere, or 0 when none did.
 	std::uint32_t system_error = 0;
 	// Bytes of the patch read when the error was found; 0 when the patch is not involved.

@@ -86,8 +86,7 @@ Error system_error(std::string_view what, const std::filesystem::path &path, std
 	} catch (const std::exception &) {
 		out = make_error(ErrorCode::kIo, 0, what);
 	}
-	// A code of the generic category stands for a failure no system call reported.
-	out.system_error = error.category() == std::system_category() ? static_cast<std::uint32_t>(error.value()) : 0;
+	out.system_error = system_code(error);
 	return out;
 }
 

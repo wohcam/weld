@@ -16,6 +16,8 @@ public enum ErrorCode
     Cancelled = 8,
     OutOfMemory = 9,
     InvalidArgument = 10,
+    Busy = 11,
+    Internal = 12,
 }
 
 public enum Phase

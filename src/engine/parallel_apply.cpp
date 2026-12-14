@@ -625,8 +625,8 @@ private:
 	{
 		try {
 			decode(f);
-		} catch (const std::exception &) {
-			fail_frame(f, make_error(ErrorCode::kOutOfMemory, plan_.frame_at[f], "out of memory"));
+		} catch (...) {
+			fail_frame(f, caught_error(plan_.frame_at[f]));
 		}
 	}
 
@@ -890,8 +890,8 @@ std::expected<bool, Error> apply_parallel(std::span<const std::byte> old_data, R
 			return std::unexpected(std::move(applied.error()));
 		}
 		return true;
-	} catch (const std::exception &) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	} catch (...) {
+		return std::unexpected(caught_error());
 	}
 }
 
@@ -978,9 +978,8 @@ std::expected<DecodedPatch, Error> decode_patch(std::span<const std::byte> old_d
 					frame_errors[task] =
 						make_error(fault->code, plan->frame_at[f] + fault->at, fault->what);
 				}
-			} catch (const std::exception &) {
-				frame_errors[task] =
-					make_error(ErrorCode::kOutOfMemory, plan->frame_at[f], "out of memory");
+			} catch (...) {
+				frame_errors[task] = caught_error(plan->frame_at[f]);
 			}
 		});
 		if (options.stop.stop_requested()) {
@@ -1025,8 +1024,8 @@ std::expected<DecodedPatch, Error> decode_patch(std::span<const std::byte> old_d
 		}
 		decoded.memory = add(plan->memory, times(decoded.overlay.size(), sizeof(OverlayField)));
 		return decoded;
-	} catch (const std::exception &) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	} catch (...) {
+		return std::unexpected(caught_error());
 	}
 }
 

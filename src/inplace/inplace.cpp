@@ -364,8 +364,8 @@ std::optional<Error> rebuild_all(const DecodedPatch &patch, std::span<const std:
 	workers.run(chunks.size(), [&](std::size_t i) {
 		try {
 			errors[i] = rebuild(patch, chunks[i], i == 0 ? first : from, outs[i]);
-		} catch (const std::exception &) {
-			errors[i] = make_error(ErrorCode::kOutOfMemory, 0, "out of memory");
+		} catch (...) {
+			errors[i] = caught_error();
 		}
 	});
 	for (const std::optional<Error> &error : errors) {
@@ -1356,8 +1356,8 @@ std::expected<void, Error> apply_in_place(const std::filesystem::path &file, con
 		}
 		InPlace run(file, journal, patch_bytes, options, in_place, faults);
 		return run.run();
-	} catch (const std::exception &) {
-		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+	} catch (...) {
+		return std::unexpected(caught_error());
 	}
 }
 

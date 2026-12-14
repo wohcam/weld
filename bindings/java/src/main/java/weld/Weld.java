@@ -21,7 +21,7 @@ public final class Weld {
 
     public enum ErrorCode {
         INVALID_PATCH, UNSUPPORTED, LIMITS, OLD_MISMATCH, NEW_MISMATCH, IO, EXISTS, CANCELLED, OUT_OF_MEMORY,
-        INVALID_ARGUMENT;
+        INVALID_ARGUMENT, BUSY, INTERNAL;
 
         static ErrorCode of(int code) {
             return code >= 1 && code <= values().length ? values()[code - 1] : INVALID_ARGUMENT;

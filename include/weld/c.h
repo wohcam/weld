@@ -39,7 +39,9 @@ enum {
 	WELD_ERROR_EXISTS = 7,
 	WELD_ERROR_CANCELLED = 8,
 	WELD_ERROR_OUT_OF_MEMORY = 9,
-	WELD_ERROR_INVALID_ARGUMENT = 10
+	WELD_ERROR_INVALID_ARGUMENT = 10,
+	WELD_ERROR_BUSY = 11,
+	WELD_ERROR_INTERNAL = 12
 };
 
 /* As weld::Profile. */
@@ -201,7 +203,7 @@ WELD_C_API const char *weld_error_name(int code);
 
 /* Sends every allocation the shared library makes from now on, the buffers it returns included, to allocator, or
    back to the C heap for null. Call it while no weld call runs and nothing weld allocated is held, or it returns
-   WELD_ERROR_EXISTS. A program that links weld statically keeps its own operator new, and gets
+   WELD_ERROR_BUSY. A program that links weld statically keeps its own operator new, and gets
    WELD_ERROR_UNSUPPORTED. */
 WELD_C_API int weld_set_allocator(const weld_allocator *allocator);
 
