@@ -61,6 +61,17 @@ jobs:
           restore-keys: vcpkg-${{ matrix.preset }}-
       - run: cmake --version
       - run: cmake --workflow --preset ${{ matrix.preset }}
+      # The Node.js addon links against an import library made from bindings/js/node.def, so only the Node-API
+      # headers come from npm.
+      - name: JavaScript binding
+        if: matrix.preset == 'msvc-release'
+        shell: pwsh
+        run: |
+          npm install --no-save --prefix "$env:RUNNER_TEMP\napi" node-api-headers@1
+          cmake --preset msvc-release -B build/js -DWELD_BUILD_SHARED=ON -DWELD_BUILD_TESTS=OFF `
+            -DWELD_TEST_BINDINGS=ON "-DWELD_NODE_API=$env:RUNNER_TEMP\napi\node_modules\node-api-headers\include"
+          cmake --build build/js --target weld_node
+          ctest --test-dir build/js -R binding_js --output-on-failure
 
   hygiene:
     name: hygiene (format, layout, secrets)
@@ -461,6 +472,17 @@ jobs:
             -DCMAKE_C_COMPILER="$llvm/clang" -DCMAKE_CXX_COMPILER="$llvm/clang++" -DWELD_BUILD_SHARED=ON
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure
+      - name: JavaScript binding
+        run: |
+          npm install --no-save --prefix "$RUNNER_TEMP/napi" node-api-headers@1
+          llvm="$(brew --prefix llvm)/bin"
+          cmake -S . -B build-js -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DCMAKE_C_COMPILER="$llvm/clang" \
+            -DCMAKE_CXX_COMPILER="$llvm/clang++" -DWELD_BUILD_SHARED=ON -DWELD_BUILD_TESTS=OFF \
+            -DWELD_TEST_BINDINGS=ON -DWELD_NODE_API="$RUNNER_TEMP/napi/node_modules/node-api-headers/include"
+          cmake --build build-js --target weld_node
+          ctest --test-dir build-js -R binding_js --output-on-failure
 
   freebsd:
     name: freebsd x64 clang

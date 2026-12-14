@@ -85,11 +85,29 @@ else()
 endif()
 
 find_program(WELD_NODE node)
-find_path(WELD_NODE_API node_api.h PATH_SUFFIXES node include/node)
+# Node-API is the same in every Node version's headers, so any node-gyp has fetched will do.
+file(GLOB node_gyp_headers LIST_DIRECTORIES true "$ENV{LOCALAPPDATA}/node-gyp/Cache/*/include/node"
+	"$ENV{HOME}/.cache/node-gyp/*/include/node" "$ENV{HOME}/Library/Caches/node-gyp/*/include/node")
+find_path(WELD_NODE_API node_api.h PATH_SUFFIXES node include/node HINTS ${node_gyp_headers})
 if(WELD_NODE AND WELD_NODE_API)
 	add_library(weld_node MODULE js/src/weld_node.c)
 	target_include_directories(weld_node PRIVATE "${WELD_NODE_API}")
 	target_link_libraries(weld_node PRIVATE weld_shared)
+	if(WIN32)
+		# node.exe exports Node-API itself: an import library of the functions the addon calls, made here, stands in
+		# for the node.lib that node-gyp would download.
+		set(node_lib "${CMAKE_CURRENT_BINARY_DIR}/node.lib")
+		set(node_def "${CMAKE_CURRENT_SOURCE_DIR}/js/node.def")
+		set(machine "$<IF:$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},ARM64>,ARM64,X64>")
+		add_custom_command(OUTPUT "${node_lib}" COMMAND "${CMAKE_AR}" /nologo "/def:${node_def}" "/out:${node_lib}"
+			"/machine:${machine}" DEPENDS "${node_def}" VERBATIM)
+		add_custom_target(weld_node_import DEPENDS "${node_lib}")
+		add_dependencies(weld_node weld_node_import)
+		target_link_libraries(weld_node PRIVATE "${node_lib}")
+	elseif(APPLE)
+		# The functions come from the node executable that loads the addon.
+		target_link_options(weld_node PRIVATE "LINKER:-undefined,dynamic_lookup")
+	endif()
 	set_target_properties(weld_node PROPERTIES PREFIX "" SUFFIX ".node" OUTPUT_NAME weld)
 	weld_binding_test(js COMMAND "${WELD_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/js/test/weld.test.js"
 		ENVIRONMENT "WELD_NODE_ADDON=$<TARGET_FILE:weld_node>")
