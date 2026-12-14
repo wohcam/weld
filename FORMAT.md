@@ -985,10 +985,11 @@ field.
 `table_entries` counts what the rules hold while they read old: 5 units per section header, 2 per
 program header (2 for a PE file's target range, even when it is empty), 1 per possible relocated
 place, whether it maps or not (every `DIR64` entry of a PE file, `HIGHLOW` in PE32; every place an ELF `SHT_RELR`
-entry relocates and every RELATIVE entry), 1 per PE function entry, x86-64 or ARM64, and
-for ELF 2 per
-CIE, 1 per FDE, and 1 per `pc_begin` read above whose own offset maps back to an address, counted
-before repeated starts and starts that map to no offset are dropped. A PE file whose base
+entry relocates and every RELATIVE entry), 1 per PE function entry, x86-64 or ARM64, and 1 more per
+entry of an x86-64 file, whose instruction sweep holds each entry's start, and for ELF 2 per
+CIE, 1 per FDE, and, in an x86 or x86-64 file only, 1 per `pc_begin` read above whose own offset maps
+back to an address, for the sweep, counted before repeated starts and starts that map to no offset
+are dropped. A PE file whose base
 relocation directory is used adds 1 per relocated place after repeated ones are dropped, for the
 rebuilt table. A Mach-O file counts 5 per section header, 4 per segment, 1 per rebase of type 1 and 2
 per chained place, and for `__eh_frame` as ELF does. A WebAssembly module counts 2 per function

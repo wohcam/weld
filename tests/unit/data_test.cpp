@@ -1,4 +1,7 @@
+#include "engine/memory_io.hpp"
+#include "exe/exe_image.hpp"
 #include "fixture_data.hpp"
+#include "format/format.hpp"
 #include "transform/deflate.hpp"
 #include "transform/transform.hpp"
 
@@ -6,14 +9,18 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <optional>
 #include <random>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -113,6 +120,76 @@ TEST(DataPairs, FrozenRecipesHoldFixesAndCheckpoints)
 	EXPECT_GT(total.block_fixes, 0U);
 	EXPECT_GT(total.checkpoints, 0U);
 	EXPECT_EQ(weld::inspect(weld_test::read_fixture("recipes.weld"))->compressed_streams, 2U);
+}
+
+std::uint64_t table_entries_of(const std::vector<std::byte> &patch)
+{
+	std::array<std::byte, weld::detail::kHeaderBufferSize> buffer{};
+	weld::detail::SpanSource source{patch};
+	weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
+	const std::expected<weld::detail::Header, weld::Error> header = weld::detail::decode_header(input);
+	return header ? header->exe.table_entries : 0;
+}
+
+// CIE and FDE records of an .eh_frame range, up to its zero terminator.
+std::pair<std::uint64_t, std::uint64_t> eh_records(std::span<const std::byte> file, weld::detail::Range range)
+{
+	std::uint64_t cies = 0;
+	std::uint64_t fdes = 0;
+	for (std::uint64_t at = range.offset; at + 8 <= range.offset + range.size;) {
+		const std::uint64_t length = weld::detail::load_le(file, at, 4);
+		if (length == 0) {
+			break;
+		}
+		++(weld::detail::load_le(file, at + 4, 4) == 0 ? cies : fdes);
+		at += 4 + length;
+	}
+	return {cies, fdes};
+}
+
+// table_entries as the appendix counts it, pinned for one frozen patch of each executable format, and worked out from
+// the old file for an x86-64 PE file, which counts each function entry twice, and an ARM64 ELF file, which counts
+// nothing per pc_begin.
+TEST(DataPairs, TableEntriesAreCountedAsTheAppendixSays)
+{
+	constexpr std::pair<std::string_view, std::uint64_t> kPinned[] = {
+		{"exe/pe-shifted.weld", 285},
+		{"exe/elf-pie-shifted.weld", 272},
+		{"exe/elf-exec-shifted.weld", 135},
+		{"exe/arm64-pe-shifted.weld", 252},
+		{"exe/arm64-elf-pie-shifted.weld", 239},
+		{"exe/arm64-macho-chained-shifted.weld", 247},
+		{"exe/macho-shifted.weld", 158},
+		{"exe/universal-shifted.weld", 151},
+		{"exe/x86-pe-shifted.weld", 972},
+		{"exe/x86-elf-pie-shifted.weld", 277},
+		{"exe/arm-elf-pie-shifted.weld", 204},
+		{"exe/riscv64-elf-pie-shifted.weld", 246},
+		{"exe/wasm-inserted.weld", 70},
+		{"exe/dex-shifted.weld", 128},
+		{"exe/cil-shifted.weld", 485},
+	};
+	for (const auto &[patch, entries] : kPinned) {
+		EXPECT_EQ(table_entries_of(weld_test::read_fixture(patch)), entries) << patch;
+	}
+	const std::vector<std::byte> pe = weld_test::read_fixture("exe/pe-base.exe");
+	const auto pe_image = weld::detail::parse_image(pe);
+	ASSERT_TRUE(pe_image.has_value());
+	const std::uint64_t places = pe_image->relocated.size();
+	const std::uint64_t entries = pe_image->pdata.size / 12;
+	EXPECT_GT(entries, 0U);
+	EXPECT_GT(pe_image->base_relocations.size, 0U);
+	EXPECT_EQ(table_entries_of(weld_test::read_fixture("exe/pe-shifted.weld")),
+		  (5 * weld::detail::load_le(pe, weld::detail::load_le(pe, 0x3C, 4) + 6, 2)) + 2 + places +
+			  (2 * entries) + places);
+	const std::vector<std::byte> elf = weld_test::read_fixture("exe/arm64-elf-pie-base.elf");
+	const auto elf_image = weld::detail::parse_image(elf);
+	ASSERT_TRUE(elf_image.has_value());
+	const auto [cies, fdes] = eh_records(elf, elf_image->eh_frame);
+	EXPECT_GT(fdes, 0U);
+	EXPECT_EQ(table_entries_of(weld_test::read_fixture("exe/arm64-elf-pie-shifted.weld")),
+		  (5 * weld::detail::load_le(elf, 60, 2)) + (2 * weld::detail::load_le(elf, 56, 2)) +
+			  elf_image->relocated.size() + (2 * cies) + fdes);
 }
 
 TEST(DataPairs, ReadsFrozenTreePatch)
