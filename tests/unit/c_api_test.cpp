@@ -1,12 +1,16 @@
 #include "test_data.hpp"
 
 #include <weld/c.h>
+#include <weld/patch.hpp>
+#include <weld/tree.hpp>
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -65,6 +69,81 @@ std::string utf8(const fs::path &path)
 	return {text.begin(), text.end()};
 }
 
+// T as a caller built against a newer header has it: the library's struct and then fields it does not know.
+template<class T> struct Newer {
+	T known;
+	std::array<unsigned char, 16> later;
+};
+
+template<class T> Newer<T> zero_newer()
+{
+	Newer<T> newer{};
+	std::memset(static_cast<void *>(&newer), 0, sizeof(newer));
+	newer.known.size = sizeof(newer);
+	return newer;
+}
+
+template<class T> T zero_sized()
+{
+	T out{};
+	std::memset(static_cast<void *>(&out), 0, sizeof(out));
+	out.size = sizeof(out);
+	return out;
+}
+
+// The size rules of an options struct, through call, which makes a call with the options given and returns its
+// status: zero-filled with its size set it succeeds, as it does larger with zeros past the library's struct; a byte
+// there that is not zero is unsupported; a size below the struct's or above 4096 is an invalid argument.
+template<class T, class Call> void expect_options_sizes(const Call &call)
+{
+	T options = zero_sized<T>();
+	EXPECT_EQ(call(&options), WELD_OK);
+	Newer<T> newer = zero_newer<T>();
+	EXPECT_EQ(call(&newer.known), WELD_OK);
+	newer.later.back() = 1;
+	EXPECT_EQ(call(&newer.known), WELD_ERROR_UNSUPPORTED);
+	options.size = sizeof(T) - 1;
+	EXPECT_EQ(call(&options), WELD_ERROR_INVALID_ARGUMENT);
+	options.size = 4097;
+	EXPECT_EQ(call(&options), WELD_ERROR_INVALID_ARGUMENT);
+}
+
+// An init function zeros the size it is given and stores it, leaving the bytes after it alone.
+template<class T> void expect_init(void (*init)(T *, std::size_t))
+{
+	T options{};
+	std::memset(static_cast<void *>(&options), 0xA5, sizeof(options));
+	const std::size_t part = sizeof(std::size_t) + 4;
+	init(&options, part);
+	std::array<unsigned char, sizeof(T)> bytes{};
+	std::memcpy(bytes.data(), &options, sizeof(T));
+	EXPECT_EQ(options.size, part);
+	EXPECT_TRUE(std::all_of(bytes.begin() + sizeof(std::size_t), bytes.begin() + part,
+				[](unsigned char b) { return b == 0; }));
+	EXPECT_TRUE(std::all_of(bytes.begin() + part, bytes.end(), [](unsigned char b) { return b == 0xA5; }));
+	init(&options, sizeof(options));
+	std::memcpy(bytes.data(), &options, sizeof(T));
+	EXPECT_EQ(options.size, sizeof(T));
+	EXPECT_TRUE(
+		std::all_of(bytes.begin() + sizeof(std::size_t), bytes.end(), [](unsigned char b) { return b == 0; }));
+}
+
+// The size rules of a result struct, through call, which makes a call that fills the result given and returns its
+// status: a size below the struct's is an invalid argument, and of a larger struct the library writes its own and
+// says so in size.
+template<class T, class Call> void expect_result_sizes(const Call &call)
+{
+	T info = zero_sized<T>();
+	EXPECT_EQ(call(&info), WELD_OK);
+	Newer<T> newer = zero_newer<T>();
+	newer.later.fill(0x5A);
+	EXPECT_EQ(call(&newer.known), WELD_OK);
+	EXPECT_EQ(newer.known.size, sizeof(T));
+	EXPECT_TRUE(std::ranges::all_of(newer.later, [](unsigned char b) { return b == 0x5A; }));
+	info.size = sizeof(T) - 1;
+	EXPECT_EQ(call(&info), WELD_ERROR_INVALID_ARGUMENT);
+}
+
 TEST(CInterface, DiffsAndAppliesBuffers)
 {
 	const Bytes old_data = weld_test::random_bytes(3U << 20U, 1, 64);
@@ -78,7 +157,7 @@ TEST(CInterface, DiffsAndAppliesBuffers)
 	EXPECT_GT(info.chunks, 1U);
 	for (const int threads : {1, 4}) {
 		weld_apply_options options{};
-		weld_apply_options_init(&options);
+		weld_apply_options_init(&options, sizeof(options));
 		options.threads = threads;
 		Bytes out(new_data.size());
 		ASSERT_EQ(weld_apply(data_of(old_data), old_data.size(), data_of(patch), patch.size(),
@@ -89,17 +168,56 @@ TEST(CInterface, DiffsAndAppliesBuffers)
 	}
 }
 
-TEST(CInterface, FillsOnlyWhatAShorterInfoHolds)
+TEST(CInterface, InitFunctionsZeroTheSizeTheyAreGiven)
+{
+	expect_init(weld_diff_options_init);
+	expect_init(weld_apply_options_init);
+	expect_init(weld_file_options_init);
+	expect_init(weld_in_place_options_init);
+	expect_init(weld_tree_options_init);
+}
+
+TEST(CInterface, ZeroedOptionsAreTheDefaultsAndTheirSizesAreChecked)
+{
+	const Bytes old_data = weld_test::random_bytes(20000, 3, 64);
+	const Bytes new_data = weld_test::mutate(old_data, 4);
+	const Bytes patch = diff_of(old_data, new_data);
+	EXPECT_EQ(patch, weld::diff(old_data, new_data).value_or(Bytes{}));
+	expect_options_sizes<weld_diff_options>([&](const weld_diff_options *options) {
+		std::uint8_t *out = nullptr;
+		std::size_t size = 0;
+		const int status = weld_diff_buffer(data_of(old_data), old_data.size(), data_of(new_data),
+						    new_data.size(), &out, &size, options, nullptr);
+		EXPECT_TRUE(status != WELD_OK || Bytes(reinterpret_cast<const std::byte *>(out),
+						       reinterpret_cast<const std::byte *>(out) + size) == patch);
+		weld_free(out);
+		return status;
+	});
+	Bytes wrong_old = old_data;
+	wrong_old[5] ^= std::byte{1};
+	expect_options_sizes<weld_apply_options>([&](const weld_apply_options *options) {
+		Bytes out(new_data.size());
+		const int status = weld_apply(data_of(old_data), old_data.size(), data_of(patch), patch.size(),
+					      reinterpret_cast<std::uint8_t *>(out.data()), out.size(), options,
+					      nullptr);
+		EXPECT_TRUE(status != WELD_OK || out == new_data);
+		// The old file's hash is checked by default.
+		const int wrong = weld_apply(data_of(wrong_old), wrong_old.size(), data_of(patch), patch.size(),
+					     reinterpret_cast<std::uint8_t *>(out.data()), out.size(), options,
+					     nullptr);
+		return status == WELD_OK && wrong != WELD_ERROR_OLD_MISMATCH ? -1 : status;
+	});
+}
+
+TEST(CInterface, ResultSizesAreCheckedAndWrittenBack)
 {
 	const Bytes old_data = weld_test::random_bytes(5000, 3, 64);
 	const Bytes patch = diff_of(old_data, weld_test::mutate(old_data, 4));
-	weld_patch_info info{};
-	info.size = offsetof(weld_patch_info, new_size);
-	info.new_size = 77;
-	ASSERT_EQ(weld_inspect(data_of(patch), patch.size(), &info, nullptr), WELD_OK);
-	EXPECT_EQ(info.old_size, old_data.size());
-	EXPECT_EQ(info.new_size, 77U);
-	EXPECT_EQ(info.size, offsetof(weld_patch_info, new_size));
+	expect_result_sizes<weld_patch_info>([&](weld_patch_info *info) {
+		const int status = weld_inspect(data_of(patch), patch.size(), info, nullptr);
+		EXPECT_TRUE(status != WELD_OK || info->old_size == old_data.size());
+		return status;
+	});
 }
 
 TEST(CInterface, ReportsErrors)
@@ -124,7 +242,7 @@ TEST(CInterface, ProgressAndCancelStopACall)
 	const Bytes old_data = weld_test::random_bytes(2U << 20U, 6, 64);
 	const Bytes new_data = weld_test::mutate(old_data, 7, 20);
 	weld_diff_options options{};
-	weld_diff_options_init(&options);
+	weld_diff_options_init(&options, sizeof(options));
 	std::vector<weld_progress> seen;
 	options.progress = [](void *context, const weld_progress *progress) {
 		static_cast<std::vector<weld_progress> *>(context)->push_back(*progress);
@@ -151,7 +269,7 @@ TEST(CInterface, ProgressAndCancelStopACall)
 	// A cancel asked for from another thread while the call runs; the diff checks for it as its search ends.
 	weld_cancel *cancel = weld_cancel_create();
 	ASSERT_NE(cancel, nullptr);
-	weld_diff_options_init(&options);
+	weld_diff_options_init(&options, sizeof(options));
 	options.cancel = cancel;
 	options.progress = [](void *context, const weld_progress *) {
 		std::thread([cancel = static_cast<weld_cancel *>(context)] { weld_cancel_request(cancel); }).join();
@@ -162,7 +280,7 @@ TEST(CInterface, ProgressAndCancelStopACall)
 				   &options, &error),
 		  WELD_ERROR_CANCELLED);
 	weld_apply_options apply{};
-	weld_apply_options_init(&apply);
+	weld_apply_options_init(&apply, sizeof(apply));
 	apply.cancel = cancel;
 	Bytes rebuilt(new_data.size());
 	EXPECT_EQ(weld_apply(data_of(old_data), old_data.size(), data_of(patch), patch.size(),
@@ -202,7 +320,7 @@ TEST_F(CInterfaceFiles, DiffsAppliesAndVerifiesFiles)
 	EXPECT_EQ(weld_diff_file(at("old").c_str(), at("new").c_str(), at("patch").c_str(), nullptr, nullptr, &error),
 		  WELD_ERROR_EXISTS);
 	weld_file_options overwrite{};
-	weld_file_options_init(&overwrite);
+	weld_file_options_init(&overwrite, sizeof(overwrite));
 	overwrite.overwrite = 1;
 	EXPECT_EQ(weld_diff_file(at("old").c_str(), at("new").c_str(), at("patch").c_str(), nullptr, &overwrite,
 				 &error),
@@ -218,6 +336,53 @@ TEST_F(CInterfaceFiles, DiffsAppliesAndVerifiesFiles)
 	ASSERT_EQ(weld_apply_in_place(at("old").c_str(), at("patch").c_str(), nullptr, nullptr, &error), WELD_OK)
 		<< static_cast<const char *>(error.detail);
 	EXPECT_EQ(read_file(folder_ / "old"), new_data);
+}
+
+TEST_F(CInterfaceFiles, ZeroedFileOptionsAreTheDefaultsAndTheirSizesAreChecked)
+{
+	const Bytes old_data = weld_test::random_bytes(20000, 13, 64);
+	write_file(folder_ / "old", old_data);
+	write_file(folder_ / "new", weld_test::mutate(old_data, 14));
+	ASSERT_EQ(weld_diff_file(at("old").c_str(), at("new").c_str(), at("patch").c_str(), nullptr, nullptr, nullptr),
+		  WELD_OK);
+	int made = 0;
+	// An existing output is refused by default.
+	expect_options_sizes<weld_file_options>([&](const weld_file_options *options) {
+		const std::string patch = at(("patch-" + std::to_string(++made)).c_str());
+		const int status =
+			weld_diff_file(at("old").c_str(), at("new").c_str(), patch.c_str(), nullptr, options, nullptr);
+		const int again =
+			weld_diff_file(at("old").c_str(), at("new").c_str(), patch.c_str(), nullptr, options, nullptr);
+		return status == WELD_OK && again != WELD_ERROR_EXISTS ? -1 : status;
+	});
+	expect_options_sizes<weld_in_place_options>([&](const weld_in_place_options *options) {
+		write_file(folder_ / "file", old_data);
+		const int status =
+			weld_apply_in_place(at("file").c_str(), at("patch").c_str(), nullptr, options, nullptr);
+		EXPECT_FALSE(fs::exists(folder_ / "file.weld-journal"));
+		return status;
+	});
+}
+
+TEST_F(CInterfaceFiles, ZeroedTreeOptionsAreTheDefaultsAndTheirSizesAreChecked)
+{
+	write_file(folder_ / "old" / "a.bin", weld_test::random_bytes(20000, 15, 64));
+	write_file(folder_ / "new" / "a.bin", weld_test::random_bytes(20000, 16, 64));
+	ASSERT_TRUE(weld::diff_tree(folder_ / "old", folder_ / "new", folder_ / "cpp.weld"));
+	const Bytes expected = read_file(folder_ / "cpp.weld");
+	int made = 0;
+	expect_options_sizes<weld_tree_options>([&](const weld_tree_options *options) {
+		const fs::path patch = folder_ / ("tree-" + std::to_string(++made) + ".weld");
+		const int status = weld_diff_tree(at("old").c_str(), at("new").c_str(), utf8(patch).c_str(), nullptr,
+						  options, nullptr);
+		EXPECT_TRUE(status != WELD_OK || read_file(patch) == expected);
+		return status;
+	});
+	expect_result_sizes<weld_tree_info>([&](weld_tree_info *info) {
+		const int status = weld_inspect_tree(at("cpp.weld").c_str(), info, nullptr);
+		EXPECT_TRUE(status != WELD_OK || info->files == 1);
+		return status;
+	});
 }
 
 TEST_F(CInterfaceFiles, DiffsAndAppliesTrees)
@@ -244,7 +409,7 @@ TEST_F(CInterfaceFiles, DiffsAndAppliesTrees)
 	EXPECT_EQ(info.patch.new_size, edited.size());
 	ASSERT_EQ(weld_verify_tree(at("tree.weld").c_str(), at("work").c_str(), nullptr, &info, &error), WELD_OK);
 	weld_tree_options backup{};
-	weld_tree_options_init(&backup);
+	weld_tree_options_init(&backup, sizeof(backup));
 	backup.backup = 1;
 	ASSERT_EQ(weld_apply_tree(at("work").c_str(), at("tree.weld").c_str(), nullptr, &backup, &error), WELD_OK)
 		<< static_cast<const char *>(error.detail);

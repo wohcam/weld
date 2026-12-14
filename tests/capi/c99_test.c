@@ -132,14 +132,29 @@ int main(void)
 	      WELD_ERROR_INVALID_ARGUMENT);
 	CHECK(weld_inspect(new_data, 100, &info, &error) == WELD_ERROR_INVALID_PATCH);
 
-	/* A caller built against an older header passes a shorter struct; what it lacks keeps its default. */
-	weld_diff_options_init(&diff_options);
-	diff_options.threads = 1;
-	diff_options.size = offsetof(weld_diff_options, memory_budget);
-	CHECK(weld_diff(old_data, kSize, new_data, kSize, append, &written, &diff_options, &error) == WELD_OK);
-	CHECK(written.size == patch_size && memcmp(written.data, patch, patch_size) == 0);
+	/* A caller built against a newer header passes a larger struct, whose fields this library does not know must be
+	   zero; one smaller than the library's is refused. */
+	{
+		struct {
+			weld_diff_options options;
+			unsigned char later[16];
+		} newer;
+		memset(&newer, 0, sizeof newer);
+		newer.options.size = sizeof newer;
+		newer.options.threads = 1;
+		CHECK(weld_diff(old_data, kSize, new_data, kSize, append, &written, &newer.options, &error) == WELD_OK);
+		CHECK(written.size == patch_size && memcmp(written.data, patch, patch_size) == 0);
+		newer.later[15] = 1;
+		CHECK(weld_diff(old_data, kSize, new_data, kSize, append, &written, &newer.options, &error) ==
+		      WELD_ERROR_UNSUPPORTED);
+		weld_diff_options_init(&diff_options, sizeof diff_options);
+		diff_options.size = offsetof(weld_diff_options, memory_budget);
+		CHECK(weld_diff(old_data, kSize, new_data, kSize, append, &written, &diff_options, &error) ==
+		      WELD_ERROR_INVALID_ARGUMENT);
+		CHECK(written.size == patch_size);
+	}
 
-	weld_diff_options_init(&diff_options);
+	weld_diff_options_init(&diff_options, sizeof diff_options);
 	diff_options.progress = stop_at_once;
 	diff_options.progress_context = &calls;
 	CHECK(weld_diff(old_data, kSize, new_data, kSize, append, &written, &diff_options, &error) ==
@@ -149,7 +164,7 @@ int main(void)
 	cancel = weld_cancel_create();
 	CHECK(cancel != NULL);
 	weld_cancel_request(cancel);
-	weld_apply_options_init(&apply_options);
+	weld_apply_options_init(&apply_options, sizeof apply_options);
 	apply_options.cancel = cancel;
 	CHECK(weld_apply(old_data, kSize, patch, patch_size, rebuilt, kSize, &apply_options, &error) ==
 	      WELD_ERROR_CANCELLED);
@@ -166,12 +181,12 @@ int main(void)
 		allocator.context = &counts;
 #ifdef WELD_TEST_SHARED
 		CHECK(weld_set_allocator(&allocator) == WELD_OK);
-		weld_diff_options_init(&diff_options);
+		weld_diff_options_init(&diff_options, sizeof diff_options);
 		diff_options.threads = 1;
 		CHECK(weld_diff_buffer(old_data, kSize, new_data, kSize, &patch, &patch_size, &diff_options, &error) ==
 		      WELD_OK);
 		CHECK(weld_set_allocator(NULL) == WELD_ERROR_EXISTS);
-		weld_apply_options_init(&apply_options);
+		weld_apply_options_init(&apply_options, sizeof apply_options);
 		apply_options.threads = 1;
 		CHECK(weld_apply(old_data, kSize, patch, patch_size, rebuilt, kSize, &apply_options, &error) ==
 		      WELD_OK);

@@ -1,9 +1,13 @@
 /* The C interface to weld. Every function is safe to call from any thread at once with distinct arguments. A call
-   that fails returns one of the WELD_ERROR_ codes and, given an error, fills it in. Paths are UTF-8. Options and
-   results are structs that start with their own size, so that a caller built against an older header keeps working:
-   set it with the options' init function, or to sizeof the struct for results. Every option field means its default
-   when it is 0, so a zero-filled options struct with its size set holds the defaults, and a null options pointer
-   means them too. */
+   that fails returns one of the WELD_ERROR_ codes and, given an error, fills it in. Paths are UTF-8.
+
+   Options and results are structs that start with their own size, so that a caller built against an older or a
+   newer header keeps working. Zero an options struct, or init it, before setting its fields: every option field
+   means its default when it is 0, so a zero-filled struct with its size set holds the defaults, and a null options
+   pointer means them too. An options size below the struct's size in 1.0.0 or above 4096 is
+   WELD_ERROR_INVALID_ARGUMENT, and a nonzero byte past the fields this library knows is WELD_ERROR_UNSUPPORTED. Set
+   a result struct's size to its sizeof: a size below the 1.0.0 one is WELD_ERROR_INVALID_ARGUMENT, and the library
+   writes the fields both it and the caller know and stores their size in size. */
 #ifndef WELD_C_H
 #define WELD_C_H
 
@@ -193,11 +197,12 @@ WELD_C_API const char *weld_error_name(int code);
    WELD_ERROR_UNSUPPORTED. */
 WELD_C_API int weld_set_allocator(const weld_allocator *allocator);
 
-WELD_C_API void weld_diff_options_init(weld_diff_options *options);
-WELD_C_API void weld_apply_options_init(weld_apply_options *options);
-WELD_C_API void weld_file_options_init(weld_file_options *options);
-WELD_C_API void weld_in_place_options_init(weld_in_place_options *options);
-WELD_C_API void weld_tree_options_init(weld_tree_options *options);
+/* Zero the size bytes at options and store size in its first field; pass sizeof the struct. */
+WELD_C_API void weld_diff_options_init(weld_diff_options *options, size_t size);
+WELD_C_API void weld_apply_options_init(weld_apply_options *options, size_t size);
+WELD_C_API void weld_file_options_init(weld_file_options *options, size_t size);
+WELD_C_API void weld_in_place_options_init(weld_in_place_options *options, size_t size);
+WELD_C_API void weld_tree_options_init(weld_tree_options *options, size_t size);
 
 /* Null when out of memory. A cancel stays requested once it is; destroy it after the calls that name it end. */
 WELD_C_API weld_cancel *weld_cancel_create(void);

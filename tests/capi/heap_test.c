@@ -137,9 +137,9 @@ int main(void)
 		uint8_t *patch = NULL;
 		size_t patch_size = 0;
 		unsigned long calls;
-		weld_diff_options_init(&diff_options);
+		weld_diff_options_init(&diff_options, sizeof diff_options);
 		diff_options.threads = threads;
-		weld_apply_options_init(&apply_options);
+		weld_apply_options_init(&apply_options, sizeof apply_options);
 		apply_options.threads = threads;
 		memset(&info, 0, sizeof info);
 		info.size = sizeof info;
