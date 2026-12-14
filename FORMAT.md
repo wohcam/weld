@@ -432,7 +432,8 @@ preferring an old one, and its old files are those the update removes and does n
 Rules 1 turn the old file and the map into old'. The differ and the applier must follow them to
 the byte: any change to them is a new value of `exe_rules`, but for a new value of `exe_format`,
 which leaves the rules of the others as they are. Values in old are little-endian. A range is
-*inside the file* when every byte of it lies in old. Addresses are PE RVAs, ELF virtual addresses,
+*inside the file* when it starts at most at old's end and every byte of it lies in old, so that an empty range
+past the end is not. Addresses are PE RVAs, ELF virtual addresses,
 Mach-O virtual addresses, WebAssembly memory addresses or DEX file offsets. The targets of a format
 are addresses, and only a format with index spaces (.NET metadata in a PE file, WebAssembly and DEX)
 also has targets `s * 2^40 + i`, index `i` of its space `s` from 1; its addresses are all below 2^40,
@@ -493,7 +494,7 @@ while it has fewer than 65536 rows (4 otherwise); and coded indexes, a row shift
 family's tag bits plus a tag naming the row's table (II.24.2.6), of 2 bytes while every table of
 the family has fewer than `2^(16 - tag bits)` rows. The image has *native code* unless the CLI
 header's flags (4 bytes at 16) have bit 0 and its native header size (4 bytes at 68) is 0. A token
-`t` of a table with `r` rows, row `t & FFFFFF` from 1 to `r + 1`, and of the `#US` heap (`t >> 24`
+`t` of a table with `r` rows, `r` more than 0, row `t & FFFFFF` from 1 to `r + 1`, and of the `#US` heap (`t >> 24`
 is 0x70), offset `t & FFFFFF` from 1 to the heap's size, is the target `2^40 + t`; an offset `o`
 from 1 to the `#Strings` or `#Blob` heap's size is the target `2 * 2^40 + o` or `3 * 2^40 + o`.
 
@@ -508,7 +509,9 @@ size is at least 64 (40 in ELF32) and they lie inside the file. Each `PT_LOAD` w
 memory size of more than 0 that does not wrap adds its addresses to the targets; the last
 `PT_GNU_EH_FRAME` gives a range of its offset and file size. Section names are read from section
 `e_shstrndx` when it lies inside the file. Every section but an `SHT_NOBITS` one, which has no
-bytes in the file, lies inside the file, and no section's address plus its size wraps. A section is
+bytes in the file, lies inside the file, and no section's address plus its size (`sh_size`, also for an
+`SHT_NOBITS` one) wraps, in 64 bits for ELF32 as for ELF64; everywhere else an `SHT_NOBITS` section's size is 0. A
+section is
 code when it is `SHT_PROGBITS` with `SHF_EXECINSTR`, and *allocated* with `SHF_ALLOC`. `.eh_frame`
 and `.eh_frame_hdr` are the last sections of those names with a size of more than 0; with no
 `.eh_frame_hdr` section, the `PT_GNU_EH_FRAME` range stands for it when it lies inside the file.
@@ -548,7 +551,7 @@ The rebase opcodes are read in order, an opcode byte's high 4 bits naming it and
 `imm`, with uleb128 values of at most 64 bits that end inside the opcodes: 0x10 sets the type to
 `imm`; 0x20 picks the `imm`-th segment and sets the offset to a value; 0x30 adds a value to the
 offset; 0x40 adds `imm * 8`; 0x50 rebases `imm` times; 0x60 rebases a value's count of times; 0x70
-rebases, then adds a value; 0x80 reads a count and a skip, then that many times rebases and adds the
+reads a value, then rebases and adds it; 0x80 reads a count and a skip, then that many times rebases and adds the
 skip. A rebase of type 1 at the segment's file offset plus the offset is a relocated place; every
 rebase then adds 8 to the offset. The walk ends at the end of the opcodes, at any other opcode, at a
 value that does not end inside them, at a segment that does not exist, at a rebase before a
@@ -560,11 +563,11 @@ the starts, whose first 4 bytes, inside the fixups, are a segment count; one 4-b
 segment follows, read for the segments that exist and while inside the fixups. An offset other than
 0 names, from the starts, a 22-byte record inside the fixups: the page size (2 bytes at 4), pointer
 format (2 at 6) and page count (2 at 20), then 2 bytes per page, which must all lie inside the
-fixups, else the segment is passed over. Formats 2 and 6 have 4-byte strides and 12-bit
+fixups, else the segment is passed over, as is one whose page size is 0, without reading its page starts. Formats 2 and 6 have 4-byte strides and 12-bit
 `next` fields at bit 51 and bind at bit 63; the ARM64e formats 1, 9 and 12 have 8-byte strides,
 11-bit `next` at bit 51 and bind at bit 62; other formats are passed over. A page start with bit
-15 set has no chain. A chain runs from its start while the position is below the page size: the
-pointer at the segment's file offset plus the page's start plus the position must have 8 bytes
+15 set has no chain. A chain runs from its page start, the first position, while the position is below the page size:
+the pointer at the segment's file offset plus the page's index times the page size plus the position must have 8 bytes
 inside the segment's file bytes, else the chain ends; when its bind bit is clear it is a *chained place* of the
 segment's format; a `next` of 0 ends the chain, and otherwise the position moves on `next` strides. Every page start
 read and every pointer read counts, and the walk of all the chains ends after as many of them as the
@@ -575,14 +578,14 @@ end of the file: an id byte, a size and as many bytes, which lie inside the file
 module are LEB128, as [the WebAssembly specification](https://webassembly.github.io/spec/core/binary/values.html)
 encodes them: unsigned ones (u) and signed ones (s) of at most 5 bytes, 10 where a value has 64
 bits, each ending at its first byte below 0x80; a number that does not end within its limit and
-the bytes being read stops that reading. Of each section id the last one is read: 2 (imports), 3
+the bytes being read stops that reading. A section of 0 bytes counts as absent. Of each section id the last one is read: 2 (imports), 3
 (functions), 5 (memories), 6 (globals), 7 (exports), 8 (start), 9 (elements), 10 (code) and 11
 (data); and of the custom sections (id 0) whose name (a u size, then its bytes) is `name`, the
 last one's bytes after its name. Old is not read as WebAssembly unless these read to their ends:
 the imports, a count of entries of two names, a kind byte and its description (0: a u type index;
 1: a reference type and limits; 2: limits; 3: a value type and a byte; 4: a byte and a u type
 index); the first u of the function, global and memory sections; the memory section's first
-limits; and the data section's count of segments, each a u flag of 0, 1 or 2, for 2 a u memory
+limits, when no memory is imported; and the data section's count of segments, each a u flag of 0, 1 or 2, for 2 a u memory
 index, for 0 and 2 an offset expression, then a u byte count and as many bytes. A value type is a
 byte, followed by an s heap type when it is 0x63 or 0x64; limits are a flag byte of at most 7, a
 minimum and, with flag bit 0, a maximum, u of at most 10 bytes with flag bit 2.
@@ -590,8 +593,8 @@ minimum and, with flag bit 0, a maximum, u of at most 10 bytes with flag bit 2.
 The *function* space has as many indexes as the imports of kind 0 and the function section's
 count together, the *global* space the imports of kind 3 and the global section's count, and the
 *type* space 2^32. A data segment of memory 0 whose offset expression is `41` (i32.const), an s
-value `v` from 0 to 2^31 - 1, and `0B` is *placed* at memory address `v`. When some are, the memory
-*addresses* run from the lowest of them to the highest of each placed segment's address plus its
+value `v` from 0 to 2^31 - 1, and `0B` is *placed* at memory address `v`. When some placed segment holds at least one
+byte, the memory *addresses* run from the lowest of the placed addresses to the highest of each placed segment's address plus its
 byte count and the first memory's minimum, an imported one before a defined one, times 65536,
 below 2^40. The targets are the addresses and, for index `i` of the function, type and global
 spaces, `2^40 + i`, `2 * 2^40 + i` and `3 * 2^40 + i`.
@@ -642,7 +645,7 @@ PE:
    when the flags have 4, otherwise two when they have 1 or 2. An ARM64 one (`.xdata`) starts with a
    4-byte header `h`; its epilog count is bits 22 to 26 of `h` and its code words bits 27 to 31,
    unless both are 0, when 4 more header bytes `e`, which must lie inside the file, give them in
-   bits 0 to 15 and 16 to 23. When bit 20 of `h` is set, two 4-byte fields follow the header, one
+   bits 0 to 15 and 16 to 23. When bit 20 of `h` is set, two 4-byte fields follow, after the header, one
    4-byte word per epilog unless bit 21 of `h` is set, and 4 bytes per code word. Anchor 0.
 
 4. In a file with .NET metadata, `index`, `coded` and `rva` fields of 4-byte words inside the file,
@@ -661,7 +664,8 @@ PE:
    before it is left out. A body's fields: a fat body's token; the token operand of each IL
    instruction, read from the IL's start while operands fit in it, as ECMA-335 partition III
    gives one- and two-byte (`FE`) opcodes their operands, in `src/exe/cil.hpp` as of v1.0.0, until an opcode it
-   does not give; and in each section of a fat body whose kind has bit 0, each exception clause
+   does not give, which also ends the body's fields, its sections included (an operand that does not fit ends only
+   the IL); and in each section of a fat body whose kind has bit 0, each exception clause
    (24 bytes when the kind has 0x40, else 12) whose flags (its first 4 bytes, or 2) are 0, its
    class token in its last 4 bytes.
 ELF:
@@ -723,11 +727,13 @@ Mach-O:
 5. `ehframe`, from `__eh_frame`, as ELF rule 1.
 
 WebAssembly, whose fields are numbers of `n` bytes, at most 8, at an offset `o`: unsigned (`leb`)
-or signed (`sleb`), as the instruction or entry has them. A field's value plus its space's base,
+or signed (`sleb`), as the instruction or entry has them. A field's value, below 2^40, plus its space's base,
 0 for an address and as above for an index, must be a target, and the 4 bytes from `o`, or 8 when
 `n` is more than 4, must lie inside the file; its own bytes, the ones a field kept after it may not
 share, are the `n` bytes of the number. The sections are read in the order below; the reading of
-one stops where a number, a byte or a count of bytes it needs does not lie inside it.
+one stops where a number, a byte or a count of bytes it needs does not lie inside it, but a function body of the
+code section and a subsection of the `name` section are each read within their own size, a failure ending only
+that body or subsection.
 
 1. The type index (u) of each import of kind 0, as the parsing above reads them.
 2. Each type index (u) of the function section, as many as its count.
@@ -848,7 +854,7 @@ All formats but WebAssembly and DEX, and PE files with .NET metadata without nat
    value, signed, plus `G` is a target, is a field anchored at `G`; and the 4-byte immediate of an
    instruction whose first byte is 81 and whose next byte has its top 5 bits 11000 (ADD to a
    register), when its value, signed, plus the instruction's address `a`, or else plus `a - 1`, is
-   `G`, is a field whose target is `G`, anchored at that address.
+   `G`, is a field whose target is `G`, whether or not `G` is a target, anchored at that address.
 7. ARM64: each code section is read as 4-byte words `w` from its start, as many as fit in it; a
    word's address is the section's address plus its distance from the section's start. Fields are
    whole words, kept only when the address they name, for a word at address `a`, is one of the
@@ -897,7 +903,7 @@ All formats but WebAssembly and DEX, and PE files with .NET metadata without nat
      an ADD of the PC of 2 bytes (`h & FF78` is `4478`) to register `(h & 7) | (h >> 4 & 8)` that
      such a load last loaded at most 64 bytes before it makes the loaded 4 bytes, when they lie in
      the block, a field whose value, signed, is the target minus the anchor, `a + 4` of the ADD; the
-     ADD then clears the register.
+     ADD then clears the register. Each block's sweep starts with no register loaded.
    - Of 2 bytes, `t11` (B, `h & F800` is `E000`): `a + 4` plus bits 0 to 10 of `h` times 2,
      sign-extended from 12 bits; `t8` (B<c>, `h & F000` is `D000` and bits 9 to 11 not all set):
      `a + 4` plus bits 0 to 7 times 2, sign-extended from 9 bits; `tcb` (CBZ and CBNZ, `h & F500`
@@ -949,7 +955,7 @@ block when all of them start after `a`; with no blocks it is `a`. A kept field's
 counted from plus the same offset as before. For a pc-relative field that address is its offset
 mapped back to an address, an instruction's fields included, and a pc-relative field whose offset
 maps back to none keeps its bytes; for `ehhdr` it is the address of `.eh_frame_hdr` above; anchors
-of 0 and minus ImageBase stay as they are. A 4-byte field takes the low 4 bytes of its predicted
+of 0, of minus ImageBase and of a Mach-O file's header address stay as they are. A 4-byte field takes the low 4 bytes of its predicted
 value when the value fits: from -2^31 to 2^31 - 1 for pc-relative and `ehhdr` fields, up to
 2^32 - 1 for the others; otherwise it keeps its bytes. A field whose value lies in its low bits
 takes the predicted value there when it is from 0 to 2^bits - 1, its other bits staying as they
@@ -965,13 +971,13 @@ shifted left by its family's tag bits with its tag in them, when that fits its o
 a field keeps its bytes.
 
 An ARM `prel31` field takes its predicted value, a signed difference, in its low 31 bits when it
-is from -2^30 to 2^30 - 1, bit 31 staying as it is; a `literal` field's anchor is `project` of the
-ADD's address plus 4, its value signed. An x86 `gotoff` or `gotpc` field's anchor is `project` of its
+is from -2^30 to 2^30 - 1, bit 31 staying as it is; a `literal` field's anchor is `project(a + 4)`,
+where `a` is the ADD's address, its value signed. An x86 `gotoff` or `gotpc` field's anchor is `project` of its
 anchor, its value signed.
 
 An ARM64 field's predicted bytes are its word with the immediate recoded, where `T` is
 `project(target)` and `A` is `project` of the word's address (its offset mapped back to an address;
-a field whose offset maps back to none keeps its bytes): for `b26`, `b19` and `b14`, `(T - A) / 4`
+a field whose offset maps back to none keeps its bytes, but for `add12` and `ldst12`, which do not depend on it): for `b26`, `b19` and `b14`, `(T - A) / 4`
 in the field's bits, when `T - A` is a multiple of 4 and the quotient fits them signed; for `adr`,
 `T - A` in its 21 bits; for `adrp`, `((T & ~FFF) - (A & ~FFF)) / 4096` in its 21 bits; for
 `add12`, `T & FFF` in bits 10 to 21; for `ldst12`, `(T & FFF)` shifted right by the scale in bits 10
