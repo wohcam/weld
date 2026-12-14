@@ -133,13 +133,44 @@ std::optional<std::string> get_path(Reader &in, std::string_view before)
 	return path;
 }
 
+Error invalid(const char *what) noexcept
+{
+	return make_error(ErrorCode::kInvalidPatch, 0, what);
+}
+
+// What decoding a manifest allocates, taken from a limit before it is allocated.
+class Held {
+public:
+	explicit Held(std::uint64_t limit) noexcept : left_(limit) {}
+	// Takes count items of size bytes each; false when they do not fit in what is left.
+	bool take(std::uint64_t count, std::uint64_t size) noexcept
+	{
+		if (size != 0 && count > left_ / size) {
+			return false;
+		}
+		left_ -= count * size;
+		return true;
+	}
+
+private:
+	std::uint64_t left_;
+};
+
+Error over_limit() noexcept
+{
+	return make_error(ErrorCode::kLimits, 0, "the manifest needs more memory than the limit allows");
+}
+
 // Reads a file's holes: each the bytes after the end of the hole before (from 0 for the first) and its length, in
 // order, at least one byte long and inside the file.
-const char *get_holes(Reader &in, NewEntry &entry)
+std::expected<void, Error> get_holes(Reader &in, NewEntry &entry, Held &held)
 {
 	const std::optional<std::uint64_t> count = in.uleb();
 	if (!count || *count > in.left()) {
-		return "a file's holes do not fit in the manifest";
+		return std::unexpected(invalid("a file's holes do not fit in the manifest"));
+	}
+	if (!held.take(*count, sizeof(Hole))) {
+		return std::unexpected(over_limit());
 	}
 	entry.holes.resize(static_cast<std::size_t>(*count));
 	std::uint64_t end = 0;
@@ -147,12 +178,12 @@ const char *get_holes(Reader &in, NewEntry &entry)
 		const std::optional<std::uint64_t> gap = in.uleb();
 		const std::optional<std::uint64_t> length = in.uleb();
 		if (!gap || !length || *length == 0 || *gap > entry.size - end || *length > entry.size - end - *gap) {
-			return "a file's hole is empty or lies outside it";
+			return std::unexpected(invalid("a file's hole is empty or lies outside it"));
 		}
 		hole = {end + *gap, *length};
 		end = hole.offset + hole.length;
 	}
-	return nullptr;
+	return {};
 }
 
 std::string_view parent_of(std::string_view path) noexcept
@@ -166,11 +197,6 @@ template<class Entry> const Entry *find(std::span<const Entry> entries, std::str
 	const auto it =
 		std::ranges::lower_bound(entries, path, {}, [](const Entry &e) { return std::string_view(e.path); });
 	return it != entries.end() && it->path == path ? &*it : nullptr;
-}
-
-Error invalid(const char *what) noexcept
-{
-	return make_error(ErrorCode::kInvalidPatch, 0, what);
 }
 
 std::optional<EntryKind> kind_of(std::uint64_t value) noexcept
@@ -337,10 +363,11 @@ std::vector<std::byte> encode_manifest(const Manifest &manifest)
 	return out;
 }
 
-std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes) noexcept
+std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes, std::uint64_t limit) noexcept
 {
 	try {
 		Reader in(bytes);
+		Held held(limit);
 		Manifest manifest;
 		const std::optional<std::uint64_t> flags = in.uleb();
 		if (!flags) {
@@ -356,6 +383,9 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes)
 		if (!old_count || *old_count > in.left()) {
 			return std::unexpected(invalid("the manifest's old entries do not fit in it"));
 		}
+		if (!held.take(*old_count, sizeof(OldEntry))) {
+			return std::unexpected(over_limit());
+		}
 		manifest.old_entries.resize(static_cast<std::size_t>(*old_count));
 		std::string_view before;
 		for (OldEntry &entry : manifest.old_entries) {
@@ -367,6 +397,9 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes)
 			if (!path || !kind || !attributes || !stated(*attributes) || !roles ||
 			    *roles > (kDonor | kRemoved | kRestyled)) {
 				return std::unexpected(invalid("an old entry of the manifest is malformed"));
+			}
+			if (!held.take(path->size(), 1)) {
+				return std::unexpected(over_limit());
 			}
 			if (path_problem(*path, false) != nullptr || (!before.empty() && *path <= before)) {
 				return std::unexpected(invalid("an old path is not valid or not in order"));
@@ -392,6 +425,9 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes)
 		if (!new_count || *new_count > in.left()) {
 			return std::unexpected(invalid("the manifest's new entries do not fit in it"));
 		}
+		if (!held.take(*new_count, sizeof(NewEntry))) {
+			return std::unexpected(over_limit());
+		}
 		manifest.new_entries.resize(static_cast<std::size_t>(*new_count));
 		before = {};
 		for (NewEntry &entry : manifest.new_entries) {
@@ -403,6 +439,9 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes)
 			if (!path || !kind || !attributes || !stated(*attributes) || !source ||
 			    *source > static_cast<std::uint64_t>(Source::kNew)) {
 				return std::unexpected(invalid("a new entry of the manifest is malformed"));
+			}
+			if (!held.take(path->size(), 1)) {
+				return std::unexpected(over_limit());
 			}
 			if (path_problem(*path, false) != nullptr || (!before.empty() && *path <= before)) {
 				return std::unexpected(invalid("a new path is not valid or not in order"));
@@ -435,8 +474,8 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes)
 					entry.time = unzigzag(*time);
 				}
 				if (manifest.holes && entry.source != Source::kKeep) {
-					if (const char *wrong = get_holes(in, entry); wrong != nullptr) {
-						return std::unexpected(invalid(wrong));
+					if (std::expected<void, Error> holes = get_holes(in, entry, held); !holes) {
+						return std::unexpected(std::move(holes.error()));
 					}
 				}
 				continue;
@@ -450,6 +489,9 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes)
 				if (!target || link_problem(entry.path, *target) != nullptr) {
 					return std::unexpected(
 						invalid("a link of the manifest is malformed or leaves its tree"));
+				}
+				if (!held.take(target->size(), 1)) {
+					return std::unexpected(over_limit());
 				}
 				entry.target = *target;
 			}

@@ -497,7 +497,9 @@ std::expected<TreePatch, Error> parse_tree_patch(std::vector<std::byte> bytes, s
 	if (hash_of(patch.manifest_bytes) != patch.manifest_hash) {
 		return invalid("the manifest does not match its hash");
 	}
-	std::expected<Manifest, Error> manifest = decode_manifest(patch.manifest_bytes);
+	const std::uint64_t held = add(patch.bytes.size(), patch.manifest_bytes.size());
+	std::expected<Manifest, Error> manifest =
+		decode_manifest(patch.manifest_bytes, held > limit ? 0 : limit - held);
 	if (!manifest) {
 		return std::unexpected(std::move(manifest.error()));
 	}

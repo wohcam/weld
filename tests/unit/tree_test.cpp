@@ -592,6 +592,40 @@ TEST(TreePaths, ManifestFlagsAReaderDoesNotKnowAreUnsupported)
 	}
 }
 
+// What a manifest's counts, paths, link targets and holes allocate is checked against the limit before it is
+// allocated: paths that share a long prefix cost a few bytes of the manifest each but their whole length in memory.
+TEST(TreePaths, ManifestAllocationsStayWithinTheLimit)
+{
+	using weld::detail::EntryKind;
+	using weld::detail::Manifest;
+	using weld::detail::NewEntry;
+	using weld::detail::Source;
+	Manifest manifest;
+	std::string folder;
+	for (char c = 'a'; c <= 'k'; ++c) {
+		folder += (folder.empty() ? "" : "/") + std::string(250, c);
+		manifest.new_entries.push_back(
+			NewEntry{.path = folder, .kind = EntryKind::kFolder, .source = Source::kMake});
+	}
+	for (int i = 0; i < 1000; ++i) {
+		manifest.new_entries.push_back(NewEntry{.path = folder + "/" + std::to_string(10000 + i),
+							.kind = EntryKind::kFolder,
+							.source = Source::kMake});
+	}
+	std::uint64_t paths = 0;
+	for (const NewEntry &entry : manifest.new_entries) {
+		paths += entry.path.size();
+	}
+	const Bytes bytes = weld::detail::encode_manifest(manifest);
+	ASSERT_LT(bytes.size() * 100, paths);
+	ASSERT_TRUE(weld::detail::decode_manifest(bytes));
+	const std::uint64_t entries = manifest.new_entries.size() * sizeof(NewEntry);
+	const std::expected<Manifest, weld::Error> refused = weld::detail::decode_manifest(bytes, entries + paths - 1);
+	ASSERT_FALSE(refused);
+	EXPECT_EQ(refused.error().code, ErrorCode::kLimits);
+	EXPECT_TRUE(weld::detail::decode_manifest(bytes, entries + paths));
+}
+
 TEST(TreePaths, FuzzSeedsDecode)
 {
 	for (const fs::directory_entry &seed : fs::directory_iterator(fs::path(WELD_TEST_EXE_DIR) / "tree_manifest")) {

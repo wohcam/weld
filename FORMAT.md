@@ -393,6 +393,11 @@ The old list names only the old entries an update touches: those it removes, tho
 whose attributes change; every other entry of the old tree that the new tree holds is a new entry of source 0. An old
 entry that stays must be a new entry of its kind with source 0, one that is removed must not be, and a new entry of
 another source may take the place of an old entry only when that one is removed. Every new entry inside a folder follows a new entry for that folder.
+
+An applier holds the tree patch, the manifest and what the manifest's entries decode to. weld takes from its memory
+limit, less the patch's and the manifest's bytes, a fixed size per old and per new entry as it reads each count, and
+each path's, link target's and file's holes' size as it reads them, before it allocates them; a manifest that needs
+more than is left makes it refuse the patch with `kLimits`.
 No path is empty, absolute or has an empty, `.` or `..` component, a backslash or a control character (a byte below
 0x20, or 0x7F), or a first component that starts with `.weld-update-`; a link's target is 1 to 4096 bytes, relative
 (it does not start with `/`, and its second byte is not `:`), holds no backslash or NUL and no empty component but

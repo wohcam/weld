@@ -12,6 +12,7 @@ import std;
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -80,7 +81,11 @@ const char *link_problem(std::string_view path, std::string_view target) noexcep
 std::vector<std::byte> encode_manifest(const Manifest &manifest);
 
 // Decodes and checks a manifest: every path as path_problem() without the Windows rules, both lists sorted and
-// unique, every copy naming an earlier entry of its kind and size, and the two lists agreeing on what stays.
-std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes) noexcept;
+// unique, every copy naming an earlier entry of its kind and size, and the two lists agreeing on what stays. What it
+// allocates for the entries, their paths, link targets and holes is taken from limit before it is allocated, and
+// kLimits refuses a manifest that needs more.
+std::expected<Manifest, Error>
+decode_manifest(std::span<const std::byte> bytes,
+		std::uint64_t limit = std::numeric_limits<std::uint64_t>::max()) noexcept;
 
 } // namespace weld::detail
