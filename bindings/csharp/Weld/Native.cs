@@ -28,7 +28,9 @@ internal static unsafe partial class Native
     internal struct Error
     {
         public int Code;
+        public uint SystemError;
         public ulong Offset;
+        public fixed ulong Reserved[4];
         public fixed byte Detail[512];
     }
 

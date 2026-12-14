@@ -12,7 +12,7 @@ namespace weld::detail {
 
 Error make_error(ErrorCode code, std::uint64_t offset, std::string_view detail) noexcept
 {
-	Error error{code, offset, {}};
+	Error error{.code = code, .offset = offset, .detail = {}};
 	try {
 		error.detail = detail;
 	} catch (const std::bad_alloc &) {

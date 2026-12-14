@@ -103,16 +103,20 @@ std::expected<void, Error> sync_folder(const std::filesystem::path &folder) noex
 
 Error system_error(std::string_view what, const std::filesystem::path &path, std::error_code error) noexcept
 {
+	Error out;
 	try {
 		std::string detail(what);
 		detail += ' ';
 		detail += path.string();
 		detail += ": ";
 		detail += error.message();
-		return Error{ErrorCode::kIo, 0, std::move(detail)};
+		out = Error{.code = ErrorCode::kIo, .offset = 0, .detail = std::move(detail)};
 	} catch (const std::exception &) {
-		return make_error(ErrorCode::kIo, 0, what);
+		out = make_error(ErrorCode::kIo, 0, what);
 	}
+	// Both the system and the generic category hold errno values here.
+	out.system_error = static_cast<std::uint32_t>(error.value());
+	return out;
 }
 
 InputFile::InputFile(std::intptr_t handle, std::uint64_t size, std::filesystem::path path) noexcept

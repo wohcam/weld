@@ -1,6 +1,7 @@
 #include "test_data.hpp"
 
 #include <weld/c.h>
+#include <weld/file.hpp>
 #include <weld/patch.hpp>
 #include <weld/tree.hpp>
 
@@ -235,6 +236,36 @@ TEST(CInterface, ReportsErrors)
 	EXPECT_STREQ(weld_error_name(99), "unknown error");
 	// Linked statically, weld uses the program's operator new.
 	EXPECT_EQ(weld_set_allocator(nullptr), WELD_ERROR_UNSUPPORTED);
+}
+
+TEST(CInterface, WritesTheWholeErrorWithTheSystemCode)
+{
+	const auto blank = [](weld_error &error) {
+		std::memset(static_cast<void *>(&error), 0xA5, sizeof(error));
+	};
+	const auto reserved_zero = [](const weld_error &error) {
+		return std::ranges::all_of(error.reserved, [](std::uint64_t word) { return word == 0; });
+	};
+	weld_error error{};
+	blank(error);
+	EXPECT_EQ(weld_inspect_file("no such patch.weld", nullptr, &error), WELD_ERROR_IO);
+	EXPECT_NE(error.system_error, 0U);
+	EXPECT_EQ(weld::inspect_file("no such patch.weld").error().system_error, error.system_error);
+	EXPECT_TRUE(reserved_zero(error));
+	const Bytes junk = weld_test::random_bytes(100, 5);
+	blank(error);
+	EXPECT_EQ(weld_inspect(data_of(junk), junk.size(), nullptr, &error), WELD_ERROR_INVALID_PATCH);
+	EXPECT_EQ(error.system_error, 0U);
+	EXPECT_TRUE(reserved_zero(error));
+	const Bytes old_data = weld_test::random_bytes(5000, 6, 64);
+	const Bytes patch = diff_of(old_data, weld_test::mutate(old_data, 7));
+	blank(error);
+	EXPECT_EQ(weld_inspect(data_of(patch), patch.size(), nullptr, &error), WELD_OK);
+	EXPECT_EQ(error.code, WELD_OK);
+	EXPECT_EQ(error.system_error, 0U);
+	EXPECT_EQ(error.offset, 0U);
+	EXPECT_TRUE(reserved_zero(error));
+	EXPECT_EQ(error.detail[0], '\0');
 }
 
 TEST(CInterface, ProgressAndCancelStopACall)

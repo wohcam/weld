@@ -101,7 +101,8 @@ class TreeInfo:
 
 
 class _Error(ctypes.Structure):
-    _fields_ = [("code", ctypes.c_int), ("offset", ctypes.c_uint64), ("detail", ctypes.c_char * 512)]
+    _fields_ = [("code", ctypes.c_int), ("system_error", ctypes.c_uint32), ("offset", ctypes.c_uint64),
+                ("reserved", ctypes.c_uint64 * 4), ("detail", ctypes.c_char * 512)]
 
 
 class _Progress(ctypes.Structure):

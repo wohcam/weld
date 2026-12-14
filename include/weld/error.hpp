@@ -26,8 +26,12 @@ WELD_EXPORT enum class ErrorCode : std::uint8_t {
 	kInvalidArgument,
 };
 
+// The members leave no tail padding, which a std::expected could otherwise lay out differently from one compile to
+// another.
 WELD_EXPORT struct Error {
 	ErrorCode code = ErrorCode::kInvalidArgument;
+	// The code of the system call that failed, GetLastError's on Windows and errno elsewhere, or 0 when none did.
+	std::uint32_t system_error = 0;
 	// Bytes of the patch read when the error was found; 0 when the patch is not involved.
 	std::uint64_t offset = 0;
 	std::string detail;

@@ -75,16 +75,20 @@ bool rename_open_file(HANDLE file, const std::wstring &destination, bool replace
 
 Error system_error(std::string_view what, const std::filesystem::path &path, std::error_code error) noexcept
 {
+	Error out;
 	try {
 		std::string detail(what);
 		detail += ' ';
 		detail += path.string();
 		detail += ": ";
 		detail += error.message();
-		return Error{ErrorCode::kIo, 0, std::move(detail)};
+		out = Error{.code = ErrorCode::kIo, .offset = 0, .detail = std::move(detail)};
 	} catch (const std::exception &) {
-		return make_error(ErrorCode::kIo, 0, what);
+		out = make_error(ErrorCode::kIo, 0, what);
 	}
+	// A code of the generic category stands for a failure no system call reported.
+	out.system_error = error.category() == std::system_category() ? static_cast<std::uint32_t>(error.value()) : 0;
+	return out;
 }
 
 InputFile::InputFile(std::intptr_t handle, std::uint64_t size, std::filesystem::path path) noexcept

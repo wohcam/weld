@@ -58,21 +58,28 @@ template<class T> void init_options(T *options, std::size_t size) noexcept
 	}
 }
 
-int fail(weld_error *error, int code, std::uint64_t offset, std::string_view detail) noexcept
+int report(weld_error *error, int code, std::uint32_t system_error, std::uint64_t offset,
+	   std::string_view detail) noexcept
 {
 	if (error != nullptr) {
+		*error = weld_error{};
 		error->code = code;
+		error->system_error = system_error;
 		error->offset = offset;
 		const std::size_t length = std::min(detail.size(), sizeof(error->detail) - 1);
-		std::memcpy(error->detail, detail.data(), length);
-		error->detail[length] = '\0';
+		std::ranges::copy(detail.substr(0, length), error->detail);
 	}
 	return code;
 }
 
+int fail(weld_error *error, int code, std::uint64_t offset, std::string_view detail) noexcept
+{
+	return report(error, code, 0, offset, detail);
+}
+
 int fail(weld_error *error, const weld::Error &cause) noexcept
 {
-	return fail(error, static_cast<int>(cause.code), cause.offset, cause.detail);
+	return report(error, static_cast<int>(cause.code), cause.system_error, cause.offset, cause.detail);
 }
 
 // Reads the caller's options into out, the defaults for a null pointer. Their size must be from the 1.0.0 size to
@@ -117,12 +124,7 @@ template<class T> void put_result(T all, T *out) noexcept
 
 int done(weld_error *error) noexcept
 {
-	if (error != nullptr) {
-		error->code = WELD_OK;
-		error->offset = 0;
-		error->detail[0] = '\0';
-	}
-	return WELD_OK;
+	return report(error, WELD_OK, 0, 0, {});
 }
 
 template<class T> int result(const std::expected<T, weld::Error> &outcome, weld_error *error) noexcept

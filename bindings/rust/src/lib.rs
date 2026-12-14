@@ -15,7 +15,9 @@ mod sys {
     #[repr(C)]
     pub struct Error {
         pub code: c_int,
+        pub system_error: u32,
         pub offset: u64,
+        pub reserved: [u64; 4],
         pub detail: [c_char; 512],
     }
 
@@ -430,7 +432,9 @@ pub struct TreeInfo {
 fn new_error() -> sys::Error {
     sys::Error {
         code: 0,
+        system_error: 0,
         offset: 0,
+        reserved: [0; 4],
         detail: [0; 512],
     }
 }

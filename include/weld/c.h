@@ -60,10 +60,16 @@ enum {
 	WELD_PHASE_COMMIT = 7
 };
 
+/* Filled in whole by every call given one, on failure and on success; it has no size, so that it may be passed
+   uninitialized. */
 typedef struct weld_error {
 	int code;
+	/* The code of the system call that failed, GetLastError's on Windows and errno elsewhere, or 0 when none did. */
+	uint32_t system_error;
 	/* Bytes of the patch read when the error was found; 0 when the patch is not involved. */
 	uint64_t offset;
+	/* Zero. */
+	uint64_t reserved[4];
 	/* What went wrong, cut to fit and always ended by a zero byte. */
 	char detail[512];
 } weld_error;
