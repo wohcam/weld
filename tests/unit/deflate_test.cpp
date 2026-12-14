@@ -391,6 +391,16 @@ TEST(Deflate, ABlockEndingAfterBytesCutsATokenAndFollowsItAsAFix)
 	EXPECT_TRUE(std::equal(zlib.begin(), zlib.begin() + static_cast<std::ptrdiff_t>(crossing), cut.begin()));
 	EXPECT_EQ(deflate::rebuild(data, recipe({{crossing, expected}}, 1, crossing + 1)), by_bytes);
 	EXPECT_FALSE(deflate::rebuild(data, recipe({{crossing, zlib[crossing]}}, 2, end)).has_value());
+
+	// Also where the fix runs to the end of the plaintext: the last token, a match, crosses an end inside it.
+	Bytes tail = weld_test::random_bytes(5000, 41, 12);
+	tail.insert(tail.end(), tail.begin() + 100, tail.begin() + 140);
+	const std::vector<deflate::Token> tail_zlib = tokens_of(zlib_deflate(tail, 1));
+	ASSERT_FALSE(tail_zlib.empty());
+	const deflate::Token last = tail_zlib.back();
+	ASSERT_GE(last.length, 10U);
+	const std::uint64_t last_end = tail.size() - last.length + 5;
+	EXPECT_FALSE(deflate::rebuild(tail, recipe({{tail_zlib.size() - 1, last}}, 2, last_end)).has_value());
 }
 
 // A checkpoint's emissions and blocks, each counted from the checkpoint before, are at most plain_size, as are the
