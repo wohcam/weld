@@ -315,6 +315,9 @@ public:
 			unwinds[i] = o && fits(*o, 4) ? *o : kNowhere;
 		});
 		std::erase(unwinds, kNowhere);
+		// Pieces cut by offset run side by side only when the offsets come in the same order as the RVAs; otherwise
+		// two pieces could reach the same bytes, and which takes them would depend on the threads.
+		const bool in_order = std::ranges::is_sorted(unwinds);
 		// A piece may begin at an unwind info at or past every field of those before it in the view.
 		const auto reach = [&](std::uint64_t o, const FileView &view) {
 			if (arm64) {
@@ -352,7 +355,8 @@ public:
 		if (file_.in_memory() && !unwinds.empty()) {
 			const FileView view = file_.view(0, size_);
 			const std::size_t n = unwinds.size();
-			const std::size_t want = std::min(pieces_wanted(), std::max<std::size_t>(1, n / kItemGrain));
+			const std::size_t want =
+				in_order ? std::min(pieces_wanted(), std::max<std::size_t>(1, n / kItemGrain)) : 1;
 			std::array<std::size_t, kMaxPieces + 1> cuts{};
 			std::size_t pieces = 0;
 			cuts[0] = 0;
@@ -400,7 +404,7 @@ public:
 			[&](std::size_t i) { return std::min(unwinds[i] + span, size_); },
 			[&, fields = std::uint64_t{0}](std::size_t i, const FileView &view) mutable {
 				fields = std::max(fields, reach(unwinds[i - 1], view));
-				return unwinds[i] >= fields;
+				return in_order && unwinds[i] >= fields;
 			},
 			process_unwind);
 		return !file_.failed();
