@@ -225,7 +225,7 @@ std::expected<void, Error> validate_options(const DiffOptions &options) noexcept
 	if (std::cmp_less(options.window_log, kMinWindowLog) || std::cmp_greater(options.window_log, kMaxWindowLog)) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the window log is out of range"));
 	}
-	if (static_cast<std::uint64_t>(options.codec) >= kCodecs) {
+	if (options.codec == Codec::kDefault || std::to_underlying(options.codec) > std::to_underlying(Codec::kRaw)) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the codec is unknown"));
 	}
 	if (options.threads < 0) {
@@ -237,13 +237,20 @@ std::expected<void, Error> validate_options(const DiffOptions &options) noexcept
 	return {};
 }
 
-// The options with level 0 replaced by the profile's level.
+// The options with what 0 leaves to the library chosen: the profile's level and codec, and the window.
 DiffOptions resolved(const DiffOptions &options)
 {
 	constexpr int kFastLevel = 3;
 	constexpr int kLevel = 19;
 	constexpr int kMaxLevel = 22;
+	constexpr int kWindowLog = 23;
 	DiffOptions out = options;
+	if (out.window_log == 0) {
+		out.window_log = kWindowLog;
+	}
+	if (out.codec == Codec::kDefault) {
+		out.codec = options.profile == Profile::kMax ? Codec::kLzma2 : Codec::kZstd;
+	}
 	if (out.level == 0) {
 		switch (options.profile) {
 		case Profile::kFast:

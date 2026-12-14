@@ -52,6 +52,15 @@ template<class T> T read_options(const T *in, void (*init)(T *)) noexcept
 	return out;
 }
 
+// Every option's default is 0.
+template<class T> void init_options(T *options) noexcept
+{
+	if (options != nullptr) {
+		*options = T{};
+		options->size = sizeof(T);
+	}
+}
+
 int fail(weld_error *error, int code, std::uint64_t offset, std::string_view detail) noexcept
 {
 	if (error != nullptr) {
@@ -145,8 +154,8 @@ weld::DiffOptions diff_options(const weld_diff_options &in, const CallStop &stop
 	out.codec = static_cast<weld::Codec>(in.codec);
 	out.threads = in.threads;
 	out.memory_budget = in.memory_budget;
-	out.executable_aware = in.executable_aware != 0;
-	out.transform_streams = in.transform_streams != 0;
+	out.executable_aware = in.no_executable_aware == 0;
+	out.transform_streams = in.no_transform_streams == 0;
 	out.stop = stop.token();
 	out.progress = stop.callback();
 	return out;
@@ -156,7 +165,7 @@ weld::ApplyOptions apply_options(const weld_apply_options &in, const CallStop &s
 {
 	weld::ApplyOptions out;
 	out.memory_limit = in.memory_limit;
-	out.verify_old = in.verify_old != 0;
+	out.verify_old = in.no_verify_old == 0;
 	out.threads = in.threads;
 	out.stop = stop.token();
 	out.progress = stop.callback();
@@ -168,7 +177,7 @@ weld::FileOptions file_options(const weld_file_options *given)
 	const weld_file_options in = read_options(given, weld_file_options_init);
 	return {.overwrite = in.overwrite != 0,
 		.flush = in.flush != 0,
-		.map_old = in.map_old != 0,
+		.map_old = in.no_map_old == 0,
 		.resume = in.resume != 0};
 }
 
@@ -447,75 +456,27 @@ WELD_C_API int weld_set_allocator(const weld_allocator *allocator)
 
 WELD_C_API void weld_diff_options_init(weld_diff_options *options)
 {
-	if (options == nullptr) {
-		return;
-	}
-	const weld::DiffOptions defaults;
-	*options = {.size = sizeof(weld_diff_options),
-		    .profile = static_cast<int>(defaults.profile),
-		    .level = defaults.level,
-		    .window_log = defaults.window_log,
-		    .codec = static_cast<int>(defaults.codec),
-		    .threads = defaults.threads,
-		    .memory_budget = defaults.memory_budget,
-		    .executable_aware = defaults.executable_aware ? 1 : 0,
-		    .transform_streams = defaults.transform_streams ? 1 : 0,
-		    .progress = nullptr,
-		    .progress_context = nullptr,
-		    .cancel = nullptr};
+	init_options(options);
 }
 
 WELD_C_API void weld_apply_options_init(weld_apply_options *options)
 {
-	if (options == nullptr) {
-		return;
-	}
-	const weld::ApplyOptions defaults;
-	*options = {.size = sizeof(weld_apply_options),
-		    .memory_limit = defaults.memory_limit,
-		    .verify_old = defaults.verify_old ? 1 : 0,
-		    .threads = defaults.threads,
-		    .progress = nullptr,
-		    .progress_context = nullptr,
-		    .cancel = nullptr};
+	init_options(options);
 }
 
 WELD_C_API void weld_file_options_init(weld_file_options *options)
 {
-	if (options == nullptr) {
-		return;
-	}
-	const weld::FileOptions defaults;
-	*options = {.size = sizeof(weld_file_options),
-		    .overwrite = defaults.overwrite ? 1 : 0,
-		    .flush = defaults.flush ? 1 : 0,
-		    .map_old = defaults.map_old ? 1 : 0,
-		    .resume = defaults.resume ? 1 : 0};
+	init_options(options);
 }
 
 WELD_C_API void weld_in_place_options_init(weld_in_place_options *options)
 {
-	if (options == nullptr) {
-		return;
-	}
-	const weld::InPlaceOptions defaults;
-	*options = {.size = sizeof(weld_in_place_options),
-		    .scratch_budget = defaults.scratch_budget,
-		    .flush = defaults.flush ? 1 : 0,
-		    .journal = nullptr};
+	init_options(options);
 }
 
 WELD_C_API void weld_tree_options_init(weld_tree_options *options)
 {
-	if (options == nullptr) {
-		return;
-	}
-	const weld::TreeOptions defaults;
-	*options = {.size = sizeof(weld_tree_options),
-		    .backup = defaults.backup ? 1 : 0,
-		    .flush = defaults.flush ? 1 : 0,
-		    .times = defaults.times ? 1 : 0,
-		    .overwrite = defaults.overwrite ? 1 : 0};
+	init_options(options);
 }
 
 WELD_C_API weld_cancel *weld_cancel_create(void)

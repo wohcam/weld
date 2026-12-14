@@ -77,22 +77,23 @@ type ProgressFunc func(Progress) bool
 type Profile int
 
 const (
-	Fast Profile = iota
-	Balanced
+	Balanced Profile = iota
+	Fast
 	Max
 )
 
 type Codec int
 
 const (
-	Raw Codec = iota
+	// DefaultCodec is LZMA2 for the max profile and zstd for the others.
+	DefaultCodec Codec = iota
 	Zstd
 	Lzma2
 	Lz4
-	// DefaultCodec is zstd, or LZMA2 for the max profile, as the command line picks.
-	DefaultCodec Codec = -1
+	Raw
 )
 
+// DiffOptions' zero value is the defaults.
 type DiffOptions struct {
 	Profile Profile
 	// 1 to 22, or 0 for the profile's.
@@ -104,11 +105,6 @@ type DiffOptions struct {
 	GeneralOnly  bool
 	KeepStreams  bool
 	Progress     ProgressFunc
-}
-
-// DefaultDiffOptions are the C interface's defaults.
-func DefaultDiffOptions() DiffOptions {
-	return DiffOptions{Profile: Balanced, Codec: DefaultCodec}
 }
 
 type ApplyOptions struct {
@@ -249,34 +245,29 @@ func bytesOf(b []byte) *C.uint8_t {
 
 func (c *call) diffOptions(o *DiffOptions) C.weld_diff_options {
 	var raw C.weld_diff_options
-	C.weld_diff_options_init(&raw)
-	given := DefaultDiffOptions()
+	raw.size = C.size_t(unsafe.Sizeof(raw))
+	var given DiffOptions
 	if o != nil {
 		given = *o
 	}
 	raw.profile = C.int(given.Profile)
 	raw.level = C.int(given.Level)
-	switch {
-	case given.Codec != DefaultCodec:
-		raw.codec = C.int(given.Codec)
-	case given.Profile == Max:
-		raw.codec = C.int(Lzma2)
-	}
+	raw.codec = C.int(given.Codec)
 	raw.threads = C.int(given.Threads)
 	raw.memory_budget = C.uint64_t(given.MemoryBudget)
-	raw.executable_aware = boolInt(!given.GeneralOnly)
-	raw.transform_streams = boolInt(!given.KeepStreams)
+	raw.no_executable_aware = boolInt(given.GeneralOnly)
+	raw.no_transform_streams = boolInt(given.KeepStreams)
 	c.fillProgress(&raw.progress, &raw.progress_context, &raw.cancel)
 	return raw
 }
 
 func (c *call) applyOptions(o *ApplyOptions) C.weld_apply_options {
 	var raw C.weld_apply_options
-	C.weld_apply_options_init(&raw)
+	raw.size = C.size_t(unsafe.Sizeof(raw))
 	if o != nil {
 		raw.threads = C.int(o.Threads)
 		raw.memory_limit = C.uint64_t(o.MemoryLimit)
-		raw.verify_old = boolInt(!o.SkipOldCheck)
+		raw.no_verify_old = boolInt(o.SkipOldCheck)
 	}
 	c.fillProgress(&raw.progress, &raw.progress_context, &raw.cancel)
 	return raw
@@ -413,14 +404,14 @@ func (s *cString) free() {
 
 func fileOptions(overwrite bool) C.weld_file_options {
 	var raw C.weld_file_options
-	C.weld_file_options_init(&raw)
+	raw.size = C.size_t(unsafe.Sizeof(raw))
 	raw.overwrite = boolInt(overwrite)
 	return raw
 }
 
 func treeOptions(backup, overwrite bool) C.weld_tree_options {
 	var raw C.weld_tree_options
-	C.weld_tree_options_init(&raw)
+	raw.size = C.size_t(unsafe.Sizeof(raw))
 	raw.backup = boolInt(backup)
 	raw.overwrite = boolInt(overwrite)
 	return raw

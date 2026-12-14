@@ -7,6 +7,9 @@
 
 #include <weld/c.h>
 
+/* Zero-filled options hold the defaults once their size is set. */
+#define CLEAR_OPTIONS(options) (memset(&(options), 0, sizeof(options)), (options).size = sizeof(options))
+
 static JavaVM *machine;
 static jclass weld_class;
 static jmethodID report_method;
@@ -98,14 +101,14 @@ static void diff_settings(JNIEnv *env, jlongArray settings, weld_diff_options *o
 {
 	jlong s[8];
 	(*env)->GetLongArrayRegion(env, settings, 0, 8, s);
-	weld_diff_options_init(options);
+	CLEAR_OPTIONS(*options);
 	options->profile = (int)s[0];
 	options->level = (int)s[1];
 	options->codec = (int)s[2];
 	options->threads = (int)s[3];
 	options->memory_budget = (uint64_t)s[4];
-	options->executable_aware = (int)s[5];
-	options->transform_streams = (int)s[6];
+	options->no_executable_aware = s[5] == 0;
+	options->no_transform_streams = s[6] == 0;
 	options->cancel = (weld_cancel *)(intptr_t)s[7];
 }
 
@@ -113,10 +116,10 @@ static void apply_settings(JNIEnv *env, jlongArray settings, weld_apply_options 
 {
 	jlong s[4];
 	(*env)->GetLongArrayRegion(env, settings, 0, 4, s);
-	weld_apply_options_init(options);
+	CLEAR_OPTIONS(*options);
 	options->threads = (int)s[0];
 	options->memory_limit = (uint64_t)s[1];
-	options->verify_old = (int)s[2];
+	options->no_verify_old = s[2] == 0;
 	options->cancel = (weld_cancel *)(intptr_t)s[3];
 }
 
@@ -294,7 +297,7 @@ JNIEXPORT void JNICALL Java_weld_Weld_diffFile(JNIEnv *env, jclass type, jbyteAr
 	int status;
 	(void)type;
 	diff_settings(env, settings, &options);
-	weld_file_options_init(&files);
+	CLEAR_OPTIONS(files);
 	files.overwrite = overwrite ? 1 : 0;
 	begin(env, progress, &l, &options.progress, &options.progress_context);
 	status = weld_diff_file(path_of(a), path_of(b), path_of(c), &options, &files, &error);
@@ -316,7 +319,7 @@ JNIEXPORT void JNICALL Java_weld_Weld_applyFile(JNIEnv *env, jclass type, jbyteA
 	int status;
 	(void)type;
 	apply_settings(env, settings, &options);
-	weld_file_options_init(&files);
+	CLEAR_OPTIONS(files);
 	files.overwrite = overwrite ? 1 : 0;
 	begin(env, progress, &l, &options.progress, &options.progress_context);
 	status = weld_apply_file(path_of(a), path_of(b), path_of(c), &options, &files, &error);
@@ -355,7 +358,7 @@ JNIEXPORT void JNICALL Java_weld_Weld_diffTree(JNIEnv *env, jclass type, jbyteAr
 	int status;
 	(void)type;
 	diff_settings(env, settings, &options);
-	weld_tree_options_init(&trees);
+	CLEAR_OPTIONS(trees);
 	trees.overwrite = overwrite ? 1 : 0;
 	begin(env, progress, &l, &options.progress, &options.progress_context);
 	status = weld_diff_tree(path_of(a), path_of(b), path_of(c), &options, &trees, &error);
@@ -376,7 +379,7 @@ JNIEXPORT void JNICALL Java_weld_Weld_applyTree(JNIEnv *env, jclass type, jbyteA
 	int status;
 	(void)type;
 	apply_settings(env, settings, &options);
-	weld_tree_options_init(&trees);
+	CLEAR_OPTIONS(trees);
 	trees.backup = backup ? 1 : 0;
 	begin(env, progress, &l, &options.progress, &options.progress_context);
 	status = weld_apply_tree(path_of(a), path_of(b), &options, &trees, &error);

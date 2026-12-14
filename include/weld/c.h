@@ -1,8 +1,9 @@
 /* The C interface to weld. Every function is safe to call from any thread at once with distinct arguments. A call
    that fails returns one of the WELD_ERROR_ codes and, given an error, fills it in. Paths are UTF-8. Options and
    results are structs that start with their own size, so that a caller built against an older header keeps working:
-   set it with the options' init function, or to sizeof the struct for results. A null options pointer means the
-   defaults. */
+   set it with the options' init function, or to sizeof the struct for results. Every option field means its default
+   when it is 0, so a zero-filled options struct with its size set holds the defaults, and a null options pointer
+   means them too. */
 #ifndef WELD_C_H
 #define WELD_C_H
 
@@ -37,9 +38,11 @@ enum {
 	WELD_ERROR_INVALID_ARGUMENT = 10
 };
 
-enum { WELD_PROFILE_FAST = 0, WELD_PROFILE_BALANCED = 1, WELD_PROFILE_MAX = 2 };
+/* As weld::Profile. */
+enum { WELD_PROFILE_BALANCED = 0, WELD_PROFILE_FAST = 1, WELD_PROFILE_MAX = 2 };
 
-enum { WELD_CODEC_RAW = 0, WELD_CODEC_ZSTD = 1, WELD_CODEC_LZMA2 = 2, WELD_CODEC_LZ4 = 3 };
+/* As weld::Codec: the default is LZMA2 for the max profile and zstd for the others. */
+enum { WELD_CODEC_DEFAULT = 0, WELD_CODEC_ZSTD = 1, WELD_CODEC_LZMA2 = 2, WELD_CODEC_LZ4 = 3, WELD_CODEC_RAW = 4 };
 
 /* What a call is doing when it reports progress, as weld::Phase. */
 enum {
@@ -85,29 +88,32 @@ typedef struct weld_allocator {
 	void *context;
 } weld_allocator;
 
+/* The fields of weld::DiffOptions; no_executable_aware and no_transform_streams turn its flags off. */
 typedef struct weld_diff_options {
 	size_t size;
 	int profile;
 	/* 1 to 22, or 0 for the profile's. */
 	int level;
+	/* 10 to 31, or 0 for 23. */
 	int window_log;
 	int codec;
 	/* 0 uses every core. */
 	int threads;
 	/* Bytes diff aims to stay within besides old and new, or 0. */
 	uint64_t memory_budget;
-	int executable_aware;
-	int transform_streams;
+	int no_executable_aware;
+	int no_transform_streams;
 	weld_progress_fn progress;
 	void *progress_context;
 	weld_cancel *cancel;
 } weld_diff_options;
 
+/* The fields of weld::ApplyOptions; no_verify_old skips the check of the old file's hash. */
 typedef struct weld_apply_options {
 	size_t size;
 	/* Heap bytes apply may allocate, or 0 for a safe share of physical memory. */
 	uint64_t memory_limit;
-	int verify_old;
+	int no_verify_old;
 	/* 0 uses every core. */
 	int threads;
 	weld_progress_fn progress;
@@ -115,11 +121,12 @@ typedef struct weld_apply_options {
 	weld_cancel *cancel;
 } weld_apply_options;
 
+/* The fields of weld::FileOptions; no_map_old reads the old file without mapping it. */
 typedef struct weld_file_options {
 	size_t size;
 	int overwrite;
 	int flush;
-	int map_old;
+	int no_map_old;
 	int resume;
 } weld_file_options;
 

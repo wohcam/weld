@@ -116,14 +116,14 @@ class _DiffOptions(ctypes.Structure):
     _fields_ = [
         ("size", ctypes.c_size_t), ("profile", ctypes.c_int), ("level", ctypes.c_int), ("window_log", ctypes.c_int),
         ("codec", ctypes.c_int), ("threads", ctypes.c_int), ("memory_budget", ctypes.c_uint64),
-        ("executable_aware", ctypes.c_int), ("transform_streams", ctypes.c_int), ("progress", _ProgressFn),
+        ("no_executable_aware", ctypes.c_int), ("no_transform_streams", ctypes.c_int), ("progress", _ProgressFn),
         ("progress_context", ctypes.c_void_p), ("cancel", ctypes.c_void_p),
     ]
 
 
 class _ApplyOptions(ctypes.Structure):
     _fields_ = [
-        ("size", ctypes.c_size_t), ("memory_limit", ctypes.c_uint64), ("verify_old", ctypes.c_int),
+        ("size", ctypes.c_size_t), ("memory_limit", ctypes.c_uint64), ("no_verify_old", ctypes.c_int),
         ("threads", ctypes.c_int), ("progress", _ProgressFn), ("progress_context", ctypes.c_void_p),
         ("cancel", ctypes.c_void_p),
     ]
@@ -131,7 +131,7 @@ class _ApplyOptions(ctypes.Structure):
 
 class _FileOptions(ctypes.Structure):
     _fields_ = [("size", ctypes.c_size_t), ("overwrite", ctypes.c_int), ("flush", ctypes.c_int),
-                ("map_old", ctypes.c_int), ("resume", ctypes.c_int)]
+                ("no_map_old", ctypes.c_int), ("resume", ctypes.c_int)]
 
 
 class _InPlaceOptions(ctypes.Structure):
@@ -181,11 +181,6 @@ _c = ctypes.c_char_p
 _signatures = {
     "weld_version": (_c, []),
     "weld_error_name": (_c, [ctypes.c_int]),
-    "weld_diff_options_init": (None, [_P(_DiffOptions)]),
-    "weld_apply_options_init": (None, [_P(_ApplyOptions)]),
-    "weld_file_options_init": (None, [_P(_FileOptions)]),
-    "weld_in_place_options_init": (None, [_P(_InPlaceOptions)]),
-    "weld_tree_options_init": (None, [_P(_TreeOptions)]),
     "weld_cancel_create": (ctypes.c_void_p, []),
     "weld_cancel_request": (None, [ctypes.c_void_p]),
     "weld_cancel_destroy": (None, [ctypes.c_void_p]),
@@ -296,34 +291,35 @@ def _path(path: PathLike) -> bytes:
     return os.fsencode(os.fspath(path)) if sys.platform != "win32" else os.fspath(path).encode("utf-8")
 
 
-_PROFILES = {"fast": 0, "balanced": 1, "max": 2}
-_CODECS = {"raw": 0, "zstd": 1, "lzma2": 2, "lz4": 3}
+_PROFILES = {"balanced": 0, "fast": 1, "max": 2}
+_CODECS = {"zstd": 1, "lzma2": 2, "lz4": 3, "raw": 4}
+
+
+def _options(kind):
+    """Zero-filled options, each field's default, with their size set."""
+    return kind(size=ctypes.sizeof(kind))
 
 
 def _diff_options(call: _Call, profile: str, level: int, codec: Optional[str], threads: int, memory_budget: int,
                   executable_aware: bool, transform_streams: bool) -> _DiffOptions:
-    options = _DiffOptions()
-    _lib.weld_diff_options_init(ctypes.byref(options))
+    options = _options(_DiffOptions)
     options.profile = _PROFILES[profile]
     options.level = level
     if codec is not None:
         options.codec = _CODECS[codec]
-    elif profile == "max":
-        options.codec = _CODECS["lzma2"]
     options.threads = threads
     options.memory_budget = memory_budget
-    options.executable_aware = int(executable_aware)
-    options.transform_streams = int(transform_streams)
+    options.no_executable_aware = int(not executable_aware)
+    options.no_transform_streams = int(not transform_streams)
     call.fill(options)
     return options
 
 
 def _apply_options(call: _Call, threads: int, memory_limit: int, verify_old: bool) -> _ApplyOptions:
-    options = _ApplyOptions()
-    _lib.weld_apply_options_init(ctypes.byref(options))
+    options = _options(_ApplyOptions)
     options.threads = threads
     options.memory_limit = memory_limit
-    options.verify_old = int(verify_old)
+    options.no_verify_old = int(not verify_old)
     call.fill(options)
     return options
 
@@ -405,8 +401,7 @@ def apply(old: Buffer, patch: Buffer, **options) -> bytearray:
 
 
 def _file_options(overwrite: bool, flush: bool) -> _FileOptions:
-    options = _FileOptions()
-    _lib.weld_file_options_init(ctypes.byref(options))
+    options = _options(_FileOptions)
     options.overwrite = int(overwrite)
     options.flush = int(flush)
     return options
@@ -414,8 +409,7 @@ def _file_options(overwrite: bool, flush: bool) -> _FileOptions:
 
 def _tree_options(backup: bool = False, flush: bool = False, times: bool = False,
                   overwrite: bool = False) -> _TreeOptions:
-    options = _TreeOptions()
-    _lib.weld_tree_options_init(ctypes.byref(options))
+    options = _options(_TreeOptions)
     options.backup, options.flush, options.times, options.overwrite = int(backup), int(flush), int(times), int(overwrite)
     return options
 
@@ -448,8 +442,7 @@ def apply_in_place(file: PathLike, patch: PathLike, *, scratch_budget: int = 0, 
                    cancel: Optional[Cancel] = None) -> None:
     call = _Call(progress, cancel)
     options = _apply_options(call, threads, 0, True)
-    in_place = _InPlaceOptions()
-    _lib.weld_in_place_options_init(ctypes.byref(in_place))
+    in_place = _options(_InPlaceOptions)
     in_place.scratch_budget = scratch_budget
     in_place.flush = int(flush)
     error = _Error()

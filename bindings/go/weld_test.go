@@ -59,8 +59,7 @@ func TestRoundTrip(t *testing.T) {
 	if verified, err := weld.Verify(patch); err != nil || verified != info {
 		t.Fatalf("verify: %v", err)
 	}
-	single := weld.DefaultDiffOptions()
-	single.Threads = 1
+	single := weld.DiffOptions{Threads: 1}
 	if again, err := weld.Diff(ctx, old, next, &single); err != nil || !bytes.Equal(again, patch) {
 		t.Fatalf("diff on one thread: %v", err)
 	}
@@ -90,7 +89,7 @@ func TestProgressAndCancel(t *testing.T) {
 	old := sample(400_000, 5)
 	next := edited(old, 6)
 	var seen []weld.Progress
-	options := weld.DefaultDiffOptions()
+	var options weld.DiffOptions
 	options.Progress = func(p weld.Progress) bool {
 		seen = append(seen, p)
 		return false

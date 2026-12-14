@@ -37,8 +37,8 @@ mod sys {
         pub codec: c_int,
         pub threads: c_int,
         pub memory_budget: u64,
-        pub executable_aware: c_int,
-        pub transform_streams: c_int,
+        pub no_executable_aware: c_int,
+        pub no_transform_streams: c_int,
         pub progress: ProgressFn,
         pub progress_context: *mut c_void,
         pub cancel: *mut c_void,
@@ -48,7 +48,7 @@ mod sys {
     pub struct ApplyOptions {
         pub size: usize,
         pub memory_limit: u64,
-        pub verify_old: c_int,
+        pub no_verify_old: c_int,
         pub threads: c_int,
         pub progress: ProgressFn,
         pub progress_context: *mut c_void,
@@ -60,7 +60,7 @@ mod sys {
         pub size: usize,
         pub overwrite: c_int,
         pub flush: c_int,
-        pub map_old: c_int,
+        pub no_map_old: c_int,
         pub resume: c_int,
     }
 
@@ -119,11 +119,6 @@ mod sys {
 
     extern "C" {
         pub fn weld_version() -> *const c_char;
-        pub fn weld_diff_options_init(options: *mut DiffOptions);
-        pub fn weld_apply_options_init(options: *mut ApplyOptions);
-        pub fn weld_file_options_init(options: *mut FileOptions);
-        pub fn weld_in_place_options_init(options: *mut InPlaceOptions);
-        pub fn weld_tree_options_init(options: *mut TreeOptions);
         pub fn weld_cancel_create() -> *mut c_void;
         pub fn weld_cancel_request(cancel: *mut c_void);
         pub fn weld_cancel_destroy(cancel: *mut c_void);
@@ -307,17 +302,17 @@ pub type ProgressCallback<'a> = &'a (dyn Fn(Progress) -> bool + Sync);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
-    Fast,
-    Balanced,
-    Max,
+    Balanced = 0,
+    Fast = 1,
+    Max = 2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
-    Raw,
-    Zstd,
-    Lzma2,
-    Lz4,
+    Zstd = 1,
+    Lzma2 = 2,
+    Lz4 = 3,
+    Raw = 4,
 }
 
 /// Stops the calls given it, from any thread. Once requested, it stays requested.
@@ -356,7 +351,7 @@ pub struct DiffOptions<'a> {
     pub profile: Option<Profile>,
     /// 1 to 22, or 0 for the profile's.
     pub level: i32,
-    /// zstd unless set; `diff` with `Profile::Max` and no codec picks LZMA2, as the command line does.
+    /// LZMA2 for `Profile::Max` and zstd for the others unless set.
     pub codec: Option<Codec>,
     /// 0 uses every core.
     pub threads: i32,
@@ -477,6 +472,13 @@ unsafe extern "C" fn report(context: *mut c_void, progress: *const sys::Progress
     c_int::from(stop.unwrap_or(true))
 }
 
+/// A zero-filled C struct whose first field, its size, is set: every option's default.
+fn sized<T>() -> T {
+    let mut raw: T = unsafe { std::mem::zeroed() };
+    unsafe { *(&mut raw as *mut T).cast::<usize>() = std::mem::size_of::<T>() };
+    raw
+}
+
 fn empty_info() -> sys::PatchInfo {
     let mut info: sys::PatchInfo = unsafe { std::mem::zeroed() };
     info.size = std::mem::size_of::<sys::PatchInfo>();
@@ -535,20 +537,14 @@ fn raw_diff_options(
     options: &DiffOptions<'_>,
     callback: &Option<ProgressCallback<'_>>,
 ) -> sys::DiffOptions {
-    let mut raw: sys::DiffOptions = unsafe { std::mem::zeroed() };
-    unsafe { sys::weld_diff_options_init(&mut raw) };
-    let profile = options.profile.unwrap_or(Profile::Balanced);
-    raw.profile = profile as c_int;
+    let mut raw: sys::DiffOptions = sized();
+    raw.profile = options.profile.map_or(0, |profile| profile as c_int);
     raw.level = options.level;
-    raw.codec = match (options.codec, profile) {
-        (Some(codec), _) => codec as c_int,
-        (None, Profile::Max) => Codec::Lzma2 as c_int,
-        (None, _) => raw.codec,
-    };
+    raw.codec = options.codec.map_or(0, |codec| codec as c_int);
     raw.threads = options.threads;
     raw.memory_budget = options.memory_budget;
-    raw.executable_aware = c_int::from(!options.general_only);
-    raw.transform_streams = c_int::from(!options.keep_streams);
+    raw.no_executable_aware = c_int::from(options.general_only);
+    raw.no_transform_streams = c_int::from(options.keep_streams);
     if let Some(callback) = callback {
         raw.progress = Some(report);
         raw.progress_context = callback as *const ProgressCallback<'_> as *mut c_void;
@@ -561,11 +557,10 @@ fn raw_apply_options(
     options: &ApplyOptions<'_>,
     callback: &Option<ProgressCallback<'_>>,
 ) -> sys::ApplyOptions {
-    let mut raw: sys::ApplyOptions = unsafe { std::mem::zeroed() };
-    unsafe { sys::weld_apply_options_init(&mut raw) };
+    let mut raw: sys::ApplyOptions = sized();
     raw.threads = options.threads;
     raw.memory_limit = options.memory_limit;
-    raw.verify_old = c_int::from(options.verify_old);
+    raw.no_verify_old = c_int::from(!options.verify_old);
     if let Some(callback) = callback {
         raw.progress = Some(report);
         raw.progress_context = callback as *const ProgressCallback<'_> as *mut c_void;
@@ -575,8 +570,7 @@ fn raw_apply_options(
 }
 
 fn raw_tree_options(options: &TreeOptions) -> sys::TreeOptions {
-    let mut raw: sys::TreeOptions = unsafe { std::mem::zeroed() };
-    unsafe { sys::weld_tree_options_init(&mut raw) };
+    let mut raw: sys::TreeOptions = sized();
     raw.backup = c_int::from(options.backup);
     raw.flush = c_int::from(options.flush);
     raw.times = c_int::from(options.times);
@@ -675,8 +669,7 @@ pub fn apply(old: &[u8], patch: &[u8], options: &ApplyOptions<'_>) -> Result<Vec
 }
 
 fn file_options(overwrite: bool) -> sys::FileOptions {
-    let mut raw: sys::FileOptions = unsafe { std::mem::zeroed() };
-    unsafe { sys::weld_file_options_init(&mut raw) };
+    let mut raw: sys::FileOptions = sized();
     raw.overwrite = c_int::from(overwrite);
     raw
 }
@@ -736,8 +729,7 @@ pub fn apply_in_place(file: &Path, patch: &Path, options: &ApplyOptions<'_>) -> 
     let (file, patch) = (c_path(file)?, c_path(patch)?);
     let callback = options.progress;
     let raw = raw_apply_options(options, &callback);
-    let mut in_place: sys::InPlaceOptions = unsafe { std::mem::zeroed() };
-    unsafe { sys::weld_in_place_options_init(&mut in_place) };
+    let in_place: sys::InPlaceOptions = sized();
     let mut error = new_error();
     let status = unsafe {
         sys::weld_apply_in_place(file.as_ptr(), patch.as_ptr(), &raw, &in_place, &mut error)

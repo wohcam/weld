@@ -32,17 +32,17 @@ public enum Phase
 
 public enum Profile
 {
-    Fast,
-    Balanced,
-    Max,
+    Balanced = 0,
+    Fast = 1,
+    Max = 2,
 }
 
 public enum Codec
 {
-    Raw,
-    Zstd,
-    Lzma2,
-    Lz4,
+    Zstd = 1,
+    Lzma2 = 2,
+    Lz4 = 3,
+    Raw = 4,
 }
 
 public readonly record struct Progress(Phase Phase, ulong Done, ulong Total);
@@ -79,7 +79,7 @@ public sealed class DiffOptions
     /// <summary>1 to 22, or 0 for the profile's.</summary>
     public int Level { get; init; }
 
-    /// <summary>zstd unless set, or LZMA2 for <see cref="Profile.Max"/>, as the command line picks.</summary>
+    /// <summary>LZMA2 for <see cref="Profile.Max"/> and zstd for the others unless set.</summary>
     public Codec? Codec { get; init; }
 
     /// <summary>0 uses every core.</summary>
@@ -215,22 +215,15 @@ public static unsafe class Delta
     private static Native.DiffOptions MakeDiffOptions(DiffOptions? given, Call call)
     {
         given ??= new DiffOptions();
-        Native.DiffOptions options;
-        Native.DiffOptionsInit(&options);
+        Native.DiffOptions options = default;
+        options.Size = (nuint)sizeof(Native.DiffOptions);
         options.Profile = (int)given.Profile;
         options.Level = given.Level;
-        if (given.Codec is Codec codec)
-        {
-            options.Codec = (int)codec;
-        }
-        else if (given.Profile == Profile.Max)
-        {
-            options.Codec = (int)Codec.Lzma2;
-        }
+        options.Codec = given.Codec is Codec codec ? (int)codec : 0;
         options.Threads = given.Threads;
         options.MemoryBudget = given.MemoryBudget;
-        options.ExecutableAware = given.ExecutableAware ? 1 : 0;
-        options.TransformStreams = given.TransformStreams ? 1 : 0;
+        options.NoExecutableAware = given.ExecutableAware ? 0 : 1;
+        options.NoTransformStreams = given.TransformStreams ? 0 : 1;
         call.Fill(ref options);
         return options;
     }
@@ -238,11 +231,11 @@ public static unsafe class Delta
     private static Native.ApplyOptions MakeApplyOptions(ApplyOptions? given, Call call)
     {
         given ??= new ApplyOptions();
-        Native.ApplyOptions options;
-        Native.ApplyOptionsInit(&options);
+        Native.ApplyOptions options = default;
+        options.Size = (nuint)sizeof(Native.ApplyOptions);
         options.Threads = given.Threads;
         options.MemoryLimit = given.MemoryLimit;
-        options.VerifyOld = given.VerifyOld ? 1 : 0;
+        options.NoVerifyOld = given.VerifyOld ? 0 : 1;
         call.Fill(ref options);
         return options;
     }
@@ -339,16 +332,16 @@ public static unsafe class Delta
 
     private static Native.FileOptions MakeFileOptions(bool overwrite)
     {
-        Native.FileOptions options;
-        Native.FileOptionsInit(&options);
+        Native.FileOptions options = default;
+        options.Size = (nuint)sizeof(Native.FileOptions);
         options.Overwrite = overwrite ? 1 : 0;
         return options;
     }
 
     private static Native.TreeOptions MakeTreeOptions(bool backup, bool overwrite)
     {
-        Native.TreeOptions options;
-        Native.TreeOptionsInit(&options);
+        Native.TreeOptions options = default;
+        options.Size = (nuint)sizeof(Native.TreeOptions);
         options.Backup = backup ? 1 : 0;
         options.Overwrite = overwrite ? 1 : 0;
         return options;
@@ -380,8 +373,8 @@ public static unsafe class Delta
     {
         using var call = new Call(options?.Progress, cancellation);
         Native.ApplyOptions raw = MakeApplyOptions(options, call);
-        Native.InPlaceOptions inPlace;
-        Native.InPlaceOptionsInit(&inPlace);
+        Native.InPlaceOptions inPlace = default;
+        inPlace.Size = (nuint)sizeof(Native.InPlaceOptions);
         Native.Error error;
         call.Check(Native.ApplyInPlace(path, patchPath, &raw, &inPlace, &error), error);
     }

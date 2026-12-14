@@ -41,7 +41,7 @@ std::uint64_t saturating_times(std::uint64_t count, std::uint64_t size) noexcept
 
 void put_frame(std::vector<std::byte> &out, const Frame &frame)
 {
-	put_uleb(out, static_cast<std::uint64_t>(frame.codec));
+	put_uleb(out, wire_codec(frame.codec));
 	put_uleb(out, frame.size);
 }
 
@@ -57,7 +57,7 @@ std::expected<Frame, Error> get_frame(PatchInput &input, std::uint64_t flags) no
 	if (*codec >= kCodecs) {
 		return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(), "unknown codec"));
 	}
-	const auto known = static_cast<Codec>(*codec);
+	const Codec known = codec_of_wire(*codec);
 	if ((flags & codec_flag(known)) != codec_flag(known)) {
 		return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
 						  "a frame's codec is not one the header states"));

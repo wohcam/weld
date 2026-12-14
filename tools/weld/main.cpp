@@ -40,8 +40,8 @@ constexpr std::string_view kHelp = R"(Usage:
 Options:
   --force           replace an existing output file
   --fast            diff quickly through a hash index, for a larger patch
-  --max             diff slowly for the smallest patch, with LZMA2 unless --codec says otherwise
-  --codec NAME      how diff compresses: zstd, lzma2, lz4 or raw (default zstd)
+  --max             diff slowly for the smallest patch
+  --codec NAME      how diff compresses: zstd, lzma2, lz4 or raw (default lzma2 with --max, else zstd)
   --level N         compression level for diff, 1 to 22 (default 3 with --fast, 22 with --max, else 19)
   --window-log N    window or dictionary log for diff, 10 to 31 (default 23)
   --threads N       threads for diff and apply, 0 for every core (default 0)
@@ -67,7 +67,6 @@ struct Arguments {
 	std::vector<std::string> paths;
 	std::string old;
 	weld::DiffOptions diff;
-	bool codec_given = false;
 	weld::ApplyOptions apply;
 	weld::FileOptions file;
 	bool in_place = false;
@@ -270,7 +269,6 @@ int run(std::span<char *> argv)
 				return usage("--codec needs zstd, lzma2, lz4 or raw");
 			}
 			arguments.diff.codec = *codec;
-			arguments.codec_given = true;
 			++i;
 		} else if (argument == "--old") {
 			if (i + 1 == argv.size()) {
@@ -324,9 +322,6 @@ int run(std::span<char *> argv)
 			}
 		}
 		return info(file);
-	}
-	if (arguments.diff.profile == weld::Profile::kMax && !arguments.codec_given) {
-		arguments.diff.codec = weld::Codec::kLzma2;
 	}
 	arguments.apply.threads = arguments.diff.threads;
 	if (arguments.command == "verify") {

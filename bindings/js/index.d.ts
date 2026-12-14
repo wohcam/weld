@@ -9,8 +9,8 @@ export declare const ErrorCode: Readonly<{
 export declare const Phase: Readonly<{
   SEARCH: 0; ENCODE: 1; CHECK: 2; REBUILD: 3; WRITE: 4; SCAN: 5; STAGE: 6; COMMIT: 7;
 }>;
-export declare const Profile: Readonly<{ FAST: 0; BALANCED: 1; MAX: 2 }>;
-export declare const Codec: Readonly<{ RAW: 0; ZSTD: 1; LZMA2: 2; LZ4: 3 }>;
+export declare const Profile: Readonly<{ BALANCED: 0; FAST: 1; MAX: 2 }>;
+export declare const Codec: Readonly<{ DEFAULT: 0; ZSTD: 1; LZMA2: 2; LZ4: 3; RAW: 4 }>;
 
 /** Thrown, or rejected with, when a call fails. */
 export interface WeldError extends Error {
@@ -35,7 +35,7 @@ export interface DiffOptions {
   profile?: number;
   /** 1 to 22, or 0 for the profile's. */
   level?: number;
-  /** zstd unless set, or LZMA2 for the max profile, as the command line picks. */
+  /** LZMA2 for the max profile and zstd for the others unless set. */
   codec?: number;
   /** 0 uses every core. */
   threads?: number;

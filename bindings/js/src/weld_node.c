@@ -16,6 +16,9 @@
 		}                                                                                                      \
 	} while (0)
 
+/* Zero-filled options hold the defaults once their size is set. */
+#define CLEAR_OPTIONS(options) (memset(&(options), 0, sizeof(options)), (options).size = sizeof(options))
+
 static napi_value throw_weld(napi_env env, int status, const weld_error *error)
 {
 	napi_value message, code, offset, thrown;
@@ -158,24 +161,23 @@ static weld_cancel *cancel_property(napi_env env, napi_value object)
 
 static void read_diff_options(napi_env env, napi_value object, weld_diff_options *options)
 {
-	weld_diff_options_init(options);
-	options->profile = int_property(env, object, "profile", options->profile);
-	options->level = int_property(env, object, "level", options->level);
-	options->codec = int_property(env, object, "codec",
-				      options->profile == WELD_PROFILE_MAX ? WELD_CODEC_LZMA2 : options->codec);
-	options->threads = int_property(env, object, "threads", options->threads);
+	CLEAR_OPTIONS(*options);
+	options->profile = int_property(env, object, "profile", 0);
+	options->level = int_property(env, object, "level", 0);
+	options->codec = int_property(env, object, "codec", 0);
+	options->threads = int_property(env, object, "threads", 0);
 	options->memory_budget = (uint64_t)number_property(env, object, "memoryBudget", 0);
-	options->executable_aware = int_property(env, object, "executableAware", options->executable_aware);
-	options->transform_streams = int_property(env, object, "transformStreams", options->transform_streams);
+	options->no_executable_aware = int_property(env, object, "executableAware", 1) == 0;
+	options->no_transform_streams = int_property(env, object, "transformStreams", 1) == 0;
 	options->cancel = cancel_property(env, object);
 }
 
 static void read_apply_options(napi_env env, napi_value object, weld_apply_options *options)
 {
-	weld_apply_options_init(options);
-	options->threads = int_property(env, object, "threads", options->threads);
+	CLEAR_OPTIONS(*options);
+	options->threads = int_property(env, object, "threads", 0);
 	options->memory_limit = (uint64_t)number_property(env, object, "memoryLimit", 0);
-	options->verify_old = int_property(env, object, "verifyOld", options->verify_old);
+	options->no_verify_old = int_property(env, object, "verifyOld", 1) == 0;
 	options->cancel = cancel_property(env, object);
 }
 
@@ -565,9 +567,9 @@ static napi_value path_call(napi_env env, napi_callback_info call, int which)
 	options_value = argc > count ? argv[count] : undefined;
 	read_diff_options(env, options_value, &diff_options);
 	read_apply_options(env, options_value, &apply_options);
-	weld_file_options_init(&file_options);
+	CLEAR_OPTIONS(file_options);
 	file_options.overwrite = int_property(env, options_value, "overwrite", 0);
-	weld_tree_options_init(&tree_options);
+	CLEAR_OPTIONS(tree_options);
 	tree_options.overwrite = file_options.overwrite;
 	tree_options.backup = int_property(env, options_value, "backup", 0);
 	tree_options.times = int_property(env, options_value, "times", 0);

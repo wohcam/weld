@@ -24,9 +24,9 @@ public struct Progress: Sendable {
     public let total: UInt64
 }
 
-public enum Profile: Int32, Sendable { case fast, balanced, max }
+public enum Profile: Int32, Sendable { case balanced = 0, fast, max }
 
-public enum Codec: Int32, Sendable { case raw, zstd, lzma2, lz4 }
+public enum Codec: Int32, Sendable { case zstd = 1, lzma2, lz4, raw }
 
 /// Stops the calls given it, from any thread. Once requested, it stays requested.
 public final class Cancel: @unchecked Sendable {
@@ -53,7 +53,7 @@ public struct DiffOptions: Sendable {
     public var profile: Profile = .balanced
     /// 1 to 22, or 0 for the profile's.
     public var level: Int32 = 0
-    /// zstd unless set, or LZMA2 for the max profile, as the command line picks.
+    /// LZMA2 for the max profile and zstd for the others unless set.
     public var codec: Codec?
     /// 0 uses every core.
     public var threads: Int32 = 0
@@ -124,14 +124,14 @@ private func check(_ status: Int32, _ error: inout weld_error) throws {
 
 private func withDiffOptions<T>(_ options: DiffOptions, _ body: (UnsafePointer<weld_diff_options>) throws -> T) rethrows -> T {
     var raw = weld_diff_options()
-    weld_diff_options_init(&raw)
+    raw.size = MemoryLayout<weld_diff_options>.size
     raw.profile = options.profile.rawValue
     raw.level = options.level
-    raw.codec = (options.codec ?? (options.profile == .max ? .lzma2 : .zstd)).rawValue
+    raw.codec = options.codec?.rawValue ?? 0
     raw.threads = options.threads
     raw.memory_budget = options.memoryBudget
-    raw.executable_aware = options.executableAware ? 1 : 0
-    raw.transform_streams = options.transformStreams ? 1 : 0
+    raw.no_executable_aware = options.executableAware ? 0 : 1
+    raw.no_transform_streams = options.transformStreams ? 0 : 1
     raw.cancel = options.cancel?.handle
     let box = options.progress.map(ProgressBox.init)
     if let box {
@@ -143,10 +143,10 @@ private func withDiffOptions<T>(_ options: DiffOptions, _ body: (UnsafePointer<w
 
 private func withApplyOptions<T>(_ options: ApplyOptions, _ body: (UnsafePointer<weld_apply_options>) throws -> T) rethrows -> T {
     var raw = weld_apply_options()
-    weld_apply_options_init(&raw)
+    raw.size = MemoryLayout<weld_apply_options>.size
     raw.threads = options.threads
     raw.memory_limit = options.memoryLimit
-    raw.verify_old = options.verifyOld ? 1 : 0
+    raw.no_verify_old = options.verifyOld ? 0 : 1
     raw.cancel = options.cancel?.handle
     let box = options.progress.map(ProgressBox.init)
     if let box {
@@ -257,7 +257,7 @@ public enum Weld {
     public static func diffFile(_ old: URL, _ new: URL, _ patch: URL, overwrite: Bool = false,
                                 options: DiffOptions = DiffOptions()) throws {
         var files = weld_file_options()
-        weld_file_options_init(&files)
+        files.size = MemoryLayout<weld_file_options>.size
         files.overwrite = overwrite ? 1 : 0
         var error = weld_error()
         let status = withDiffOptions(options) { raw in
@@ -269,7 +269,7 @@ public enum Weld {
     public static func applyFile(_ old: URL, _ patch: URL, _ new: URL, overwrite: Bool = false,
                                  options: ApplyOptions = ApplyOptions()) throws {
         var files = weld_file_options()
-        weld_file_options_init(&files)
+        files.size = MemoryLayout<weld_file_options>.size
         files.overwrite = overwrite ? 1 : 0
         var error = weld_error()
         let status = withApplyOptions(options) { raw in
@@ -306,7 +306,7 @@ public enum Weld {
     public static func diffTree(_ old: URL, _ new: URL, _ patch: URL, overwrite: Bool = false,
                                 options: DiffOptions = DiffOptions()) throws {
         var trees = weld_tree_options()
-        weld_tree_options_init(&trees)
+        trees.size = MemoryLayout<weld_tree_options>.size
         trees.overwrite = overwrite ? 1 : 0
         var error = weld_error()
         let status = withDiffOptions(options) { raw in
@@ -318,7 +318,7 @@ public enum Weld {
     public static func applyTree(_ tree: URL, _ patch: URL, backup: Bool = false,
                                  options: ApplyOptions = ApplyOptions()) throws {
         var trees = weld_tree_options()
-        weld_tree_options_init(&trees)
+        trees.size = MemoryLayout<weld_tree_options>.size
         trees.backup = backup ? 1 : 0
         var error = weld_error()
         let status = withApplyOptions(options) { raw in weld_apply_tree(tree.path, patch.path, raw, &trees, &error) }

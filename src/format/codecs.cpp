@@ -186,6 +186,7 @@ FrameStart FrameDecoder::start(Codec codec, std::span<const std::byte> begin) no
 		}
 		LZ4F_resetDecompressionContext(static_cast<LZ4F_dctx *>(lz4_));
 		return FrameStart::kReady;
+	case Codec::kDefault:
 	case Codec::kRaw:
 		break;
 	}
@@ -234,6 +235,7 @@ DecodeStep FrameDecoder::decode(std::span<const std::byte> in, std::span<std::by
 		}
 		return {.taken = taken, .given = given, .status = status};
 	}
+	case Codec::kDefault:
 	case Codec::kRaw:
 		break;
 	}
@@ -249,6 +251,7 @@ std::uint64_t decoder_memory(Codec codec, std::uint64_t window_log) noexcept
 		return lzma2_memory(window_log);
 	case Codec::kLz4:
 		return kLz4Memory;
+	case Codec::kDefault:
 	case Codec::kRaw:
 		break;
 	}

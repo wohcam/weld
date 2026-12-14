@@ -205,7 +205,8 @@ TEST(ApplyErrors, Unsupported)
 	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kUnsupported);
 	EXPECT_EQ(weld::inspect(with_header(pair.patch, header)).error().code, ErrorCode::kUnsupported);
 	Index index = index_of(pair.patch);
-	index.groups[0].frames[0].codec = static_cast<weld::Codec>(weld::detail::kCodecs);
+	// NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): wire codec 5, which no reader knows.
+	index.groups[0].frames[0].codec = static_cast<weld::Codec>(5);
 	EXPECT_EQ(apply_error(pair.old_data, with_index(pair.patch, index)), ErrorCode::kUnsupported);
 }
 
@@ -591,7 +592,7 @@ TEST(ApplyErrors, IndexAndFrames)
 					const weld::detail::Frame &frame = index.groups[g].frames[s];
 					const bool first = g == 0 && s == 0;
 					weld::detail::put_uleb(out,
-							       static_cast<std::uint64_t>(first ? codec : frame.codec));
+							       weld::detail::wire_codec(first ? codec : frame.codec));
 					if (first) {
 						out.insert(out.end(), size.begin(), size.end());
 					} else {

@@ -50,8 +50,8 @@ internal static unsafe partial class Native
         public int Codec;
         public int Threads;
         public ulong MemoryBudget;
-        public int ExecutableAware;
-        public int TransformStreams;
+        public int NoExecutableAware;
+        public int NoTransformStreams;
         public delegate* unmanaged<IntPtr, ProgressReport*, int> Progress;
         public IntPtr ProgressContext;
         public IntPtr Cancel;
@@ -62,7 +62,7 @@ internal static unsafe partial class Native
     {
         public nuint Size;
         public ulong MemoryLimit;
-        public int VerifyOld;
+        public int NoVerifyOld;
         public int Threads;
         public delegate* unmanaged<IntPtr, ProgressReport*, int> Progress;
         public IntPtr ProgressContext;
@@ -75,7 +75,7 @@ internal static unsafe partial class Native
         public nuint Size;
         public int Overwrite;
         public int Flush;
-        public int MapOld;
+        public int NoMapOld;
         public int Resume;
     }
 
@@ -137,21 +137,6 @@ internal static unsafe partial class Native
 
     [LibraryImport(Library, EntryPoint = "weld_version")]
     internal static partial byte* Version();
-
-    [LibraryImport(Library, EntryPoint = "weld_diff_options_init")]
-    internal static partial void DiffOptionsInit(DiffOptions* options);
-
-    [LibraryImport(Library, EntryPoint = "weld_apply_options_init")]
-    internal static partial void ApplyOptionsInit(ApplyOptions* options);
-
-    [LibraryImport(Library, EntryPoint = "weld_file_options_init")]
-    internal static partial void FileOptionsInit(FileOptions* options);
-
-    [LibraryImport(Library, EntryPoint = "weld_in_place_options_init")]
-    internal static partial void InPlaceOptionsInit(InPlaceOptions* options);
-
-    [LibraryImport(Library, EntryPoint = "weld_tree_options_init")]
-    internal static partial void TreeOptionsInit(TreeOptions* options);
 
     [LibraryImport(Library, EntryPoint = "weld_cancel_create")]
     internal static partial IntPtr CancelCreate();

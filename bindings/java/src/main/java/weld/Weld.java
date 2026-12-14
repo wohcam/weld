@@ -30,9 +30,11 @@ public final class Weld {
 
     public enum Phase { SEARCH, ENCODE, CHECK, REBUILD, WRITE, SCAN, STAGE, COMMIT }
 
-    public enum Profile { FAST, BALANCED, MAX }
+    /** In the order of the C interface's WELD_PROFILE_ values. */
+    public enum Profile { BALANCED, FAST, MAX }
 
-    public enum Codec { RAW, ZSTD, LZMA2, LZ4 }
+    /** In the order of the C interface's WELD_CODEC_ values, which start at 1. */
+    public enum Codec { ZSTD, LZMA2, LZ4, RAW }
 
     public static final class WeldException extends RuntimeException {
         private static final long serialVersionUID = 1L;
@@ -76,7 +78,7 @@ public final class Weld {
         public Profile profile = Profile.BALANCED;
         /** 1 to 22, or 0 for the profile's. */
         public int level;
-        /** zstd unless set, or LZMA2 for the max profile, as the command line picks. */
+        /** LZMA2 for the max profile and zstd for the others unless set. */
         public Codec codec;
         /** 0 uses every core. */
         public int threads;
@@ -87,7 +89,7 @@ public final class Weld {
         public Cancel cancel;
 
         int codecNumber() {
-            return codec != null ? codec.ordinal() : profile == Profile.MAX ? Codec.LZMA2.ordinal() : Codec.ZSTD.ordinal();
+            return codec != null ? codec.ordinal() + 1 : 0;
         }
     }
 

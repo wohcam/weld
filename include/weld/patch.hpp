@@ -25,14 +25,15 @@ namespace weld {
 // are zero in what inspect reports.
 WELD_EXPORT using Hash = std::array<std::byte, 32>;
 
-// How a patch holds its frames: as they are, or compressed by zstd, LZMA2 or LZ4.
-WELD_EXPORT enum class Codec : std::uint8_t { kRaw, kZstd, kLzma2, kLz4 };
+// How a patch holds its frames: compressed by zstd, LZMA2 or LZ4, or as they are. kDefault is LZMA2 for the max
+// profile and zstd for the others.
+WELD_EXPORT enum class Codec : std::uint8_t { kDefault = 0, kZstd = 1, kLzma2 = 2, kLz4 = 3, kRaw = 4 };
 
 // How diff searches for what new shares with old. kFast finds copies through a hash index of old instead of a
 // suffix array and codes every file the general way, trading patch size for diff time. kMax goes on coding
 // executables against old as predicted until the prediction settles, trading diff time for patch size; with LZMA2,
-// which weld diff --max picks, its patches are the smallest. Patches of every profile apply the same way.
-WELD_EXPORT enum class Profile : std::uint8_t { kFast, kBalanced, kMax };
+// its default codec, its patches are the smallest. Patches of every profile apply the same way.
+WELD_EXPORT enum class Profile : std::uint8_t { kBalanced = 0, kFast = 1, kMax = 2 };
 
 // What an executable-aware patch reads old as, and the instruction set of the code it reads.
 WELD_EXPORT enum class ExecutableFormat : std::uint8_t { kNone, kPe, kElf, kMachO, kWasm, kDex };
@@ -103,10 +104,10 @@ WELD_EXPORT struct DiffOptions {
 	// 1 to 22 for every codec, or 0 for the profile's: 3 for kFast, 19 for kBalanced, 22 for kMax. LZMA2 maps it onto xz's presets 0
 	// to 9, extreme from 19, and LZ4 runs fast below 3 and high-compression to 12 from it.
 	int level = 0;
-	// zstd's window and LZMA2's dictionary, as a power of two.
-	int window_log = 23;
+	// zstd's window and LZMA2's dictionary, as a power of two from 10 to 31, or 0 for 23.
+	int window_log = 0;
 	// A frame that the codec does not shrink is stored as it is, as every frame is for kRaw.
-	Codec codec = Codec::kZstd;
+	Codec codec = Codec::kDefault;
 	// 0 uses every core. The patch does not depend on the thread count.
 	int threads = 0;
 	// Bytes diff aims to stay within besides old and new, or 0 for no budget. It runs fewer threads and zstd

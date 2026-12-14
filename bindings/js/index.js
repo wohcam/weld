@@ -9,8 +9,8 @@ const ErrorCode = Object.freeze({
   OUT_OF_MEMORY: 9, INVALID_ARGUMENT: 10,
 });
 const Phase = Object.freeze({ SEARCH: 0, ENCODE: 1, CHECK: 2, REBUILD: 3, WRITE: 4, SCAN: 5, STAGE: 6, COMMIT: 7 });
-const Profile = Object.freeze({ FAST: 0, BALANCED: 1, MAX: 2 });
-const Codec = Object.freeze({ RAW: 0, ZSTD: 1, LZMA2: 2, LZ4: 3 });
+const Profile = Object.freeze({ BALANCED: 0, FAST: 1, MAX: 2 });
+const Codec = Object.freeze({ DEFAULT: 0, ZSTD: 1, LZMA2: 2, LZ4: 3, RAW: 4 });
 
 // The addon's functions are not enumerable, so they are kept on its own exports object.
 module.exports = Object.assign(addon, { ErrorCode, Phase, Profile, Codec });

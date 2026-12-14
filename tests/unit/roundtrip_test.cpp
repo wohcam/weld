@@ -162,7 +162,8 @@ TEST(RoundTrip, TheMaxProfileCodesOtherFilesAsTheBalancedOne)
 {
 	const Bytes old_data = random_bytes(200'000, 71, 16);
 	const Bytes new_data = weld_test::mutate(old_data, 72, 10);
-	const auto max = weld::diff(old_data, new_data, {.profile = weld::Profile::kMax, .level = 19});
+	const auto max = weld::diff(old_data, new_data,
+				    {.profile = weld::Profile::kMax, .level = 19, .codec = weld::Codec::kZstd});
 	ASSERT_TRUE(max.has_value());
 	EXPECT_EQ(*max, *weld::diff(old_data, new_data, {.level = 19}));
 	expect_round_trip(old_data, new_data, "max", 0, weld::Profile::kMax);
@@ -454,12 +455,36 @@ TEST(RoundTrip, LevelAndWindowOptions)
 	EXPECT_EQ(weld::diff(old_data, new_data, {.level = 23}).error().code, weld::ErrorCode::kInvalidArgument);
 	EXPECT_EQ(weld::diff(old_data, new_data, {.window_log = 9}).error().code, weld::ErrorCode::kInvalidArgument);
 	EXPECT_EQ(weld::diff(old_data, new_data, {.window_log = 32}).error().code, weld::ErrorCode::kInvalidArgument);
+	EXPECT_EQ(weld::diff(old_data, new_data, {.window_log = -1}).error().code, weld::ErrorCode::kInvalidArgument);
+	EXPECT_EQ(*weld::diff(old_data, new_data, {.window_log = 0}),
+		  *weld::diff(old_data, new_data, {.window_log = 23}));
 	// NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): a codec that the library does not know.
-	EXPECT_EQ(weld::diff(old_data, new_data, {.codec = static_cast<weld::Codec>(4)}).error().code,
+	EXPECT_EQ(weld::diff(old_data, new_data, {.codec = static_cast<weld::Codec>(5)}).error().code,
 		  weld::ErrorCode::kInvalidArgument);
 	// NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): a profile that the library does not know.
 	EXPECT_EQ(weld::diff(old_data, new_data, {.profile = static_cast<weld::Profile>(9)}).error().code,
 		  weld::ErrorCode::kInvalidArgument);
+}
+
+TEST(RoundTrip, TheDefaultCodecIsLzma2ForTheMaxProfileAndZstdForTheOthers)
+{
+	const Bytes old_data = random_bytes(30000, 43, 64);
+	Bytes new_data = old_data;
+	const Bytes text = random_bytes(16, 44, 64);
+	for (int i = 0; i < 1000; ++i) {
+		new_data.insert(new_data.end(), text.begin(), text.end());
+	}
+	const auto with = [&](const weld::DiffOptions &options) {
+		return weld::diff(old_data, new_data, options).value_or(Bytes{});
+	};
+	EXPECT_EQ(with({}), with({.codec = weld::Codec::kZstd}));
+	EXPECT_EQ(with({.profile = weld::Profile::kFast}),
+		  with({.profile = weld::Profile::kFast, .codec = weld::Codec::kZstd}));
+	EXPECT_EQ(with({.profile = weld::Profile::kMax}),
+		  with({.profile = weld::Profile::kMax, .codec = weld::Codec::kLzma2}));
+	EXPECT_NE(with({.profile = weld::Profile::kMax}),
+		  with({.profile = weld::Profile::kMax, .codec = weld::Codec::kZstd}));
+	EXPECT_FALSE(with({}).empty());
 }
 
 } // namespace

@@ -80,16 +80,27 @@ inline constexpr std::uint64_t kElementBytes = 128;
 // The finder reads old through a window of this size when old is not in memory.
 inline constexpr std::uint64_t kFinderWindow = std::uint64_t{1} << 20;
 
-// A frame's codec on the wire is its value: zstd frames are in the magicless format, LZMA2 streams are raw, and LZ4
-// frames are standard ones of 64 KiB blocks.
-static_assert(static_cast<int>(Codec::kRaw) == 0 && static_cast<int>(Codec::kZstd) == 1 &&
-	      static_cast<int>(Codec::kLzma2) == 2 && static_cast<int>(Codec::kLz4) == 3);
+// A frame's codec on the wire: 0 for a frame stored as it is, 1 for zstd frames in the magicless format, 2 for raw
+// LZMA2 streams and 3 for standard LZ4 frames of 64 KiB blocks. Codec::kDefault never reaches a patch.
+static_assert(static_cast<int>(Codec::kZstd) == 1 && static_cast<int>(Codec::kLzma2) == 2 &&
+	      static_cast<int>(Codec::kLz4) == 3);
 inline constexpr std::uint64_t kCodecs = 4;
+
+constexpr std::uint64_t wire_codec(Codec codec) noexcept
+{
+	return codec == Codec::kRaw ? 0 : static_cast<std::uint64_t>(codec);
+}
+
+// A wire codec below kCodecs.
+constexpr Codec codec_of_wire(std::uint64_t wire) noexcept
+{
+	return wire == 0 ? Codec::kRaw : static_cast<Codec>(wire);
+}
 
 // flags bits 2 to 4: the patch has frames of zstd, LZMA2 and LZ4, so the applier holds a decoder of each.
 constexpr std::uint64_t codec_flag(Codec codec) noexcept
 {
-	return codec == Codec::kRaw ? 0 : std::uint64_t{2} << static_cast<unsigned>(codec);
+	return codec == Codec::kRaw ? 0 : std::uint64_t{2} << wire_codec(codec);
 }
 inline constexpr std::uint64_t kCodecFlags = codec_flag(Codec::kZstd) | codec_flag(Codec::kLzma2) |
 					     codec_flag(Codec::kLz4);

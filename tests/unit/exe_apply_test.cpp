@@ -631,12 +631,14 @@ TEST(ExeDiff, TheMaxProfileIsNoLarger)
 		const Bytes old_data = read_seed(seed);
 		const Bytes new_data = predicted_new(old_data, 7);
 		const auto balanced = weld::diff(old_data, new_data, {.level = 3});
-		const auto max = weld::diff(old_data, new_data, {.profile = weld::Profile::kMax, .level = 3});
+		const auto max = weld::diff(old_data, new_data,
+					    {.profile = weld::Profile::kMax, .level = 3, .codec = weld::Codec::kZstd});
 		ASSERT_TRUE(balanced && max) << seed;
 		EXPECT_LE(max->size(), balanced->size()) << seed;
 		EXPECT_EQ(weld::apply(old_data, *max), new_data) << seed;
-		const auto one =
-			weld::diff(old_data, new_data, {.profile = weld::Profile::kMax, .level = 3, .threads = 1});
+		const auto one = weld::diff(
+			old_data, new_data,
+			{.profile = weld::Profile::kMax, .level = 3, .codec = weld::Codec::kZstd, .threads = 1});
 		ASSERT_TRUE(one) << seed;
 		EXPECT_EQ(*one, *max) << seed;
 	}

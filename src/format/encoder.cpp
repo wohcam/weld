@@ -368,6 +368,7 @@ std::expected<std::vector<std::byte>, Error> compress_frame(std::span<const std:
 				      window_log);
 	case Codec::kLz4:
 		return compress_lz4(content, options.level);
+	case Codec::kDefault:
 	case Codec::kRaw:
 		break;
 	}
