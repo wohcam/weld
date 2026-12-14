@@ -56,7 +56,7 @@ endif()
 find_program(WELD_GO go)
 if(WELD_GO AND NOT MSVC)
 	weld_binding_test(go COMMAND "${WELD_GO}" test -count=1 ./... WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/go"
-		ENVIRONMENT "CGO_LDFLAGS=-L${library_dir}" "GOFLAGS=-modcacherw")
+		ENVIRONMENT "CGO_CFLAGS=-I${PROJECT_BINARY_DIR}/include" "CGO_LDFLAGS=-L${library_dir}" "GOFLAGS=-modcacherw")
 else()
 	list(APPEND missing Go)
 endif()
@@ -93,7 +93,8 @@ endif()
 find_program(WELD_SWIFT swift)
 if(WELD_SWIFT AND NOT WIN32)
 	weld_binding_test(swift COMMAND "${WELD_SWIFT}" test --package-path "${CMAKE_CURRENT_SOURCE_DIR}/swift"
-		--scratch-path "${CMAKE_CURRENT_BINARY_DIR}/swift" -Xcc "-I${PROJECT_SOURCE_DIR}/include" -Xlinker
+		--scratch-path "${CMAKE_CURRENT_BINARY_DIR}/swift" -Xcc "-I${PROJECT_SOURCE_DIR}/include" -Xcc
+		"-I${PROJECT_BINARY_DIR}/include" -Xlinker
 		"-L${library_dir}")
 else()
 	list(APPEND missing Swift)

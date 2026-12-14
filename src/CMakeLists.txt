@@ -68,7 +68,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
 	weld_target_defaults(weld_zstd_bmi2)
 	target_sources(weld PRIVATE $<TARGET_OBJECTS:weld_zstd_bmi2>)
 endif()
-target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" FILES
+configure_file("${PROJECT_SOURCE_DIR}/cmake/version.h.in" "${PROJECT_BINARY_DIR}/include/weld/version.h" @ONLY)
+target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" "${PROJECT_BINARY_DIR}/include"
+	FILES
+	"${PROJECT_BINARY_DIR}/include/weld/version.h"
 	"${PROJECT_SOURCE_DIR}/include/weld/c.h"
 	"${PROJECT_SOURCE_DIR}/include/weld/config.hpp"
 	"${PROJECT_SOURCE_DIR}/include/weld/error.hpp"
@@ -109,7 +112,8 @@ if(WELD_BUILD_SHARED)
 	add_library(weld_shared SHARED capi/c_api.cpp)
 	add_library(weld::shared ALIAS weld_shared)
 	target_include_directories(weld_shared PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" PUBLIC
-		"$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+		"$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>"
+		"$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 	target_compile_definitions(weld_shared PRIVATE WELD_C_EXPORTS)
 	target_link_libraries(weld_shared PRIVATE weld)
 	set_target_properties(weld_shared PROPERTIES OUTPUT_NAME weld EXPORT_NAME shared CXX_VISIBILITY_PRESET hidden

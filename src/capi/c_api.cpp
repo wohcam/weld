@@ -434,6 +434,16 @@ WELD_C_API const char *weld_version(void)
 	return weld::version().data();
 }
 
+WELD_C_API int weld_version_number(void)
+{
+	return weld::kVersionNumber;
+}
+
+WELD_C_API int weld_format_version(void)
+{
+	return weld::kFormatVersion;
+}
+
 WELD_C_API const char *weld_error_name(int code)
 {
 	switch (code) {

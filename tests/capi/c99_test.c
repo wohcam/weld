@@ -110,6 +110,13 @@ int main(void)
 	}
 
 	CHECK(strcmp(weld_version(), WELD_TEST_VERSION) == 0);
+	CHECK(weld_version_number() == WELD_VERSION_NUMBER);
+	CHECK(weld_format_version() == WELD_FORMAT_VERSION);
+	{
+		char text[64];
+		snprintf(text, sizeof text, "%d.%d.%d", WELD_VERSION_MAJOR, WELD_VERSION_MINOR, WELD_VERSION_PATCH);
+		CHECK(strcmp(weld_version(), text) == 0);
+	}
 	CHECK(strcmp(weld_error_name(WELD_ERROR_CANCELLED), "cancelled") == 0);
 
 	CHECK(weld_diff_buffer(old_data, kSize, new_data, kSize, &patch, &patch_size, NULL, &error) == WELD_OK);

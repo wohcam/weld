@@ -1,6 +1,7 @@
 // Package weld is binary diff and patch through the C interface of the weld shared library.
 //
-// Link it with CGO_LDFLAGS=-L<folder of libweld> when the library is not where the linker looks. Calls take a
+// Build it with CGO_CFLAGS=-I<include folder of a weld build or install>, which holds the generated weld/version.h,
+// and CGO_LDFLAGS=-L<folder of libweld> when the library is not where the linker looks. Calls take a
 // context whose cancellation stops them, and a progress callback that runs on weld's threads, never twice at once
 // for one call; returning true from it stops the call too.
 package weld

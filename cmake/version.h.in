@@ -1,0 +1,15 @@
+/* weld's version, and the version of the patch format it writes, for C and C++. */
+#ifndef WELD_VERSION_H
+#define WELD_VERSION_H
+
+/* NOLINTBEGIN: C, whose macros the C++ checks do not fit. */
+
+#define WELD_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define WELD_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define WELD_VERSION_PATCH @PROJECT_VERSION_PATCH@
+#define WELD_VERSION_NUMBER ((WELD_VERSION_MAJOR * 10000) + (WELD_VERSION_MINOR * 100) + WELD_VERSION_PATCH)
+#define WELD_FORMAT_VERSION 1
+
+/* NOLINTEND */
+
+#endif

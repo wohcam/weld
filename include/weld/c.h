@@ -16,6 +16,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <weld/version.h>
+
 #if defined(WELD_C_EXPORTS) && defined(_WIN32)
 #define WELD_C_API __declspec(dllexport)
 #elif defined(WELD_C_EXPORTS)
@@ -197,6 +199,10 @@ typedef struct weld_tree_info {
 } weld_tree_info;
 
 WELD_C_API const char *weld_version(void);
+
+/* The library's WELD_VERSION_NUMBER and WELD_FORMAT_VERSION, which may be newer than the header's. */
+WELD_C_API int weld_version_number(void);
+WELD_C_API int weld_format_version(void);
 
 /* A short description of a WELD_ERROR_ code, or of WELD_OK. */
 WELD_C_API const char *weld_error_name(int code);

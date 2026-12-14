@@ -4,6 +4,7 @@
 #include <weld/error.hpp>
 #include <weld/io.hpp>
 #include <weld/patch.hpp>
+#include <weld/version.hpp>
 
 #include "core/error.hpp" // IWYU pragma: export
 #include "core/hash.hpp"
@@ -29,6 +30,7 @@ namespace weld::detail {
 
 inline constexpr std::array<std::byte, 4> kMagic{std::byte{'W'}, std::byte{'E'}, std::byte{'L'}, std::byte{'D'}};
 inline constexpr std::uint64_t kVersion = 1;
+static_assert(kVersion == kFormatVersion);
 inline constexpr std::uint64_t kMinWindowLog = 10;
 inline constexpr std::uint64_t kMaxWindowLog = 31;
 inline constexpr std::size_t kPatchBufferSize = std::size_t{64} << 10;

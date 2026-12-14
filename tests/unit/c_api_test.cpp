@@ -6,6 +6,7 @@
 #include <weld/file.hpp>
 #include <weld/patch.hpp>
 #include <weld/tree.hpp>
+#include <weld/version.hpp>
 
 #include <gtest/gtest.h>
 
@@ -224,6 +225,19 @@ TEST(CInterface, ResultSizesAreCheckedAndWrittenBack)
 		EXPECT_TRUE(status != WELD_OK || info->old_size == old_data.size());
 		return status;
 	});
+}
+
+TEST(CInterface, VersionsAgreeAtRunAndCompileTime)
+{
+	EXPECT_EQ(weld_version_number(), WELD_VERSION_NUMBER);
+	EXPECT_EQ(weld_format_version(), WELD_FORMAT_VERSION);
+	EXPECT_EQ(weld::kVersionNumber, weld_version_number());
+	EXPECT_EQ(weld::kFormatVersion, weld_format_version());
+	EXPECT_EQ(weld::kVersionNumber,
+		  (weld::kVersionMajor * 10000) + (weld::kVersionMinor * 100) + weld::kVersionPatch);
+	EXPECT_EQ(weld::version(), std::to_string(weld::kVersionMajor) + "." + std::to_string(weld::kVersionMinor) +
+					   "." + std::to_string(weld::kVersionPatch));
+	EXPECT_EQ(std::string(weld_version()), weld::version());
 }
 
 TEST(CInterface, ReportsErrors)
