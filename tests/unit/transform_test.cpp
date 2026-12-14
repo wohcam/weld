@@ -19,6 +19,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -372,6 +373,118 @@ TEST(Transform, RecipesAreReadBeforeTheInnerPatch)
 	const Bytes invalid = with_recipes(*patch, reserved);
 	EXPECT_EQ(weld::verify(invalid).error().code, weld::ErrorCode::kInvalidPatch);
 	EXPECT_EQ(weld::apply(other, invalid).error().code, weld::ErrorCode::kInvalidPatch);
+}
+
+// Where the inner patch starts in a transformed patch: after the header, the plan and the recipes' frame.
+std::size_t inner_start(const Bytes &patch)
+{
+	std::array<std::byte, weld::detail::kHeaderBufferSize> buffer{};
+	weld::detail::SpanSource source{patch};
+	weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
+	const std::expected<weld::detail::Header, weld::Error> header = weld::detail::decode_header(input);
+	EXPECT_TRUE(header.has_value());
+	const std::expected<weld::detail::TransformPlan, weld::Error> plan =
+		header ? weld::detail::decode_plan(input, *header) : std::unexpected(header.error());
+	EXPECT_TRUE(plan.has_value());
+	return plan ? static_cast<std::size_t>(input.offset() + plan->recipe_frame.size) : 0;
+}
+
+// The inner patch's header is read, its version as a uleb, before old', the windows and new are allocated: an inner
+// version a reader does not know is unsupported, whatever its bytes look like; the inner patch gets what the transform
+// leaves of the limit, the patch needing exactly what inspect reports, and none left is no room.
+TEST(Transform, TheInnerHeaderIsReadBeforeAnythingIsAllocated)
+{
+	Bytes data = text(4'000'000, 21);
+	Bytes edited = data;
+	edited[2'000'000] = std::byte{'#'};
+	// At level 1 the recipe has no checkpoints, so one thread rebuilds and the inner patch's phase holds the most.
+	const Bytes old_data = gzip_of(data, 1);
+	const Bytes new_data = gzip_of(edited, 1);
+	const std::expected<Bytes, weld::Error> patch = weld::diff(old_data, new_data, {});
+	ASSERT_TRUE(patch.has_value());
+	const std::size_t inner = inner_start(*patch);
+	ASSERT_GT(inner, 0U);
+	ASSERT_EQ((*patch)[inner + 4], std::byte{1});
+	Bytes later = *patch;
+	later[inner + 4] = std::byte{0x80};
+	later.insert(later.begin() + static_cast<std::ptrdiff_t>(inner) + 5, std::byte{0x41});
+	EXPECT_EQ(weld::inspect(later).error().code, weld::ErrorCode::kUnsupported);
+	EXPECT_EQ(weld::verify(later).error().code, weld::ErrorCode::kUnsupported);
+	EXPECT_EQ(weld::apply(old_data, later).error().code, weld::ErrorCode::kUnsupported);
+
+	const std::uint64_t memory = weld::inspect(*patch)->memory;
+	EXPECT_EQ(weld::apply(old_data, *patch, {.memory_limit = memory}), new_data);
+	EXPECT_TRUE(weld::verify(*patch, {.memory_limit = memory}).has_value());
+	EXPECT_EQ(weld::apply(old_data, *patch, {.memory_limit = memory - 1}).error().code, weld::ErrorCode::kLimits);
+	EXPECT_EQ(weld::verify(*patch, {.memory_limit = memory - 1}).error().code, weld::ErrorCode::kLimits);
+
+	std::array<std::byte, weld::detail::kHeaderBufferSize> buffer{};
+	weld::detail::SpanSource source{*patch};
+	weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
+	const std::expected<weld::detail::Header, weld::Error> header = weld::detail::decode_header(input);
+	ASSERT_TRUE(header.has_value());
+	const std::expected<weld::detail::TransformPlan, weld::Error> plan =
+		weld::detail::decode_plan(input, header.value_or(weld::detail::Header{}));
+	ASSERT_TRUE(plan.has_value());
+	const weld::detail::TransformMemory held = weld::detail::transform_memory(
+		header.value_or(weld::detail::Header{}), plan.value_or(weld::detail::TransformPlan{}));
+	ASSERT_GE(held.inner, held.rebuild);
+	const std::uint64_t none_left = held.shared + held.inner;
+	EXPECT_EQ(weld::apply(old_data, *patch, {.memory_limit = none_left}).error().code, weld::ErrorCode::kLimits);
+	EXPECT_EQ(weld::verify(*patch, {.memory_limit = none_left}).error().code, weld::ErrorCode::kLimits);
+}
+
+// A plan's streams are checked as they are read: no more of them than old or new has bytes, and none past what the
+// limit leaves after old and new.
+TEST(Transform, StreamCountsAreCheckedAsTheyAreRead)
+{
+	const Pair pair = zip_pair();
+	const std::expected<Bytes, weld::Error> patch = weld::diff(pair.old_data, pair.new_data, {});
+	ASSERT_TRUE(patch.has_value());
+	const auto decode = [&](const Bytes &bytes, std::uint64_t limit) {
+		std::array<std::byte, weld::detail::kHeaderBufferSize> buffer{};
+		weld::detail::SpanSource source{bytes};
+		weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
+		const std::expected<weld::detail::Header, weld::Error> header = weld::detail::decode_header(input);
+		const std::expected<weld::detail::TransformPlan, weld::Error> plan =
+			header ? weld::detail::decode_plan(input, *header, limit) : std::unexpected(header.error());
+		return plan ? std::optional<weld::ErrorCode>{} : std::optional(plan.error().code);
+	};
+	const std::uint64_t files = pair.old_data.size() + pair.new_data.size();
+	const weld::detail::TransformPlan plan = plan_of(*patch);
+	const std::uint64_t streams = plan.olds.size() + plan.news.size();
+	EXPECT_EQ(decode(*patch, files + (64 * streams)), std::nullopt);
+	EXPECT_EQ(decode(*patch, files + (64 * streams) - 1), weld::ErrorCode::kLimits);
+	EXPECT_EQ(decode(*patch, files - 1), weld::ErrorCode::kLimits);
+	const Bytes many = with_plan(*patch, [&](weld::detail::TransformPlan &p) {
+		p.olds.assign(pair.old_data.size() + 1,
+			      weld::detail::OldStream{.offset = 0, .compressed = 1, .plain = 1});
+	});
+	EXPECT_EQ(decode(many, std::numeric_limits<std::uint64_t>::max()), weld::ErrorCode::kInvalidPatch);
+}
+
+// The inner patch's old_hash is that of old', which apply checks when it checks old.
+TEST(Transform, TheInnerOldHashIsChecked)
+{
+	const Pair pair = zip_pair();
+	const std::expected<Bytes, weld::Error> patch = weld::diff(pair.old_data, pair.new_data, {});
+	ASSERT_TRUE(patch.has_value());
+	const std::size_t inner = inner_start(*patch);
+	const Bytes rest(patch->begin() + static_cast<std::ptrdiff_t>(inner), patch->end());
+	std::array<std::byte, weld::detail::kHeaderBufferSize> buffer{};
+	weld::detail::SpanSource source{rest};
+	weld::detail::PatchInput input(weld::detail::patch_reader(source), buffer);
+	std::expected<weld::detail::Header, weld::Error> header = weld::detail::decode_header(input);
+	ASSERT_TRUE(header.has_value());
+	const auto length = static_cast<std::ptrdiff_t>(input.offset());
+	weld::detail::Header changed = header.value_or(weld::detail::Header{});
+	changed.old_hash[0] ^= std::byte{1};
+	Bytes damaged(patch->begin(), patch->begin() + static_cast<std::ptrdiff_t>(inner));
+	const Bytes encoded = weld::detail::encode_header(changed);
+	damaged.insert(damaged.end(), encoded.begin(), encoded.end());
+	damaged.insert(damaged.end(), rest.begin() + length, rest.end());
+	EXPECT_EQ(weld::apply(pair.old_data, damaged).error().code, weld::ErrorCode::kInvalidPatch);
+	EXPECT_EQ(weld::apply(pair.old_data, damaged, {.verify_old = false}), pair.new_data);
 }
 
 } // namespace

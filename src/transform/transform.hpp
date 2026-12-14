@@ -12,6 +12,7 @@ import std;
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <span>
 #include <stop_token>
 #include <vector>
@@ -59,8 +60,12 @@ struct TransformPlan {
 
 // Appends the plan, up to the recipe frame's bytes.
 void encode_plan(const TransformPlan &plan, std::vector<std::byte> &out);
-// Reads the plan after a transformed patch's header and checks that its streams lie inside old and new in order.
-std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header &header) noexcept;
+// Reads the plan after a transformed patch's header and checks that its streams lie inside old and new in order. Each
+// stream is checked as it is read, and the plan is refused with kLimits before it holds more streams than limit allows
+// besides old and new.
+std::expected<TransformPlan, Error>
+decode_plan(PatchInput &input, const Header &header,
+	    std::uint64_t limit = std::numeric_limits<std::uint64_t>::max()) noexcept;
 
 // The most threads that rebuild new's streams at once.
 inline constexpr unsigned kRebuildThreads = 32;

@@ -208,7 +208,7 @@ new_stream = gap compressed_size plain_size recipe_size
 | `plain_size` | uleb | Bytes the stream inflates to |
 | `recipe_size` | uleb | Bytes of the stream's recipe, at least 1 |
 | `recipes_codec`, `recipes_frame_size` | uleb, uleb | The codec and size of `recipes_frame`, as for a group's frame, its codec's bit set in the header's `flags`; its content is every recipe in order |
-| `inner` | patch | A patch whose flags bit 6 is clear, from old' to new' |
+| `inner` | patch | A patch whose flags bit 6 is clear, from old' to new'; its `old_hash` is old''s, and an applier that checks the old file checks it too, a mismatch making the patch invalid |
 
 Each stream is a raw DEFLATE stream ([RFC 1951](https://www.rfc-editor.org/rfc/rfc1951)), read as zlib 1.3.1's
 inflate reads one with 15 window bits and no dictionary: what that inflate refuses is not a stream, among it an
@@ -221,7 +221,10 @@ the old file is not the one the patch was made from. new' is new with each new s
 is new' with each new stream's plaintext, `plain_size` bytes at its place in new', replaced by the stream its recipe
 rebuilds from it, which must be exactly `compressed_size` bytes; new must then hash to `new_hash`. An applier holds
 old, new, the new streams' plaintext and the recipes, old' and what the inner patch needs while that runs, then what
-rebuilding the new streams takes, and refuses a patch whose sizes exceed its memory limit before it allocates them;
+rebuilding the new streams takes. It reads the transform, checking each stream's share as it reads it, then the
+recipes and the inner patch's header, and refuses a patch whose sizes exceed its memory limit before it allocates old,
+old', the windows of the new streams' plaintext and new; the inner patch gets what is left of the limit, and none
+left is no room for it;
 `inspect` reports the most it holds at once (see [Memory](#memory)), the inner patch's chunks and executables, and the
 count of new streams.
 
@@ -291,8 +294,8 @@ not match. `old_hash` is the hash of the old file itself, not of old'. It never 
 
 ## Memory
 
-An applier can know everything it must hold from the header alone (from the header and the
-transform, for a transformed patch), and refuse a patch before it allocates: a decoder for each codec that `flags` states, for the window or dictionary that
+An applier can know everything it must hold from the header alone (from the header, the transform,
+the recipes and the inner patch's header, for a transformed patch), and refuse a patch before it allocates: a decoder for each codec that `flags` states, for the window or dictionary that
 `window_log` gives; one group's streams, at most `group_size` bytes; the index; plus whatever it
 needs of its own. weld may read a chunk's copies
 from the old file in old order before it writes the chunk, so it also holds the old bytes they

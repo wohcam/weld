@@ -33,6 +33,8 @@ namespace weld::detail {
 namespace {
 
 constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+// What apply holds for each stream of old and new besides its bytes.
+constexpr std::uint64_t kStreamBytes = 64;
 
 // A stream's offset and size in old or new, and in the same file with every stream inflated.
 struct Place {
@@ -129,7 +131,7 @@ void encode_plan(const TransformPlan &plan, std::vector<std::byte> &out)
 	put_frame(out, plan.recipe_frame);
 }
 
-std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header &header) noexcept
+std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header &header, std::uint64_t limit) noexcept
 {
 	const auto next = [&] {
 		return input.next();
@@ -159,11 +161,26 @@ std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header 
 	if (plan.window_log < kMinWindowLog || plan.window_log > kMaxWindowLog) {
 		return malformed("the window size is out of range");
 	}
+	if (old_count > header.old_size) {
+		return malformed("old has more streams than bytes");
+	}
+	// What apply holds throughout, old and new and kStreamBytes per stream, may not pass the limit while streams are
+	// read.
+	const std::uint64_t files = header.old_size > kMax - header.new_size ? kMax : header.old_size + header.new_size;
+	std::uint64_t streams = 0;
+	const auto room_for_one_more = [&] {
+		++streams;
+		return files <= limit && streams <= (limit - files) / kStreamBytes;
+	};
 	try {
 		std::uint64_t end = 0;
 		std::uint64_t compressed_total = 0;
 		std::uint64_t plain_total = 0;
 		for (std::uint64_t i = 0; i < old_count; ++i) {
+			if (!room_for_one_more()) {
+				return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
+								  "the patch needs more memory than allowed"));
+			}
 			OldStream s;
 			std::uint64_t gap = 0;
 			if (!field(gap) || !field(s.compressed) || !field(s.plain)) {
@@ -187,10 +204,17 @@ std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header 
 		if (!field(new_count)) {
 			return std::unexpected(input_error(input, "the transform is truncated or malformed"));
 		}
+		if (new_count > header.new_size) {
+			return malformed("new has more streams than bytes");
+		}
 		end = 0;
 		compressed_total = 0;
 		plain_total = 0;
 		for (std::uint64_t i = 0; i < new_count; ++i) {
+			if (!room_for_one_more()) {
+				return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
+								  "the patch needs more memory than allowed"));
+			}
 			NewStream s;
 			std::uint64_t gap = 0;
 			if (!field(gap) || !field(s.compressed) || !field(s.plain) || !field(s.recipe)) {
@@ -256,7 +280,7 @@ TransformMemory transform_memory(const Header &header, const TransformPlan &plan
 	memory.shared = add(memory.shared, window_size(plan));
 	memory.shared = add(memory.shared, add(plan.recipe_size, plan.recipe_frame.size));
 	memory.shared = add(memory.shared, decoder_memory(plan.recipe_frame.codec, plan.window_log));
-	memory.shared = add(memory.shared, times(add(plan.olds.size(), plan.news.size()), 64));
+	memory.shared = add(memory.shared, times(add(plan.olds.size(), plan.news.size()), kStreamBytes));
 	memory.inner = plan.old_plain_size;
 	// Rebuilding holds the pieces' output (new's streams' bytes, plus 1/1024 for the chunks they are kept in), at most
 	// 32 bytes per byte of recipe parsed and 512 per stream, and per thread: hash chains of 256 KiB, an output chunk
