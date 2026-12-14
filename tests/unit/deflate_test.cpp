@@ -689,6 +689,31 @@ TEST(Deflate, RebuiltStreamsInflateBackToTheirPlaintext)
 	EXPECT_FALSE(deflate::rebuild(a, header(2)).has_value());
 }
 
+// A block fix of kind 0 changes nothing and is refused, as is one whose end after a count of tokens or bytes the
+// plaintext never reaches.
+TEST(Deflate, BlockFixesThatChangeNothingOrEndPastThePlaintextAreRefused)
+{
+	const Bytes data = weld_test::random_bytes(5000, 61, 12);
+	const auto recipe = [](unsigned kind, std::uint64_t value) {
+		Bytes r{std::byte{1}};
+		put_uleb(r, 0);
+		put_uleb(r, 1);
+		put_uleb(r, 0);
+		r.push_back(static_cast<std::byte>(kind));
+		if ((kind & 3U) == 1 || (kind & 3U) == 2) {
+			put_uleb(r, value);
+		}
+		r.push_back(std::byte{0});
+		put_uleb(r, 0);
+		return r;
+	};
+	EXPECT_FALSE(deflate::rebuild(data, recipe(0, 0)).has_value());
+	EXPECT_TRUE(deflate::rebuild(data, recipe(1U | (1U << 2U), 100)).has_value());
+	EXPECT_TRUE(deflate::rebuild(data, recipe(2U | (1U << 2U), 1000)).has_value());
+	EXPECT_FALSE(deflate::rebuild(data, recipe(1U | (1U << 2U), data.size() + 1)).has_value());
+	EXPECT_FALSE(deflate::rebuild(data, recipe(2U | (1U << 2U), data.size() + 1)).has_value());
+}
+
 // A fixed-code block of literals: one block, the last.
 Bytes fixed_literals(const Bytes &plain)
 {
