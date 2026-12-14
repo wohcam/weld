@@ -84,11 +84,56 @@ static_assert(same(WELD_PHASE_SEARCH, Phase::kSearch) && same(WELD_PHASE_ENCODE,
 	      same(WELD_PHASE_WRITE, Phase::kWrite) && same(WELD_PHASE_SCAN, Phase::kScan) &&
 	      same(WELD_PHASE_STAGE, Phase::kStage) && same(WELD_PHASE_COMMIT, Phase::kCommit));
 
-// The most an options struct may state as its size.
-constexpr std::size_t kMostOptionsSize = 4096;
+// No option struct has padding, so a field a later version adds lies past every byte this one copies.
+static_assert(sizeof(weld_diff_options) ==
+	      sizeof(std::size_t) + (8 * sizeof(int)) + (3 * sizeof(void *)) + sizeof(std::uint64_t));
+static_assert(sizeof(weld_apply_options) ==
+	      sizeof(std::size_t) + (2 * sizeof(int)) + (3 * sizeof(void *)) + sizeof(std::uint64_t));
+static_assert(sizeof(weld_file_options) == sizeof(std::size_t) + (4 * sizeof(int)));
+static_assert(sizeof(weld_in_place_options) ==
+	      sizeof(std::size_t) + sizeof(void *) + (2 * sizeof(int)) + sizeof(std::uint64_t));
+static_assert(sizeof(weld_tree_options) == sizeof(std::size_t) + (4 * sizeof(int)));
+static_assert(sizeof(weld_allocator) == sizeof(std::size_t) + (3 * sizeof(void *)));
 
-// The least size a caller may state for each struct: its size in 1.0.0, which stays when later versions add fields.
-template<class T> constexpr std::size_t kLeastSize = sizeof(T);
+// The most a struct may state as its size.
+constexpr std::size_t kMostSize = 4096;
+
+// The least size a caller may state for each struct: where its last field of 1.0.0 ends, which stays when later
+// versions add fields.
+template<class T> constexpr std::size_t kLeastSize = 0;
+template<>
+constexpr std::size_t kLeastSize<weld_diff_options> =
+	offsetof(weld_diff_options, memory_budget) + sizeof(std::uint64_t);
+template<>
+constexpr std::size_t kLeastSize<weld_apply_options> =
+	offsetof(weld_apply_options, memory_limit) + sizeof(std::uint64_t);
+template<> constexpr std::size_t kLeastSize<weld_file_options> = offsetof(weld_file_options, resume) + sizeof(int);
+template<>
+constexpr std::size_t kLeastSize<weld_in_place_options> =
+	offsetof(weld_in_place_options, scratch_limit) + sizeof(std::uint64_t);
+template<> constexpr std::size_t kLeastSize<weld_tree_options> = offsetof(weld_tree_options, overwrite) + sizeof(int);
+#ifdef WELD_C_EXPORTS
+template<> constexpr std::size_t kLeastSize<weld_allocator> = offsetof(weld_allocator, context) + sizeof(void *);
+#endif
+template<>
+constexpr std::size_t kLeastSize<weld_patch_info> =
+	offsetof(weld_patch_info, compressed_streams) + sizeof(std::uint64_t);
+template<> constexpr std::size_t kLeastSize<weld_tree_info> = offsetof(weld_tree_info, read) + sizeof(std::uint64_t);
+
+bool reserved_zero(const weld_diff_options &options) noexcept
+{
+	return options.reserved == 0;
+}
+
+bool reserved_zero(const weld_in_place_options &options) noexcept
+{
+	return options.reserved == 0;
+}
+
+template<class T> bool reserved_zero(const T & /*options*/) noexcept
+{
+	return true;
+}
 
 // Every option's default is 0.
 template<class T> void init_options(T *options, std::size_t size) noexcept
@@ -127,43 +172,49 @@ int fail(weld_error *error, const weld::Error &cause) noexcept
 }
 
 // Reads the caller's options into out, the defaults for a null pointer. Their size must be from the 1.0.0 size to
-// kMostOptionsSize, and the bytes past those this library knows must be zero, so that a field it cannot honour is not
-// dropped silently.
+// kMostSize, and the bytes past those this library knows, and its reserved fields, must be zero, so that a field it
+// cannot honour is not dropped silently.
 template<class T> int read_options(const T *in, T &out, weld_error *error) noexcept
 {
 	out = T{};
 	if (in == nullptr) {
 		return WELD_OK;
 	}
-	if (in->size < kLeastSize<T> || in->size > kMostOptionsSize) {
+	if (in->size < kLeastSize<T> || in->size > kMostSize) {
 		return fail(error, WELD_ERROR_INVALID_ARGUMENT, 0, "an options struct states a size out of range");
 	}
+	const std::size_t known = std::min(in->size, sizeof(T));
 	const std::span<const std::byte> bytes(reinterpret_cast<const std::byte *>(in), in->size);
-	if (std::ranges::any_of(bytes.subspan(sizeof(T)), [](std::byte b) { return b != std::byte{0}; })) {
+	std::memcpy(static_cast<void *>(&out), in, known);
+	if (std::ranges::any_of(bytes.subspan(known), [](std::byte b) { return b != std::byte{0}; }) ||
+	    !reserved_zero(out)) {
 		return fail(error, WELD_ERROR_UNSUPPORTED, 0,
 			    "an options struct sets a field this library does not know");
 	}
-	std::memcpy(static_cast<void *>(&out), in, sizeof(T));
 	return WELD_OK;
 }
 
-// A result struct, which may be null, must state at least its 1.0.0 size.
+// A result struct, which may be null, states a size from its 1.0.0 size to kMostSize.
 template<class T> int check_result(const T *out, weld_error *error) noexcept
 {
-	if (out != nullptr && out->size < kLeastSize<T>) {
-		return fail(error, WELD_ERROR_INVALID_ARGUMENT, 0, "a result struct states a size below its least");
+	if (out != nullptr && (out->size < kLeastSize<T> || out->size > kMostSize)) {
+		return fail(error, WELD_ERROR_INVALID_ARGUMENT, 0, "a result struct states a size out of range");
 	}
 	return WELD_OK;
 }
 
-// Writes what of all both the library and the caller know into out, and that count into its size.
+// Writes what of all fits in out, zeroes the caller's bytes past it, and stores the count written in its size.
 template<class T> void put_result(T all, T *out) noexcept
 {
 	if (out == nullptr) {
 		return;
 	}
-	all.size = std::min(out->size, sizeof(T));
+	const std::size_t caller = out->size;
+	all.size = std::min(caller, sizeof(T));
 	std::memcpy(static_cast<void *>(out), &all, all.size);
+	if (caller > all.size) {
+		std::memset(reinterpret_cast<std::byte *>(out) + all.size, 0, caller - all.size);
+	}
 }
 
 int done(weld_error *error) noexcept

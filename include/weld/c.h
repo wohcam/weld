@@ -6,9 +6,11 @@
    newer header keeps working. Zero an options struct, or init it, before setting its fields: every option field
    means its default when it is 0, so a zero-filled struct with its size set holds the defaults, and a null options
    pointer means them too. An options size below the struct's size in 1.0.0 or above 4096 is
-   WELD_ERROR_INVALID_ARGUMENT, and a nonzero byte past the fields this library knows is WELD_ERROR_UNSUPPORTED. Set
-   a result struct's size to its sizeof: a size below the 1.0.0 one is WELD_ERROR_INVALID_ARGUMENT, and the library
-   writes the fields both it and the caller know and stores their size in size.
+   WELD_ERROR_INVALID_ARGUMENT, and a nonzero byte past the fields this library knows, or in a field named reserved,
+   is WELD_ERROR_UNSUPPORTED. The option structs and weld_allocator have no padding on any target, and fields a 1.x
+   release adds keep them so. Set a result struct's size to its sizeof: a size below the 1.0.0 one or above 4096 is
+   WELD_ERROR_INVALID_ARGUMENT; on success the library writes the fields it knows that fit, zeroes the caller's bytes
+   past them, and stores their size in size, and on failure it leaves the struct alone.
 
    A 1.x release may add error codes, phases, profiles, codecs, executable formats and instruction sets, and fields at
    the end of the structs, so a caller accepts values it does not know and sets fields by name. The text of a
@@ -141,26 +143,27 @@ typedef struct weld_diff_options {
 	int codec;
 	/* 0 uses every core. */
 	int threads;
-	/* Bytes diff aims to stay within besides old and new, or 0. */
-	uint64_t memory_budget;
 	int no_executable_aware;
 	int no_transform_streams;
+	int reserved;
 	weld_progress_fn progress;
 	void *progress_context;
 	weld_cancel *cancel;
+	/* Bytes diff aims to stay within besides old and new, or 0. */
+	uint64_t memory_budget;
 } weld_diff_options;
 
 /* The fields of weld::ApplyOptions; no_verify_old skips the check of the old file's hash. */
 typedef struct weld_apply_options {
 	size_t size;
-	/* Heap bytes apply may allocate, or 0 for a safe share of physical memory. */
-	uint64_t memory_limit;
 	int no_verify_old;
 	/* 0 uses every core. */
 	int threads;
 	weld_progress_fn progress;
 	void *progress_context;
 	weld_cancel *cancel;
+	/* Heap bytes apply may allocate, or 0 for a safe share of physical memory. */
+	uint64_t memory_limit;
 } weld_apply_options;
 
 /* The fields of weld::FileOptions; no_map_old reads the old file without mapping it. */
@@ -174,11 +177,12 @@ typedef struct weld_file_options {
 
 typedef struct weld_in_place_options {
 	size_t size;
-	/* Bytes the journal may take on disk, or 0 for no limit. */
-	uint64_t scratch_limit;
-	int flush;
 	/* The journal's path, or null for the file's name with ".weld-journal" added. */
 	const char *journal;
+	int flush;
+	int reserved;
+	/* Bytes the journal may take on disk, or 0 for no limit. */
+	uint64_t scratch_limit;
 } weld_in_place_options;
 
 typedef struct weld_tree_options {

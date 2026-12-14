@@ -58,24 +58,25 @@ internal static unsafe partial class Native
         public int WindowLog;
         public int Codec;
         public int Threads;
-        public ulong MemoryBudget;
         public int NoExecutableAware;
         public int NoTransformStreams;
+        public int Reserved;
         public delegate* unmanaged<IntPtr, ProgressReport*, int> Progress;
         public IntPtr ProgressContext;
         public IntPtr Cancel;
+        public ulong MemoryBudget;
     }
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct ApplyOptions
     {
         public nuint Size;
-        public ulong MemoryLimit;
         public int NoVerifyOld;
         public int Threads;
         public delegate* unmanaged<IntPtr, ProgressReport*, int> Progress;
         public IntPtr ProgressContext;
         public IntPtr Cancel;
+        public ulong MemoryLimit;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -92,9 +93,10 @@ internal static unsafe partial class Native
     internal struct InPlaceOptions
     {
         public nuint Size;
-        public ulong ScratchLimit;
-        public int Flush;
         public IntPtr Journal;
+        public int Flush;
+        public int Reserved;
+        public ulong ScratchLimit;
     }
 
     [StructLayout(LayoutKind.Sequential)]

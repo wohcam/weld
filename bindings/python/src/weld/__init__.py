@@ -126,17 +126,17 @@ _WriteFn = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes
 class _DiffOptions(ctypes.Structure):
     _fields_ = [
         ("size", ctypes.c_size_t), ("profile", ctypes.c_int), ("level", ctypes.c_int), ("window_log", ctypes.c_int),
-        ("codec", ctypes.c_int), ("threads", ctypes.c_int), ("memory_budget", ctypes.c_uint64),
-        ("no_executable_aware", ctypes.c_int), ("no_transform_streams", ctypes.c_int), ("progress", _ProgressFn),
-        ("progress_context", ctypes.c_void_p), ("cancel", ctypes.c_void_p),
+        ("codec", ctypes.c_int), ("threads", ctypes.c_int), ("no_executable_aware", ctypes.c_int),
+        ("no_transform_streams", ctypes.c_int), ("reserved", ctypes.c_int), ("progress", _ProgressFn),
+        ("progress_context", ctypes.c_void_p), ("cancel", ctypes.c_void_p), ("memory_budget", ctypes.c_uint64),
     ]
 
 
 class _ApplyOptions(ctypes.Structure):
     _fields_ = [
-        ("size", ctypes.c_size_t), ("memory_limit", ctypes.c_uint64), ("no_verify_old", ctypes.c_int),
-        ("threads", ctypes.c_int), ("progress", _ProgressFn), ("progress_context", ctypes.c_void_p),
-        ("cancel", ctypes.c_void_p),
+        ("size", ctypes.c_size_t), ("no_verify_old", ctypes.c_int), ("threads", ctypes.c_int),
+        ("progress", _ProgressFn), ("progress_context", ctypes.c_void_p), ("cancel", ctypes.c_void_p),
+        ("memory_limit", ctypes.c_uint64),
     ]
 
 
@@ -146,8 +146,8 @@ class _FileOptions(ctypes.Structure):
 
 
 class _InPlaceOptions(ctypes.Structure):
-    _fields_ = [("size", ctypes.c_size_t), ("scratch_limit", ctypes.c_uint64), ("flush", ctypes.c_int),
-                ("journal", ctypes.c_char_p)]
+    _fields_ = [("size", ctypes.c_size_t), ("journal", ctypes.c_char_p), ("flush", ctypes.c_int),
+                ("reserved", ctypes.c_int), ("scratch_limit", ctypes.c_uint64)]
 
 
 class _TreeOptions(ctypes.Structure):

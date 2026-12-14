@@ -136,8 +136,8 @@ template<class T> void expect_init(void (*init)(T *, std::size_t))
 }
 
 // The size rules of a result struct, through call, which makes a call that fills the result given and returns its
-// status: a size below the struct's is an invalid argument, and of a larger struct the library writes its own and
-// says so in size.
+// status: a size below the struct's or above 4096 is an invalid argument, and of a larger struct the library writes
+// its own, zeroes the rest and says so in size.
 template<class T, class Call> void expect_result_sizes(const Call &call)
 {
 	T info = zero_sized<T>();
@@ -146,8 +146,10 @@ template<class T, class Call> void expect_result_sizes(const Call &call)
 	newer.later.fill(0x5A);
 	EXPECT_EQ(call(&newer.known), WELD_OK);
 	EXPECT_EQ(newer.known.size, sizeof(T));
-	EXPECT_TRUE(std::ranges::all_of(newer.later, [](unsigned char b) { return b == 0x5A; }));
+	EXPECT_TRUE(std::ranges::all_of(newer.later, [](unsigned char b) { return b == 0; }));
 	info.size = sizeof(T) - 1;
+	EXPECT_EQ(call(&info), WELD_ERROR_INVALID_ARGUMENT);
+	info.size = 4097;
 	EXPECT_EQ(call(&info), WELD_ERROR_INVALID_ARGUMENT);
 }
 
@@ -190,6 +192,13 @@ TEST(CInterface, ZeroedOptionsAreTheDefaultsAndTheirSizesAreChecked)
 	const Bytes new_data = weld_test::mutate(old_data, 4);
 	const Bytes patch = diff_of(old_data, new_data);
 	EXPECT_EQ(patch, weld::diff(old_data, new_data).value_or(Bytes{}));
+	auto reserved = zero_sized<weld_diff_options>();
+	reserved.reserved = 1;
+	std::uint8_t *unused = nullptr;
+	std::size_t unused_size = 0;
+	EXPECT_EQ(weld_diff_buffer(data_of(old_data), old_data.size(), data_of(new_data), new_data.size(), &unused,
+				   &unused_size, &reserved, nullptr),
+		  WELD_ERROR_UNSUPPORTED);
 	expect_options_sizes<weld_diff_options>([&](const weld_diff_options *options) {
 		std::uint8_t *out = nullptr;
 		std::size_t size = 0;
@@ -452,6 +461,10 @@ TEST_F(CInterfaceFiles, ZeroedFileOptionsAreTheDefaultsAndTheirSizesAreChecked)
 			weld_diff_file(at("old").c_str(), at("new").c_str(), patch.c_str(), nullptr, options, nullptr);
 		return status == WELD_OK && again != WELD_ERROR_EXISTS ? -1 : status;
 	});
+	auto reserved = zero_sized<weld_in_place_options>();
+	reserved.reserved = 1;
+	EXPECT_EQ(weld_apply_in_place(at("file").c_str(), at("patch").c_str(), nullptr, &reserved, nullptr),
+		  WELD_ERROR_UNSUPPORTED);
 	expect_options_sizes<weld_in_place_options>([&](const weld_in_place_options *options) {
 		write_file(folder_ / "file", old_data);
 		const int status =

@@ -38,23 +38,24 @@ mod sys {
         pub window_log: c_int,
         pub codec: c_int,
         pub threads: c_int,
-        pub memory_budget: u64,
         pub no_executable_aware: c_int,
         pub no_transform_streams: c_int,
+        pub reserved: c_int,
         pub progress: ProgressFn,
         pub progress_context: *mut c_void,
         pub cancel: *mut c_void,
+        pub memory_budget: u64,
     }
 
     #[repr(C)]
     pub struct ApplyOptions {
         pub size: usize,
-        pub memory_limit: u64,
         pub no_verify_old: c_int,
         pub threads: c_int,
         pub progress: ProgressFn,
         pub progress_context: *mut c_void,
         pub cancel: *mut c_void,
+        pub memory_limit: u64,
     }
 
     #[repr(C)]
@@ -69,9 +70,10 @@ mod sys {
     #[repr(C)]
     pub struct InPlaceOptions {
         pub size: usize,
-        pub scratch_limit: u64,
-        pub flush: c_int,
         pub journal: *const c_char,
+        pub flush: c_int,
+        pub reserved: c_int,
+        pub scratch_limit: u64,
     }
 
     #[repr(C)]
