@@ -404,7 +404,8 @@ another source may take the place of an old entry only when that one is removed.
 
 An applier holds the tree patch, the manifest and what the manifest's entries decode to. weld takes from its memory
 limit, less the patch's and the manifest's bytes, a fixed size per old and per new entry as it reads each count, and
-each path's, link target's and file's holes' size as it reads them, before it allocates them; a manifest that needs
+each path's, link target's and file's holes' size as it reads them, having allocated at most one path or link target
+of at most 4096 bytes before it takes that one's size; a manifest that needs
 more than is left makes it refuse the patch with `kLimits`.
 No path is empty, absolute or has an empty, `.` or `..` component, a backslash or a control character (a byte below
 0x20, or 0x7F), or a first component that starts with `.weld-update-`; a link's target is 1 to 4096 bytes, relative
@@ -615,7 +616,8 @@ dropped.
 
 ### Reference fields
 
-A *field* is 4 or 8 bytes of old whose value is `sign * (target - anchor)` modulo 2^64. A 4-byte
+A *field* is 4 or 8 bytes of old (2 for the 2-byte instructions below, the low half of a 4-byte word) whose value
+is `sign * (target - anchor)` modulo 2^64. A 4-byte
 value is sign-extended to 64 bits in pc-relative and `ehhdr` fields, and zero-extended in the
 others. A pc-relative field's anchor is counted from its own address: its offset mapped back to an
 address, without which the field is not found (an instruction's fields, below, are the exception).
@@ -872,7 +874,7 @@ All formats but WebAssembly and DEX, and PE files with .NET metadata without nat
      load empties `Rt` when bit 26 is clear; B.cond, CBZ, CBNZ, TBZ and TBNZ change nothing; any
      other word, `adr` included, empties register `w & 1F`. Each code section's sweep starts with no
      register holding a page.
-7. ARM: `t24`, `blx`, `t20` and `literal`: each code section with bytes in the file is read in
+7. ARM: `t24`, `blx`, `t20`, `t11`, `t8`, `tcb`, `tldr`, `tadr` and `literal`: each code section with bytes in the file is read in
    blocks of 16 KiB from its start (the last one shorter), each block from its own start and
    finding fields only inside itself. A 2-byte halfword `h` at an offset is an instruction of 4
    bytes, `w` = `h` plus the next halfword times 65536, when its top 5 bits are 11101, 11110 or
@@ -902,7 +904,7 @@ All formats but WebAssembly and DEX, and PE files with .NET metadata without nat
      is `B100`): `a + 4` plus bits 3 to 7 times 2 plus bit 9 times 64; `tldr` (LDR (literal),
      `h & F800` is `4800`) and `tadr` (ADR, `h & F800` is `A000`): `(a + 4) & ~3` plus bits 0 to 7
      times 4. An LDR (literal) of 2 bytes is both a `tldr` field and the load of a `literal` above.
-7. RISC-V: `jal`, `bcc`, `auipc`, `lo12i` and `lo12s`: each code section with bytes in the file is
+7. RISC-V: `jal`, `bcc`, `auipc`, `lo12i`, `lo12s`, `cj` and `cb`: each code section with bytes in the file is
    read in blocks of 16 KiB from its start, each from its own start and finding fields only inside
    itself. A 2-byte parcel `p` whose low 2 bits are 3 starts an instruction of 4 bytes `w`, which
    must lie in the block (otherwise the block's sweep ends); any other is a compressed instruction
