@@ -7,7 +7,11 @@
    pointer means them too. An options size below the struct's size in 1.0.0 or above 4096 is
    WELD_ERROR_INVALID_ARGUMENT, and a nonzero byte past the fields this library knows is WELD_ERROR_UNSUPPORTED. Set
    a result struct's size to its sizeof: a size below the 1.0.0 one is WELD_ERROR_INVALID_ARGUMENT, and the library
-   writes the fields both it and the caller know and stores their size in size. */
+   writes the fields both it and the caller know and stores their size in size.
+
+   A 1.x release may add error codes, phases, profiles, codecs, executable formats and instruction sets, and fields at
+   the end of the structs, so a caller accepts values it does not know and sets fields by name. The text of a
+   weld_error's detail is for people and may change. */
 #ifndef WELD_C_H
 #define WELD_C_H
 
