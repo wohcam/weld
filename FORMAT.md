@@ -105,12 +105,12 @@ frames and checks the reconstructed bytes.
 A frame of codec 0 is its content, `frame_size` bytes. A frame of any other codec is exactly
 `frame_size` bytes, and its content is what it decompresses to. Codec 1 is one zstd frame
 ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)) without its magic number, whose header states a
-window of at most `2^window_log` bytes and no dictionary ID; skippable frames are not allowed, and a content size
+window of at most `2^window_log` bytes and no dictionary ID other than 0; skippable frames are not allowed, and a content size
 or content checksum the frame states must match its content. Codec 2 is one LZMA2
 stream as the xz format's LZMA2 filter defines it ([the .xz file format](https://tukaani.org/xz/xz-file-format.txt)),
 with no container, from its first chunk, which resets the dictionary, to its end marker; it refers no
 further back than the dictionary that `window_log` gives. The xz document names the filter but not its chunks: they
-are what liblzma 5's raw LZMA2 decoder reads. Codec 3 is one LZ4 frame
+are what liblzma 5.8.4's raw LZMA2 decoder reads. Codec 3 is one LZ4 frame
 ([the LZ4 frame format](https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md)) with its magic
 number and a maximum block size of 64 KiB, not a skippable frame; a dictionary ID it states is ignored, its blocks
 being decoded with no dictionary, and a content size, content checksum or block checksum it states must match.
@@ -241,14 +241,14 @@ byte of tail bits. The stream is what zlib 1.3.1's deflate makes of the plaintex
 memory level 8 and the default strategy, in one call that finishes it, but for the fixes. Counting the tokens deflate
 emits from 0, the first token fix replaces token `gap` and each later one token `p + 1 + gap`, where `p` is the token
 the fix before replaced, with its own token: `gap` counts the tokens deflate emits as it decides between two fixes.
-A token fix whose token is the one deflate would have emitted there makes the patch invalid. Deflate then goes on after that token with no literal pending, its hash chains holding the positions it
+A token fix whose token is the one deflate would have emitted there makes the patch invalid. Deflate then goes on after that token with no literal or match pending, its hash chains holding the positions it
 would have inserted had it chosen that token itself. Counting blocks from 0 in the same way, the first block fix applies to
 block `gap` and each later one to block `p + 1 + gap`, where `p` is the block the fix before applied to; the other
 blocks end and are coded as deflate decides. The low 2 bits of `kind` say where the block ends: 0 as deflate decides; 1 after `value` tokens;
 2 after `value` bytes of plaintext, a token that would cross that end being cut there, to a literal when under 3
 bytes are left, and deflate going on after the cut token as after a token fix (a token fix is not cut: one whose
 token would cross that end makes the patch invalid); 3 only at the end of the plaintext, as the last block. Its bits 2 and 3 say how it is coded, and its
-bits 4 to 7 are 0: 0 as deflate decides; 1 with the fixed codes; 2 with dynamic codes, the header given as its
+bits 4 to 7 are 0, else the patch is invalid: 0 as deflate decides; 1 with the fixed codes; 2 with dynamic codes, the header given as its
 numbers in order (HLIT, HDIST, HCLEN, the HCLEN + 4 code length code lengths, then each code length symbol followed,
 for 16, 17 and 18, by the value of its extra bits); 3 stored. A block fix whose `kind` is 0, which changes nothing, or whose end
 after a count of tokens or bytes the plaintext does not reach, makes the patch invalid. The bits after the last block, up to a byte boundary,
@@ -261,7 +261,10 @@ limit what a recipe may make: no block for which deflate tallies more than 65535
 no new stream whose `plain_size` is 2^31 or more; a recipe past either limit makes the patch invalid, and a later
 baseline states its own limits. An applier reads every recipe before it applies the inner patch, and a recipe's first
 byte before these limits; the first recipe, in stream order, that is malformed or names a later baseline decides
-whether the patch is invalid or unsupported.
+whether the patch is invalid or unsupported. Reading a recipe checks its fields and their ranges, the caps on its
+checkpoints, that only levels 4 to 9 have checkpoints, and the `plain_size` limit; what only rebuilding finds (a
+block of more than 65535 tokens, a fix that does not fit, `tail` bits, a checkpoint's state, a stream that does not
+come out of its recipe) makes the patch invalid but never outranks a recipe that names a later baseline.
 
 A uleb count of checkpoints follows `tail` in every recipe, each `step back flags match_length match_back base
 emissions blocks` (ulebs but `flags`, a byte); at levels 1 to 3 the count is 0, and a count above 0 there makes the
@@ -316,7 +319,7 @@ bytes per overlay field, 8 bytes per unit of `table_entries` and 128 bytes per l
 holds one bit per byte of old and a 1 MiB window it reads old through, in the source buffers it does
 not use yet, and adds only what does not fit in them: `ceil(old_size / 8)` plus 1 MiB, less
 `chunk_size` and 1 MiB, when that is more than 0. A sum or product above
-2^64 - 1 counts as 2^64 - 1. For a transformed patch, weld holds throughout `old_size`,
+2^64 - 1 counts as 2^64 - 1. For a transformed patch, weld counts as held throughout `old_size`,
 `new_size`, each new stream's `plain_size` plus 524 bytes (its plaintext, with room for the reads
 zlib's matcher makes past its end), `recipes_frame_size`, the sum of the `recipe_size` values, the
 decoder of `recipes_codec` for the transform's `window_log` as above (nothing for codec 0), and 64
@@ -376,7 +379,7 @@ path     = shared rest_length rest
 |---|---|---|
 | `flags` | uleb | 128 exactly: bit 7 marks a tree patch, which no patch of one file sets |
 | `tree_rules` | uleb | 1: the manifest and the update are the ones below |
-| `manifest_codec`, `manifest_frame_size` | uleb, uleb | 0: `manifest_frame` is the manifest as it is; 1: exactly one zstd frame of it, with its magic number, whose header states a window of at most 2^31 bytes and no dictionary ID, and whose content size and checksum, when stated, match; and the frame's size in bytes |
+| `manifest_codec`, `manifest_frame_size` | uleb, uleb | 0: `manifest_frame` is the manifest as it is; 1: exactly one zstd frame of it, with its magic number, whose header states a window of at most 2^31 bytes and no dictionary ID other than 0, and whose content size and checksum, when stated, match; and the frame's size in bytes |
 | `manifest_size` | uleb | Bytes of the manifest |
 | `manifest_hash` | 32 bytes | The hash of the manifest, as a file's hash is defined |
 | `inner` | patch | A patch of one file, to the end of the tree patch: from the *old files*, the bytes of the old entries with role 1 one after another in manifest order, to the *new files*, the bytes of the new files of source 1 one after another in manifest order |

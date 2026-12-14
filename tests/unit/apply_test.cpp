@@ -412,7 +412,7 @@ TEST(ApplyCodecs, Lz4FramesOf64KiBBlocks)
 }
 
 // What a compressed frame may hold where the documents FORMAT.md cites leave it open is what the libraries weld links
-// accept: a zstd frame with a dictionary ID, a wrong checksum or a wrong content size is refused; an LZ4 frame's
+// accept: a zstd frame with a dictionary ID other than 0, a wrong checksum or a wrong content size is refused; an LZ4 frame's
 // dictionary ID is ignored, while a wrong checksum or content size, or a skippable frame, is refused; an LZMA2 stream
 // whose first chunk does not reset the dictionary is refused.
 TEST(ApplyCodecs, FramesHoldWhatTheLinkedLibrariesRead)
@@ -444,6 +444,8 @@ TEST(ApplyCodecs, FramesHoldWhatTheLinkedLibrariesRead)
 	with_dictionary[0] |= std::byte{1};
 	with_dictionary.insert(with_dictionary.begin() + static_cast<std::ptrdiff_t>(after_window), std::byte{7});
 	EXPECT_EQ(error(weld::Codec::kZstd, with_dictionary), ErrorCode::kInvalidPatch);
+	with_dictionary[after_window] = std::byte{0};
+	EXPECT_EQ(error(weld::Codec::kZstd, with_dictionary), std::nullopt);
 	Bytes wrong_checksum = zstd;
 	wrong_checksum.back() ^= std::byte{1};
 	EXPECT_EQ(error(weld::Codec::kZstd, wrong_checksum), ErrorCode::kInvalidPatch);

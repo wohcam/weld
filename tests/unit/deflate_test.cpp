@@ -714,6 +714,30 @@ TEST(Deflate, BlockFixesThatChangeNothingOrEndPastThePlaintextAreRefused)
 	EXPECT_FALSE(deflate::rebuild(data, recipe(2U | (1U << 2U), data.size() + 1)).has_value());
 }
 
+// Reading a recipe checks its fields, not what only rebuilding finds: a kind with bits 4 to 7 set is malformed, while
+// a tail bit past the padding is found by rebuilding and does not outrank a later stream's reserved baseline.
+TEST(Deflate, WhatReadingARecipeFindsAndWhatRebuildingFinds)
+{
+	const Bytes data = weld_test::random_bytes(5000, 71, 12);
+	Bytes kind = literal_fixes(1, {});
+	kind[2] = std::byte{1};
+	kind.insert(kind.begin() + 3, {std::byte{0}, std::byte{0x10U | 3U}});
+	EXPECT_EQ(deflate::check_recipe(kind, data.size()), deflate::RecipeKind::kMalformed);
+	Bytes tail = literal_fixes(1, {});
+	tail[tail.size() - 2] = std::byte{0xFF};
+	EXPECT_EQ(deflate::check_recipe(tail, data.size()), deflate::RecipeKind::kValid);
+	EXPECT_FALSE(deflate::rebuild(data, tail).has_value());
+	Bytes reserved = literal_fixes(1, {});
+	reserved[0] = std::byte{10};
+	weld::detail::TransformPlan plan;
+	plan.news = {{.offset = 0, .compressed = 1, .plain = data.size(), .recipe = tail.size()},
+		     {.offset = 1, .compressed = 1, .plain = data.size(), .recipe = reserved.size()}};
+	plan.recipe_size = tail.size() + reserved.size();
+	Bytes recipes = tail;
+	recipes.insert(recipes.end(), reserved.begin(), reserved.end());
+	EXPECT_EQ(weld::detail::check_recipes(plan, recipes), std::unexpected(weld::ErrorCode::kUnsupported));
+}
+
 // A fixed-code block of literals: one block, the last.
 Bytes fixed_literals(const Bytes &plain)
 {
