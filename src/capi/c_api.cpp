@@ -40,6 +40,48 @@ namespace {
 
 namespace fs = std::filesystem;
 
+template<class Enum> constexpr bool same(int c_value, Enum value) noexcept
+{
+	return c_value == static_cast<int>(value);
+}
+
+using weld::Codec;
+using weld::ErrorCode;
+using weld::ExecutableFormat;
+using weld::InstructionSet;
+using weld::Phase;
+using weld::Profile;
+
+static_assert(same(WELD_ERROR_INVALID_PATCH, ErrorCode::kInvalidPatch) &&
+	      same(WELD_ERROR_UNSUPPORTED, ErrorCode::kUnsupported) && same(WELD_ERROR_LIMITS, ErrorCode::kLimits) &&
+	      same(WELD_ERROR_OLD_MISMATCH, ErrorCode::kOldMismatch) &&
+	      same(WELD_ERROR_NEW_MISMATCH, ErrorCode::kNewMismatch) && same(WELD_ERROR_IO, ErrorCode::kIo) &&
+	      same(WELD_ERROR_EXISTS, ErrorCode::kExists) && same(WELD_ERROR_CANCELLED, ErrorCode::kCancelled) &&
+	      same(WELD_ERROR_OUT_OF_MEMORY, ErrorCode::kOutOfMemory) &&
+	      same(WELD_ERROR_INVALID_ARGUMENT, ErrorCode::kInvalidArgument) &&
+	      same(WELD_ERROR_BUSY, ErrorCode::kBusy) && same(WELD_ERROR_INTERNAL, ErrorCode::kInternal));
+static_assert(same(WELD_PROFILE_BALANCED, Profile::kBalanced) && same(WELD_PROFILE_FAST, Profile::kFast) &&
+	      same(WELD_PROFILE_MAX, Profile::kMax));
+static_assert(same(WELD_CODEC_DEFAULT, Codec::kDefault) && same(WELD_CODEC_ZSTD, Codec::kZstd) &&
+	      same(WELD_CODEC_LZMA2, Codec::kLzma2) && same(WELD_CODEC_LZ4, Codec::kLz4) &&
+	      same(WELD_CODEC_RAW, Codec::kRaw));
+static_assert(same(WELD_EXECUTABLE_NONE, ExecutableFormat::kNone) && same(WELD_EXECUTABLE_PE, ExecutableFormat::kPe) &&
+	      same(WELD_EXECUTABLE_ELF, ExecutableFormat::kElf) &&
+	      same(WELD_EXECUTABLE_MACHO, ExecutableFormat::kMachO) &&
+	      same(WELD_EXECUTABLE_WASM, ExecutableFormat::kWasm) && same(WELD_EXECUTABLE_DEX, ExecutableFormat::kDex));
+static_assert(same(WELD_INSTRUCTION_SET_NONE, InstructionSet::kNone) &&
+	      same(WELD_INSTRUCTION_SET_X64, InstructionSet::kX64) &&
+	      same(WELD_INSTRUCTION_SET_ARM64, InstructionSet::kArm64) &&
+	      same(WELD_INSTRUCTION_SET_X86, InstructionSet::kX86) &&
+	      same(WELD_INSTRUCTION_SET_ARM, InstructionSet::kArm) &&
+	      same(WELD_INSTRUCTION_SET_RISCV64, InstructionSet::kRiscV64) &&
+	      same(WELD_INSTRUCTION_SET_WASM, InstructionSet::kWasm) &&
+	      same(WELD_INSTRUCTION_SET_DALVIK, InstructionSet::kDalvik));
+static_assert(same(WELD_PHASE_SEARCH, Phase::kSearch) && same(WELD_PHASE_ENCODE, Phase::kEncode) &&
+	      same(WELD_PHASE_CHECK, Phase::kCheck) && same(WELD_PHASE_REBUILD, Phase::kRebuild) &&
+	      same(WELD_PHASE_WRITE, Phase::kWrite) && same(WELD_PHASE_SCAN, Phase::kScan) &&
+	      same(WELD_PHASE_STAGE, Phase::kStage) && same(WELD_PHASE_COMMIT, Phase::kCommit));
+
 // The most an options struct may state as its size.
 constexpr std::size_t kMostOptionsSize = 4096;
 

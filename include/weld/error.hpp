@@ -15,19 +15,19 @@ namespace weld {
 
 WELD_EXPORT enum class ErrorCode : std::uint8_t {
 	kInvalidPatch = 1,
-	kUnsupported,
-	kLimits,
-	kOldMismatch,
-	kNewMismatch,
-	kIo,
-	kExists,
-	kCancelled,
-	kOutOfMemory,
-	kInvalidArgument,
+	kUnsupported = 2,
+	kLimits = 3,
+	kOldMismatch = 4,
+	kNewMismatch = 5,
+	kIo = 6,
+	kExists = 7,
+	kCancelled = 8,
+	kOutOfMemory = 9,
+	kInvalidArgument = 10,
 	// weld_set_allocator while calls run or memory weld allocated is held.
-	kBusy,
+	kBusy = 11,
 	// An exception that weld did not expect, such as one a callback threw.
-	kInternal,
+	kInternal = 12,
 };
 
 // The members leave no tail padding, which a std::expected could otherwise lay out differently from one compile to

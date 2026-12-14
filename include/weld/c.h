@@ -52,6 +52,27 @@ enum { WELD_PROFILE_BALANCED = 0, WELD_PROFILE_FAST = 1, WELD_PROFILE_MAX = 2 };
 /* As weld::Codec: the default is LZMA2 for the max profile and zstd for the others. */
 enum { WELD_CODEC_DEFAULT = 0, WELD_CODEC_ZSTD = 1, WELD_CODEC_LZMA2 = 2, WELD_CODEC_LZ4 = 3, WELD_CODEC_RAW = 4 };
 
+/* As weld::ExecutableFormat and weld::InstructionSet, in weld_patch_info. */
+enum {
+	WELD_EXECUTABLE_NONE = 0,
+	WELD_EXECUTABLE_PE = 1,
+	WELD_EXECUTABLE_ELF = 2,
+	WELD_EXECUTABLE_MACHO = 3,
+	WELD_EXECUTABLE_WASM = 4,
+	WELD_EXECUTABLE_DEX = 5
+};
+
+enum {
+	WELD_INSTRUCTION_SET_NONE = 0,
+	WELD_INSTRUCTION_SET_X64 = 1,
+	WELD_INSTRUCTION_SET_ARM64 = 2,
+	WELD_INSTRUCTION_SET_X86 = 3,
+	WELD_INSTRUCTION_SET_ARM = 4,
+	WELD_INSTRUCTION_SET_RISCV64 = 5,
+	WELD_INSTRUCTION_SET_WASM = 6,
+	WELD_INSTRUCTION_SET_DALVIK = 7
+};
+
 /* What a call is doing when it reports progress, as weld::Phase. */
 enum {
 	WELD_PHASE_SEARCH = 0,
@@ -163,8 +184,8 @@ typedef struct weld_tree_options {
 	int overwrite;
 } weld_tree_options;
 
-/* What weld::PatchInfo reports; executable_format and instruction_set number weld::ExecutableFormat and
-   weld::InstructionSet. */
+/* What weld::PatchInfo reports; executable_format and instruction_set hold WELD_EXECUTABLE_ and
+   WELD_INSTRUCTION_SET_ values. */
 typedef struct weld_patch_info {
 	size_t size;
 	uint32_t version;

@@ -36,14 +36,39 @@ WELD_EXPORT enum class Codec : std::uint8_t { kDefault = 0, kZstd = 1, kLzma2 = 
 WELD_EXPORT enum class Profile : std::uint8_t { kBalanced = 0, kFast = 1, kMax = 2 };
 
 // What an executable-aware patch reads old as, and the instruction set of the code it reads.
-WELD_EXPORT enum class ExecutableFormat : std::uint8_t { kNone, kPe, kElf, kMachO, kWasm, kDex };
+WELD_EXPORT enum class ExecutableFormat : std::uint8_t {
+	kNone = 0,
+	kPe = 1,
+	kElf = 2,
+	kMachO = 3,
+	kWasm = 4,
+	kDex = 5
+};
 // kArm is ARM code read as Thumb-2.
-WELD_EXPORT enum class InstructionSet : std::uint8_t { kNone, kX64, kArm64, kX86, kArm, kRiscV64, kWasm, kDalvik };
+WELD_EXPORT enum class InstructionSet : std::uint8_t {
+	kNone = 0,
+	kX64 = 1,
+	kArm64 = 2,
+	kX86 = 3,
+	kArm = 4,
+	kRiscV64 = 5,
+	kWasm = 6,
+	kDalvik = 7,
+};
 
 // What a call is doing when it reports progress. diff runs kSearch, kEncode and kCheck for each patch it tries;
 // apply, verify and apply_file run kRebuild, which apply_in_place follows with kWrite; diff_tree runs kScan before
 // its diff, and apply_tree kRebuild, kStage and kCommit.
-WELD_EXPORT enum class Phase : std::uint8_t { kSearch, kEncode, kCheck, kRebuild, kWrite, kScan, kStage, kCommit };
+WELD_EXPORT enum class Phase : std::uint8_t {
+	kSearch = 0,
+	kEncode = 1,
+	kCheck = 2,
+	kRebuild = 3,
+	kWrite = 4,
+	kScan = 5,
+	kStage = 6,
+	kCommit = 7,
+};
 
 // done of total counts bytes of the new file, or of the new files a tree patch rebuilds, except for kScan, kStage and
 // kCommit, which count entries of the trees. done rises within a phase and is total when the phase ends.
