@@ -1,8 +1,8 @@
 # The weld patch format, version 1
 
 Weld 1.0 reads and writes version 1. Later Weld readers must continue to apply valid v1 patches,
-including executable-aware patches with prediction rules 1 and transformed patches with stream
-rules 1. Encoders can improve while keeping
+including executable-aware patches with prediction rules 1, transformed patches with stream
+rules 1 and tree patches with tree rules 1. Encoders can improve while keeping
 that contract. Weld 1.0 returns `kUnsupported` for every other wire version.
 
 To recover a version 0 update, apply it with the build that wrote it and its original old file.
@@ -457,7 +457,7 @@ tables stream has at least 24 bytes; its heap sizes byte is at 6 and its 8-byte 
 tables at 8, which names no table above 0x2C. A 4-byte row count, below 2^24, follows from 24 for
 each present table in order, then 4 bytes more when the heap sizes have 0x40, then the tables' rows
 in order, which lie inside the stream. Rows have the columns ECMA-335 partition II, chapter 22,
-gives each table, in `src/exe/cil.hpp`: fixed-size numbers; offsets into `#Strings`, `#GUID` and
+gives each table, in `src/exe/cil.hpp` as of v1.0.0: fixed-size numbers; offsets into `#Strings`, `#GUID` and
 `#Blob` of 4 bytes when the heap sizes have 1, 2 and 4 (2 otherwise); indexes of a table of 2 bytes
 while it has fewer than 65536 rows (4 otherwise); and coded indexes, a row shifted left by the
 family's tag bits plus a tag naming the row's table (II.24.2.6), of 2 bytes while every table of
@@ -629,7 +629,7 @@ PE:
    while the section before has 0x80); a body that does not lie inside the file or starts inside the one kept
    before it is left out. A body's fields: a fat body's token; the token operand of each IL
    instruction, read from the IL's start while operands fit in it, as ECMA-335 partition III
-   gives one- and two-byte (`FE`) opcodes their operands, in `src/exe/cil.hpp`, until an opcode it
+   gives one- and two-byte (`FE`) opcodes their operands, in `src/exe/cil.hpp` as of v1.0.0, until an opcode it
    does not give; and in each section of a fat body whose kind has bit 0, each exception clause
    (24 bytes when the kind has 0x40, else 12) whose flags (its first 4 bytes, or 2) are 0, its
    class token in its last 4 bytes.
@@ -719,7 +719,7 @@ one stops where a number, a byte or a count of bytes it needs does not lie insid
    for ids 2 and 3, a u count of entries, each a function index (u), then a u count of pairs of a
    u index and a name.
 
-Instructions are read as `src/exe/wasm.hpp` reads them, from the WebAssembly specification with the
+Instructions are read as `src/exe/wasm.hpp` as of v1.0.0 reads them, from the WebAssembly specification with the
 threads, exception handling, tail call, typed function reference, garbage collection, SIMD and
 relaxed SIMD extensions: an expression up to and with its first `0B`, a body to its end, either
 one stopping at a byte that does not begin an instruction it knows or whose immediates do not end
@@ -791,7 +791,7 @@ and its target the anchor plus its value. Ulebs and slebs here have at most 5 by
     unit 0x0100 or 0x0200 followed by a unit `s` starts a payload of `4 + 2s` or `2 + 4s` units, and
     a unit 0x0300 followed by a unit `w` and 4 bytes `s` one of `4 + (s * w + 1) / 2` units, the
     reading ending at a payload whose first 4 units do not fit; any other unit's low byte is an
-    opcode whose length in units Dalvik's instruction formats give, as `src/exe/dex.hpp` lists them. An instruction's index is 2 bytes at its second unit (4 bytes for
+    opcode whose length in units Dalvik's instruction formats give, as `src/exe/dex.hpp` as of v1.0.0 lists them. An instruction's index is 2 bytes at its second unit (4 bytes for
     0x1B): a string for 0x1A and 0x1B; a type for 0x1C, 0x1F, 0x20, 0x22 to 0x25; a field for 0x52
     to 0x6D; a method for 0x6E to 0x72, 0x74 to 0x78, 0xFA and 0xFB; a call site for 0xFC and 0xFD;
     a method handle for 0xFE; a proto for 0xFF; and 0xFA and 0xFB also have a proto at their fourth
@@ -906,7 +906,7 @@ All formats but WebAssembly and DEX, and PE files with .NET metadata without nat
    an offset that is a multiple of the pointer's size and lie inside an allocated section that is not code and whose name does not
    start with `.eh_frame` or `.rela`, anchor 0.
 
-The x86 instruction decoder is weld's own, in `src/exe/x86_decode.cpp`, with a table of one-byte
+The x86 instruction decoder is weld's own, in `src/exe/x86_decode.hpp` and `x86_decode.cpp` as of v1.0.0, with a table of one-byte
 opcodes for each mode. Its tables are part of these rules: which bytes form an instruction, its
 length, and where its rel32, RIP-relative disp32, 4-byte immediate and other disp32 lie.
 

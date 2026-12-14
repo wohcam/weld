@@ -1,4 +1,6 @@
 #include "test_data.hpp"
+#include "exe/cil.hpp"
+#include "exe/dex.hpp"
 #include "exe/x86_decode.hpp"
 
 #include <gtest/gtest.h>
@@ -280,6 +282,47 @@ TEST(X86Decode, Fast15MatchesReferenceOracle)
 		}
 		check(buf);
 	}
+}
+
+// FORMAT.md makes the tables of these headers part of prediction rules 1 as of v1.0.0, so a change to any of them
+// is a change of the format: this digest of them must not change.
+TEST(RuleTables, KeepTheirOnePointZeroContent)
+{
+	std::uint64_t digest = 0xCBF29CE484222325U;
+	const auto add = [&](unsigned value) {
+		digest = (digest ^ (value & 0xFFU)) * 0x100000001B3U;
+	};
+	for (const std::string_view table :
+	     {weld::detail::x86::kOneByte, weld::detail::x86::kTwoByte, weld::detail::x86::kOneByte32}) {
+		for (const char c : table) {
+			add(static_cast<unsigned char>(c));
+		}
+	}
+	for (const std::uint8_t v : weld::detail::x86::kModRm) {
+		add(v);
+	}
+	for (unsigned op = 0; op < 256; ++op) {
+		add(static_cast<unsigned>(weld::detail::cil::operand(op)));
+		add(static_cast<unsigned>(weld::detail::cil::operand_fe(op)));
+		const weld::detail::dex::Format format = weld::detail::dex::format(op);
+		add(format.units);
+		add(static_cast<unsigned>(format.index));
+	}
+	for (const weld::detail::cil::TableSpec &table : weld::detail::cil::kTableSpecs) {
+		add(table.count);
+		for (const weld::detail::cil::ColumnSpec &column : table.columns) {
+			add(static_cast<unsigned>(column.column));
+			add(column.of);
+		}
+	}
+	for (const weld::detail::cil::FamilySpec &family : weld::detail::cil::kFamilySpecs) {
+		add(family.bits);
+		add(family.count);
+		for (const std::uint8_t table : family.tables) {
+			add(table);
+		}
+	}
+	EXPECT_EQ(digest, 4682257225897742428U);
 }
 
 } // namespace
