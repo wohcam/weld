@@ -18,11 +18,12 @@ import std;
 
 namespace weld {
 
-// The old file: its size, and reads that fill the whole buffer from an offset or return false.
+// The old file: its size, and reads that fill the whole buffer from an offset or return false. read returns exactly
+// bool, as a sink does.
 WELD_EXPORT template<class T>
 concept OldSource = requires(T &source, std::uint64_t offset, std::span<std::byte> buffer) {
 	{ source.size() } -> std::convertible_to<std::uint64_t>;
-	{ source.read(offset, buffer) } -> std::convertible_to<bool>;
+	{ source.read(offset, buffer) } -> std::same_as<bool>;
 };
 
 // The patch, read front to back: returns the number of bytes read into the buffer, 0 at the end, or no value when
@@ -30,9 +31,11 @@ concept OldSource = requires(T &source, std::uint64_t offset, std::span<std::byt
 WELD_EXPORT template<class T>
 concept PatchSource = std::is_invocable_r_v<std::optional<std::size_t>, T &, std::span<std::byte>>;
 
-// The output, written in order: returns false when writing failed.
+// The output, written in order: returns false when writing failed. It returns exactly bool, so that a count of bytes
+// or -1 does not read as success.
 WELD_EXPORT template<class T>
-concept Sink = std::is_invocable_r_v<bool, T &, std::span<const std::byte>>;
+concept Sink = std::invocable<T &, std::span<const std::byte>> &&
+	       std::same_as<std::invoke_result_t<T &, std::span<const std::byte>>, bool>;
 
 namespace detail {
 
@@ -65,7 +68,7 @@ template<class T> bool old_size(void *context, std::uint64_t &size) noexcept
 template<class T> bool read_old(void *context, std::uint64_t offset, std::span<std::byte> buffer) noexcept
 {
 	try {
-		return static_cast<bool>(static_cast<T *>(context)->read(offset, buffer));
+		return static_cast<T *>(context)->read(offset, buffer);
 	} catch (...) {
 		return false;
 	}
@@ -83,7 +86,7 @@ template<class T> std::optional<std::size_t> read_patch(void *context, std::span
 template<class T> bool write_out(void *context, std::span<const std::byte> data) noexcept
 {
 	try {
-		return static_cast<bool>((*static_cast<T *>(context))(data));
+		return (*static_cast<T *>(context))(data);
 	} catch (...) {
 		return false;
 	}
