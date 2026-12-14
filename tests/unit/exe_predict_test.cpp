@@ -313,6 +313,38 @@ TEST(ExePredict, ANarrowBranchWhoseWordCrossesItsBlockOrSectionIsNoField)
 	}
 }
 
+// const-string/jumbo is opcode 0x1B in an instruction's low byte, whatever register its high byte names: its string
+// index is 4 bytes. Written over a 3-unit invoke of the DEX fixture, with register 5 and string 1.
+TEST(ExePredict, AJumboStringIndexIsFourBytesForAnyRegister)
+{
+	Bytes dex = read_file(std::filesystem::path(WELD_TEST_DATA_DIR) / "exe" / "dex-base.dex");
+	const auto image = weld::detail::parse_image(dex);
+	ASSERT_TRUE(image.has_value());
+	std::optional<std::uint64_t> at;
+	for (const Reference &r : weld::detail::find_references(*image, dex)) {
+		const auto op = std::to_integer<unsigned>(dex[static_cast<std::size_t>(r.location - 2)]);
+		if (!at && r.kind == Kind::kIndex && (r.target >> 40U) == 5 && op >= 0x6E && op <= 0x72) {
+			at = r.location - 2;
+		}
+	}
+	ASSERT_TRUE(at.has_value());
+	const auto unit = static_cast<std::size_t>(at.value_or(0));
+	put32(dex, unit, 0x0001051BU);
+	dex[unit + 4] = std::byte{0};
+	dex[unit + 5] = std::byte{0};
+	const auto again = weld::detail::parse_image(dex);
+	ASSERT_TRUE(again.has_value());
+	bool found = false;
+	for (const Reference &r : weld::detail::find_references(again.value_or(weld::detail::Image{}), dex)) {
+		if (r.location == unit + 2) {
+			found = true;
+			EXPECT_EQ(r.bits, 32U);
+			EXPECT_EQ(r.target, (std::uint64_t{1} << 40U) + 1);
+		}
+	}
+	EXPECT_TRUE(found);
+}
+
 // When everything moves by the same amount, pc-relative fields keep their values and absolute ones move.
 TEST(ExePredict, AUniformShiftMovesTheAbsoluteFields)
 {

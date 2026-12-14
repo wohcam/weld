@@ -3133,7 +3133,8 @@ private:
 				break;
 			}
 			if (f.index != Space::kOffset) {
-				dex_index(src, out, taken, f.index, at + 2, f.units == 3 && unit == 0x1B ? 4 : 2);
+				dex_index(src, out, taken, f.index, at + 2,
+					  f.units == 3 && (unit & 0xFFU) == 0x1B ? 4 : 2);
 				if ((unit & 0xFFU) == 0xFA || (unit & 0xFFU) == 0xFB) {
 					dex_index(src, out, taken, Space::kProto, at + 6, 2);
 				}
