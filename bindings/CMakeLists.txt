@@ -14,6 +14,12 @@ else()
 	set(search "LD_LIBRARY_PATH=path_list_prepend:${library_dir}")
 endif()
 set(missing "")
+# cgo and SwiftPM do not track weld/c.h, which lies outside their packages; a define of its hash makes them rebuild
+# their C parts when it changes.
+set(header "${PROJECT_SOURCE_DIR}/include/weld/c.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${header}")
+file(SHA256 "${header}" header_hash)
+set(header_define "-DWELD_C_H_SHA256=${header_hash}")
 
 function(weld_binding_test name)
 	cmake_parse_arguments(PARSE_ARGV 1 arg "" "WORKING_DIRECTORY" "COMMAND;ENVIRONMENT")
@@ -56,7 +62,8 @@ endif()
 find_program(WELD_GO go)
 if(WELD_GO AND NOT MSVC)
 	weld_binding_test(go COMMAND "${WELD_GO}" test -count=1 ./... WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/go"
-		ENVIRONMENT "CGO_CFLAGS=-I${PROJECT_BINARY_DIR}/include" "CGO_LDFLAGS=-L${library_dir}" "GOFLAGS=-modcacherw")
+		ENVIRONMENT "CGO_CFLAGS=-I${PROJECT_BINARY_DIR}/include ${header_define}" "CGO_LDFLAGS=-L${library_dir}"
+		"GOFLAGS=-modcacherw")
 else()
 	list(APPEND missing Go)
 endif()
@@ -94,7 +101,7 @@ find_program(WELD_SWIFT swift)
 if(WELD_SWIFT AND NOT WIN32)
 	weld_binding_test(swift COMMAND "${WELD_SWIFT}" test --package-path "${CMAKE_CURRENT_SOURCE_DIR}/swift"
 		--scratch-path "${CMAKE_CURRENT_BINARY_DIR}/swift" -Xcc "-I${PROJECT_SOURCE_DIR}/include" -Xcc
-		"-I${PROJECT_BINARY_DIR}/include" -Xlinker
+		"-I${PROJECT_BINARY_DIR}/include" -Xcc "${header_define}" -Xlinker
 		"-L${library_dir}")
 else()
 	list(APPEND missing Swift)
