@@ -77,6 +77,9 @@ struct ApplyThreads {
 	// Threads, the calling one among them, that find old's reference fields for an executable-aware patch before the
 	// others start.
 	unsigned finder = 1;
+	// Whether the new file and its chunks are checked against their hashes; the differ's check of its own patch, which
+	// compares every byte of new, leaves them out.
+	bool hash_new = true;
 };
 
 // The threads for a patch of patch_size bytes: none on one hardware thread, where each side would spin while the

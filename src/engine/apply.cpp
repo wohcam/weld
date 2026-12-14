@@ -225,7 +225,7 @@ Sections sections_of(std::span<const ChunkEntry> chunks) noexcept
 // wait_done() has passed the count queue() returned for it.
 class WriteBehind {
 public:
-	WriteBehind(Writer out, bool chunks) noexcept : out_(out), chunks_(chunks) {}
+	WriteBehind(Writer out, bool chunks, bool hash) noexcept : out_(out), chunks_(chunks), hash_(hash) {}
 	WriteBehind(const WriteBehind &) = delete;
 	WriteBehind(WriteBehind &&) = delete;
 	WriteBehind &operator=(const WriteBehind &) = delete;
@@ -367,7 +367,9 @@ private:
 					}
 					chunk_hasher_ = ChunkHasher(++chunk_);
 				} else {
-					hasher_.update(piece.data);
+					if (hash_) {
+						hasher_.update(piece.data);
+					}
 					if (chunks_) {
 						chunk_hasher_.update(piece.data);
 					}
@@ -385,6 +387,7 @@ private:
 
 	Writer out_;
 	bool chunks_;
+	bool hash_;
 	std::thread thread_;
 	std::array<Piece, kPieces> pieces_{};
 	std::atomic<std::uint64_t> queued_{0};
@@ -431,7 +434,7 @@ public:
 	Decoder(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard, Writer out,
 		WriteBehind *behind, FrameReader &body, const Header &header, std::span<const GroupEntry> groups,
 		std::span<const ChunkEntry> index, bool loaded, const Buffers &buffers, const BufferSizes &sizes,
-		bool verify_old) noexcept
+		bool verify_old, bool hash_new) noexcept
 		: old_(old_file),
 		  memory_(memory),
 		  guard_(guard),
@@ -445,6 +448,7 @@ public:
 		  buffers_(buffers),
 		  sizes_(sizes),
 		  verify_old_(verify_old),
+		  hash_new_(hash_new),
 		  slots_(behind != nullptr ? kWriteSlots : 1),
 		  slot_size_(buffers.out.size() / slots_)
 	{
@@ -464,8 +468,8 @@ public:
 			if (!decoded) {
 				return old_first(std::move(decoded));
 			}
-			if (!header_.matches(header_.new_hash,
-					     behind_ != nullptr ? behind_->digest() : hasher_.digest())) {
+			if (hash_new_ && !header_.matches(header_.new_hash,
+							  behind_ != nullptr ? behind_->digest() : hasher_.digest())) {
 				return std::unexpected(make_error(ErrorCode::kNewMismatch, body_.offset(),
 								  "the new file's hash does not match the patch"));
 			}
@@ -649,7 +653,7 @@ private:
 				return result;
 			}
 		}
-		if (header_.chunk_hashes()) {
+		if (header_.chunk_hashes() && hash_new_) {
 			if (std::expected<void, Error> result = end_chunk(); !result) {
 				return result;
 			}
@@ -1221,9 +1225,11 @@ private:
 			behind_->queue(data, body_.offset());
 			return written();
 		}
-		hasher_.update(data);
-		if (header_.chunk_hashes()) {
-			chunk_hasher_.update(data);
+		if (hash_new_) {
+			hasher_.update(data);
+			if (header_.chunk_hashes()) {
+				chunk_hasher_.update(data);
+			}
 		}
 		if (!out_.write(out_.context, data)) {
 			return std::unexpected(
@@ -1245,6 +1251,7 @@ private:
 	Buffers buffers_;
 	BufferSizes sizes_;
 	bool verify_old_;
+	bool hash_new_;
 	std::size_t slots_;
 	std::size_t slot_size_;
 	std::size_t slot_ = 0;
@@ -1827,7 +1834,7 @@ std::expected<void, Error> apply_transformed(OldReader old_file, const std::span
 			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
 							  "a recipe does not rebuild its stream of the new file"));
 		}
-		if (!header.matches(header.new_hash, hash_of(new_data, &workers))) {
+		if (threads.hash_new && !header.matches(header.new_hash, hash_of(new_data, &workers))) {
 			return std::unexpected(make_error(ErrorCode::kNewMismatch, input.offset(),
 							  "the new file's hash does not match"));
 		}
@@ -2014,7 +2021,7 @@ std::expected<void, Error> run_decoded(OldReader old_file, const std::span<const
 			loaded = true;
 		}
 	}
-	WriteBehind behind(out, header->chunk_hashes());
+	WriteBehind behind(out, header->chunk_hashes() && threads.hash_new, threads.hash_new);
 	const bool writes_behind = threads.write_from && header->new_size >= *threads.write_from &&
 				   (header->executable_aware() || header->new_size <= threads.write_up_to) &&
 				   behind.start();
@@ -2026,7 +2033,7 @@ std::expected<void, Error> run_decoded(OldReader old_file, const std::span<const
 			 .jobs = jobs.span(),
 			 .order = order.span(),
 			 .overlay = overlay.span()},
-			effective, options.verify_old);
+			effective, options.verify_old, threads.hash_new);
 	return decoder.run(options);
 }
 

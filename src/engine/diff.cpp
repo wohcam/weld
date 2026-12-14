@@ -358,13 +358,18 @@ std::expected<void, Error> check_patch(std::span<const std::byte> old_data, std:
 				report(options.progress, Phase::kCheck, progress.done, progress.total);
 			};
 		}
-		ApplyThreads threads = apply_threads(patch.size());
+		ApplyThreads threads = apply_threads(patch.size(), thread_count(options.threads));
 		threads.finder = std::min(threads.finder, requested_workers);
+		threads.hash_new = false;
 		SpanOld old_file{old_data};
 		applied = layout.check_buffers
 				  ? apply_buffered(old_reader(old_file), patch_reader(source), writer(compare), check,
 						   threads, *layout.check_buffers)
 				  : apply_in_memory(old_data, patch_reader(source), writer(compare), check, threads);
+		if (applied && !compare.expected.empty()) {
+			applied = std::unexpected(
+				make_error(ErrorCode::kNewMismatch, 0, "the patch rebuilds too little"));
+		}
 	}
 	if (!applied) {
 		if (applied.error().code == ErrorCode::kCancelled) {
