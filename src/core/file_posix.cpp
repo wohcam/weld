@@ -107,7 +107,7 @@ Error system_error(std::string_view what, const std::filesystem::path &path, std
 	try {
 		std::string detail(what);
 		detail += ' ';
-		detail += path.string();
+		detail += path_text(path);
 		detail += ": ";
 		detail += error.message();
 		out = Error{.code = ErrorCode::kIo, .offset = 0, .detail = std::move(detail)};
@@ -448,7 +448,7 @@ std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path 
 		std::error_code error;
 		if (!overwrite && std::filesystem::exists(destination, error)) {
 			return std::unexpected(
-				make_error(ErrorCode::kExists, 0, destination.string() + " already exists"));
+				make_error(ErrorCode::kExists, 0, path_text(destination) + " already exists"));
 		}
 		if (keep) {
 			std::filesystem::path kept = destination;
@@ -475,8 +475,8 @@ std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path 
 				return std::unexpected(system_error("cannot create", temporary, last_error()));
 			}
 		}
-		return std::unexpected(make_error(ErrorCode::kIo, 0,
-						  "cannot find a free temporary name beside " + destination.string()));
+		return std::unexpected(make_error(
+			ErrorCode::kIo, 0, "cannot find a free temporary name beside " + path_text(destination)));
 	} catch (const std::exception &) {
 		return std::unexpected(out_of_memory());
 	}
@@ -573,7 +573,7 @@ std::expected<void, Error> OutputFile::commit() noexcept
 		if (result != 0) {
 			if (errno == EEXIST) {
 				return std::unexpected(
-					make_error(ErrorCode::kExists, 0, destination_.string() + " already exists"));
+					make_error(ErrorCode::kExists, 0, path_text(destination_) + " already exists"));
 			}
 			return std::unexpected(system_error("cannot rename to", destination_, last_error()));
 		}
@@ -941,7 +941,7 @@ std::expected<void, Error> rename_entry(const std::filesystem::path &from, const
 		if (result != 0) {
 			if (errno == EEXIST) {
 				return std::unexpected(
-					make_error(ErrorCode::kExists, 0, to.string() + " already exists"));
+					make_error(ErrorCode::kExists, 0, path_text(to) + " already exists"));
 			}
 			return std::unexpected(system_error("cannot rename to", to, last_error()));
 		}

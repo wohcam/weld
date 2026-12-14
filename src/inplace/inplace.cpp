@@ -579,7 +579,8 @@ std::array<std::byte, kRecordSize> encode_record(Record kind, std::uint64_t chun
 Error damaged(const std::filesystem::path &path) noexcept
 {
 	try {
-		return make_error(ErrorCode::kInvalidArgument, 0, path.string() + " is not an intact in-place journal");
+		return make_error(ErrorCode::kInvalidArgument, 0,
+				  path_text(path) + " is not an intact in-place journal");
 	} catch (const std::exception &) {
 		return make_error(ErrorCode::kInvalidArgument, 0, "the in-place journal is damaged");
 	}
@@ -785,7 +786,7 @@ public:
 				if ((*loaded)->patch_id != patch_id) {
 					return std::unexpected(make_error(
 						ErrorCode::kExists, 0,
-						file_path_.string() +
+						path_text(file_path_) +
 							" is being rebuilt in place from another patch; finish that first"));
 				}
 				journal_ = std::move(**loaded);

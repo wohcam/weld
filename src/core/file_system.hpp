@@ -205,6 +205,13 @@ std::expected<void, Error> remove_entry(const std::filesystem::path &path) noexc
 
 Error system_error(std::string_view what, const std::filesystem::path &path, std::error_code error) noexcept;
 
+// A path as UTF-8, for an error's detail; path::string() would give Windows' ANSI code page.
+inline std::string path_text(const std::filesystem::path &path)
+{
+	const std::u8string text = path.u8string();
+	return {text.begin(), text.end()};
+}
+
 #if defined(__linux__) || defined(_WIN32)
 // Readies guard_mapped_read and returns whether it can guard reads. On Linux the first call installs a SIGBUS handler
 // for the process that ends a fault inside guard_mapped_read and hands every other SIGBUS to the handler that was in

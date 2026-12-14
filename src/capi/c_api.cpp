@@ -159,7 +159,14 @@ int report(weld_error *error, int code, std::uint32_t system_error, std::uint64_
 		error->code = code;
 		error->system_error = system_error;
 		error->offset = offset;
-		const std::size_t length = std::min(detail.size(), sizeof(error->detail) - 1);
+		std::size_t length = std::min(detail.size(), sizeof(error->detail) - 1);
+		// A cut stops before a UTF-8 character whose bytes do not all fit.
+		constexpr unsigned kFollowMask = 0xC0;
+		constexpr unsigned kFollow = 0x80;
+		while (length < detail.size() && length > 0 &&
+		       (static_cast<unsigned char>(detail[length]) & kFollowMask) == kFollow) {
+			--length;
+		}
 		std::ranges::copy(detail.substr(0, length), error->detail);
 	}
 	return code;

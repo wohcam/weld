@@ -103,7 +103,7 @@ typedef struct weld_error {
 	uint64_t offset;
 	/* Zero. */
 	uint64_t reserved[4];
-	/* What went wrong, cut to fit and always ended by a zero byte. */
+	/* What went wrong, for people, in UTF-8: cut to fit at a character's start and always ended by a zero byte. */
 	char detail[512];
 } weld_error;
 

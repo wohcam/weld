@@ -41,6 +41,32 @@ std::error_code last_error() noexcept
 	return {static_cast<int>(GetLastError()), std::system_category()};
 }
 
+// The system's text for the error in UTF-8; std::system_category's message() gives the ANSI code page's.
+std::string message_of(std::error_code error)
+{
+	wchar_t *text = nullptr;
+	const DWORD length = error.category() != std::system_category()
+				     ? 0
+				     : FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+							      FORMAT_MESSAGE_IGNORE_INSERTS,
+						      nullptr, static_cast<DWORD>(error.value()), 0,
+						      reinterpret_cast<wchar_t *>(&text), 0, nullptr);
+	if (length == 0) {
+		return error.message();
+	}
+	std::wstring_view wide(text, length);
+	while (!wide.empty() && (wide.back() == L'\r' || wide.back() == L'\n' || wide.back() == L' ')) {
+		wide.remove_suffix(1);
+	}
+	std::string out(static_cast<std::size_t>(WideCharToMultiByte(
+				CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr)),
+			'\0');
+	WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(),
+			    static_cast<int>(out.size()), nullptr, nullptr);
+	LocalFree(text);
+	return out;
+}
+
 // Absolute paths with the \\?\ prefix are not limited to MAX_PATH characters.
 std::wstring long_path(const std::filesystem::path &path)
 {
@@ -79,9 +105,9 @@ Error system_error(std::string_view what, const std::filesystem::path &path, std
 	try {
 		std::string detail(what);
 		detail += ' ';
-		detail += path.string();
+		detail += path_text(path);
 		detail += ": ";
-		detail += error.message();
+		detail += message_of(error);
 		out = Error{.code = ErrorCode::kIo, .offset = 0, .detail = std::move(detail)};
 	} catch (const std::exception &) {
 		out = make_error(ErrorCode::kIo, 0, what);
@@ -326,7 +352,7 @@ std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path 
 		std::error_code error;
 		if (!overwrite && std::filesystem::exists(destination, error)) {
 			return std::unexpected(
-				make_error(ErrorCode::kExists, 0, destination.string() + " already exists"));
+				make_error(ErrorCode::kExists, 0, path_text(destination) + " already exists"));
 		}
 		if (keep) {
 			std::filesystem::path kept = destination;
@@ -359,8 +385,8 @@ std::expected<OutputFile, Error> OutputFile::create(const std::filesystem::path 
 				return std::unexpected(system_error("cannot create", temporary, last_error()));
 			}
 		}
-		return std::unexpected(make_error(ErrorCode::kIo, 0,
-						  "cannot find a free temporary name beside " + destination.string()));
+		return std::unexpected(make_error(
+			ErrorCode::kIo, 0, "cannot find a free temporary name beside " + path_text(destination)));
 	} catch (const std::exception &) {
 		return std::unexpected(out_of_memory());
 	}
@@ -437,7 +463,7 @@ std::expected<void, Error> OutputFile::commit() noexcept
 		if (!rename_open_file(native(handle_), long_path(destination_), overwrite_)) {
 			if (GetLastError() == ERROR_ALREADY_EXISTS) {
 				return std::unexpected(
-					make_error(ErrorCode::kExists, 0, destination_.string() + " already exists"));
+					make_error(ErrorCode::kExists, 0, path_text(destination_) + " already exists"));
 			}
 			return std::unexpected(system_error("cannot rename to", destination_, last_error()));
 		}
@@ -855,7 +881,7 @@ std::expected<std::string, Error> link_target(const std::filesystem::path &path)
 		LinkReparse head{};
 		if (size < sizeof(head)) {
 			return std::unexpected(
-				make_error(ErrorCode::kIo, 0, path.string() + " is not a symbolic link"));
+				make_error(ErrorCode::kIo, 0, path_text(path) + " is not a symbolic link"));
 		}
 		std::memcpy(&head, buffer.data(), sizeof(head));
 		const bool print = head.print_length != 0;
@@ -863,7 +889,7 @@ std::expected<std::string, Error> link_target(const std::filesystem::path &path)
 		const std::size_t length = print ? head.print_length : head.substitute_length;
 		if (head.tag != IO_REPARSE_TAG_SYMLINK || sizeof(head) + offset + length > size) {
 			return std::unexpected(
-				make_error(ErrorCode::kIo, 0, path.string() + " is not a symbolic link"));
+				make_error(ErrorCode::kIo, 0, path_text(path) + " is not a symbolic link"));
 		}
 		std::wstring target(length / sizeof(wchar_t), L'\0');
 		std::memcpy(target.data(), buffer.data() + sizeof(head) + offset, target.size() * sizeof(wchar_t));
@@ -938,7 +964,7 @@ std::expected<void, Error> rename_entry(const std::filesystem::path &from, const
 		    FALSE) {
 			if (GetLastError() == ERROR_ALREADY_EXISTS || GetLastError() == ERROR_FILE_EXISTS) {
 				return std::unexpected(
-					make_error(ErrorCode::kExists, 0, to.string() + " already exists"));
+					make_error(ErrorCode::kExists, 0, path_text(to) + " already exists"));
 			}
 			return std::unexpected(system_error("cannot rename to", to, last_error()));
 		}

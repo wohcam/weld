@@ -23,6 +23,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <thread>
@@ -454,6 +455,50 @@ TEST_F(CInterfaceFiles, DiffsAppliesAndVerifiesFiles)
 	ASSERT_EQ(weld_apply_in_place(at("old").c_str(), at("patch").c_str(), nullptr, nullptr, &error), WELD_OK)
 		<< static_cast<const char *>(error.detail);
 	EXPECT_EQ(read_file(folder_ / "old"), new_data);
+}
+
+// Whether text is whole UTF-8 sequences.
+bool whole_utf8(std::string_view text)
+{
+	std::size_t at = 0;
+	while (at < text.size()) {
+		const auto lead = static_cast<unsigned char>(text[at]);
+		std::size_t length = 1;
+		if (lead >= 0xF0U) {
+			length = 4;
+		} else if (lead >= 0xE0U) {
+			length = 3;
+		} else if (lead >= 0xC0U) {
+			length = 2;
+		} else if (lead >= 0x80U) {
+			return false;
+		}
+		if (text.size() - at < length) {
+			return false;
+		}
+		for (std::size_t i = 1; i < length; ++i) {
+			if ((static_cast<unsigned char>(text[at + i]) & 0xC0U) != 0x80U) {
+				return false;
+			}
+		}
+		at += length;
+	}
+	return true;
+}
+
+TEST_F(CInterfaceFiles, ErrorDetailsAreUtf8CutAtACharacter)
+{
+	std::u8string part;
+	for (int i = 0; i < 150; ++i) {
+		part += u8"é";
+	}
+	const fs::path missing = folder_ / part / part / "patch.weld";
+	weld_error error{};
+	ASSERT_EQ(weld_inspect_file(utf8(missing).c_str(), nullptr, &error), WELD_ERROR_IO);
+	const std::string detail(static_cast<const char *>(error.detail));
+	EXPECT_GT(detail.size(), 500U);
+	EXPECT_TRUE(whole_utf8(detail)) << detail;
+	EXPECT_NE(detail.find(reinterpret_cast<const char *>(u8"éé")), std::string::npos);
 }
 
 TEST_F(CInterfaceFiles, ZeroedFileOptionsAreTheDefaultsAndTheirSizesAreChecked)

@@ -261,7 +261,8 @@ std::expected<std::vector<Scanned>, Error> scan(const fs::path &root, ScanOption
 {
 	const EntryType root_type = type_of(root);
 	if (root_type != EntryType::kFolder && root_type != EntryType::kLink) {
-		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, root.string() + " is not a folder"));
+		return std::unexpected(
+			make_error(ErrorCode::kInvalidArgument, 0, path_text(root) + " is not a folder"));
 	}
 	std::vector<Scanned> entries;
 	if (std::expected<void, Error> walked = walk(root, root, options, entries); !walked) {
@@ -275,7 +276,7 @@ std::expected<std::vector<Scanned>, Error> scan(const fs::path &root, ScanOption
 std::expected<void, Error> read_file(const fs::path &place, std::span<std::byte> out)
 {
 	if (type_of(place) != EntryType::kFile) {
-		return std::unexpected(make_error(ErrorCode::kOldMismatch, 0, place.string() + " is not a file"));
+		return std::unexpected(make_error(ErrorCode::kOldMismatch, 0, path_text(place) + " is not a file"));
 	}
 	std::expected<InputFile, Error> file = InputFile::open(place);
 	if (!file) {
@@ -283,7 +284,7 @@ std::expected<void, Error> read_file(const fs::path &place, std::span<std::byte>
 	}
 	if (file->size() != out.size()) {
 		return std::unexpected(make_error(ErrorCode::kOldMismatch, 0,
-						  place.string() + " does not have the size the patch states"));
+						  path_text(place) + " does not have the size the patch states"));
 	}
 	if (!file->read(0, out)) {
 		return std::unexpected(file->error());
@@ -697,7 +698,7 @@ public:
 		if (found.size() > 1) {
 			return std::unexpected(
 				make_error(ErrorCode::kExists, 0,
-					   places_.root().string() + " holds more than one unfinished update"));
+					   path_text(places_.root()) + " holds more than one unfinished update"));
 		}
 		folder_ = found.front();
 		std::expected<bool, Error> loaded = load();
@@ -1382,7 +1383,8 @@ std::expected<void, Error> run_apply(const fs::path &tree, const fs::path &patch
 	}
 	const EntryType root = type_of(tree);
 	if (root != EntryType::kFolder && root != EntryType::kLink) {
-		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, tree.string() + " is not a folder"));
+		return std::unexpected(
+			make_error(ErrorCode::kInvalidArgument, 0, path_text(tree) + " is not a folder"));
 	}
 	std::expected<TreePatch, Error> patch = read_tree_patch(patch_path, options);
 	if (!patch) {
@@ -1401,14 +1403,14 @@ std::expected<void, Error> run_apply(const fs::path &tree, const fs::path &patch
 	}
 	if (*found && update.manifest_hash() != patch->manifest_hash) {
 		return std::unexpected(make_error(ErrorCode::kExists, 0,
-						  tree.string() +
+						  path_text(tree) +
 							  " has an unfinished or backed-up update from another patch: "
 							  "finish it, roll it back or delete its folder"));
 	}
 	if (*found && update.phase() == Phase::kRollingBack) {
 		return std::unexpected(
 			make_error(ErrorCode::kExists, 0,
-				   tree.string() + " is being rolled back: finish that with rollback_tree"));
+				   path_text(tree) + " is being rolled back: finish that with rollback_tree"));
 	}
 	if (!*found) {
 		if (std::expected<void, Error> begun = update.begin(*patch); !begun) {
@@ -1443,7 +1445,7 @@ std::expected<void, Error> run_rollback(const fs::path &tree, const TreeOptions 
 	}
 	if (!*found) {
 		return std::unexpected(
-			make_error(ErrorCode::kInvalidArgument, 0, tree.string() + " has no update to roll back"));
+			make_error(ErrorCode::kInvalidArgument, 0, path_text(tree) + " has no update to roll back"));
 	}
 	if (update.phase() >= Phase::kCommitting && !update.backed_up()) {
 		return std::unexpected(make_error(ErrorCode::kUnsupported, 0,
