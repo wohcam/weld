@@ -395,7 +395,7 @@ std::expected<Image, ImageError> parse_pe(ExeFile &file, TableBudget &budget)
 			}
 		}
 		spaces.push_back({cil::base(cil::Space::kToken) + (std::uint64_t{cil::kUserStrings} << 24U) + 1,
-				  std::min<std::uint64_t>(m.user_strings, std::uint64_t{1} << 24U)});
+				  std::min<std::uint64_t>(m.user_strings, (std::uint64_t{1} << 24U) - 1)});
 		spaces.push_back({cil::base(cil::Space::kStrings) + 1, m.strings});
 		spaces.push_back({cil::base(cil::Space::kBlob) + 1, m.blobs});
 		if (!budget.take(spaces.size(), TableBudget::kRange)) {
