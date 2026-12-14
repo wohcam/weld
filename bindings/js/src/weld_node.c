@@ -212,7 +212,7 @@ static napi_value info_value(napi_env env, const weld_patch_info *info)
 	return out;
 }
 
-static napi_value tree_info_value(napi_env env, const weld_tree_info *info)
+static napi_value tree_info_value(napi_env env, const weld_tree_info *info, const weld_patch_info *inner)
 {
 	napi_value out, value;
 	napi_create_object(env, &out);
@@ -228,7 +228,7 @@ static napi_value tree_info_value(napi_env env, const weld_tree_info *info)
 	PUT_NUMBER("removed", removed);
 	PUT_NUMBER("read", read);
 #undef PUT_NUMBER
-	napi_set_named_property(env, out, "patch", info_value(env, &info->patch));
+	napi_set_named_property(env, out, "patch", info_value(env, inner));
 	return out;
 }
 
@@ -603,10 +603,10 @@ static napi_value path_call(napi_env env, napi_callback_info call, int which)
 		status = weld_rollback_tree(paths[0], &tree_options, &error);
 		break;
 	case 8:
-		status = weld_inspect_tree(paths[0], &tree_info, &error);
+		status = weld_inspect_tree(paths[0], &tree_info, &info, &error);
 		break;
 	default:
-		status = weld_verify_tree(paths[0], paths[1], &apply_options, &tree_info, &error);
+		status = weld_verify_tree(paths[0], paths[1], &apply_options, &tree_info, &info, &error);
 		break;
 	}
 	for (i = 0; i < count; ++i) {
@@ -618,7 +618,7 @@ static napi_value path_call(napi_env env, napi_callback_info call, int which)
 	if (which == 3 || which == 4) {
 		out = info_value(env, &info);
 	} else if (which == 8 || which == 9) {
-		out = tree_info_value(env, &tree_info);
+		out = tree_info_value(env, &tree_info, &info);
 	}
 	return out;
 }

@@ -160,7 +160,6 @@ class _TreeInfo(ctypes.Structure):
         ("size", ctypes.c_size_t), ("files", ctypes.c_uint64), ("folders", ctypes.c_uint64),
         ("links", ctypes.c_uint64), ("kept", ctypes.c_uint64), ("copied", ctypes.c_uint64),
         ("rebuilt", ctypes.c_uint64), ("removed", ctypes.c_uint64), ("read", ctypes.c_uint64),
-        ("patch", _PatchInfo),
     ]
 
 
@@ -199,8 +198,8 @@ _signatures = {
     "weld_diff_tree": (ctypes.c_int, [_c, _c, _c, _P(_DiffOptions), _P(_TreeOptions), _P(_Error)]),
     "weld_apply_tree": (ctypes.c_int, [_c, _c, _P(_ApplyOptions), _P(_TreeOptions), _P(_Error)]),
     "weld_rollback_tree": (ctypes.c_int, [_c, _P(_TreeOptions), _P(_Error)]),
-    "weld_inspect_tree": (ctypes.c_int, [_c, _P(_TreeInfo), _P(_Error)]),
-    "weld_verify_tree": (ctypes.c_int, [_c, _c, _P(_ApplyOptions), _P(_TreeInfo), _P(_Error)]),
+    "weld_inspect_tree": (ctypes.c_int, [_c, _P(_TreeInfo), _P(_PatchInfo), _P(_Error)]),
+    "weld_verify_tree": (ctypes.c_int, [_c, _c, _P(_ApplyOptions), _P(_TreeInfo), _P(_PatchInfo), _P(_Error)]),
 }
 for _name, (_restype, _argtypes) in _signatures.items():
     _function = getattr(_lib, _name)
@@ -331,9 +330,9 @@ def _info(raw: _PatchInfo) -> PatchInfo:
                      raw.compressed_streams)
 
 
-def _tree_info(raw: _TreeInfo) -> TreeInfo:
+def _tree_info(raw: _TreeInfo, patch: _PatchInfo) -> TreeInfo:
     return TreeInfo(raw.files, raw.folders, raw.links, raw.kept, raw.copied, raw.rebuilt, raw.removed, raw.read,
-                    _info(raw.patch))
+                    _info(patch))
 
 
 def version() -> str:
@@ -495,16 +494,18 @@ def rollback_tree(tree: PathLike, *, flush: bool = False) -> None:
 
 def inspect_tree(patch: PathLike) -> TreeInfo:
     info = _TreeInfo(size=ctypes.sizeof(_TreeInfo))
+    inner = _PatchInfo(size=ctypes.sizeof(_PatchInfo))
     error = _Error()
-    _check(_lib.weld_inspect_tree(_path(patch), ctypes.byref(info), ctypes.byref(error)), error)
-    return _tree_info(info)
+    _check(_lib.weld_inspect_tree(_path(patch), ctypes.byref(info), ctypes.byref(inner), ctypes.byref(error)), error)
+    return _tree_info(info, inner)
 
 
 def verify_tree(patch: PathLike, old: Optional[PathLike] = None, *, threads: int = 0) -> TreeInfo:
     call = _Call(None, None)
     options = _apply_options(call, threads, 0, True)
     info = _TreeInfo(size=ctypes.sizeof(_TreeInfo))
+    inner = _PatchInfo(size=ctypes.sizeof(_PatchInfo))
     error = _Error()
     call.check(_lib.weld_verify_tree(_path(patch), None if old is None else _path(old), ctypes.byref(options),
-                                     ctypes.byref(info), ctypes.byref(error)), error)
-    return _tree_info(info)
+                                     ctypes.byref(info), ctypes.byref(inner), ctypes.byref(error)), error)
+    return _tree_info(info, inner)

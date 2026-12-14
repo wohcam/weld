@@ -172,9 +172,9 @@ private func patchInfo(_ raw: weld_patch_info) -> PatchInfo {
                      executableRules: raw.executable_rules, compressedStreams: raw.compressed_streams)
 }
 
-private func treeInfo(_ raw: weld_tree_info) -> TreeInfo {
+private func treeInfo(_ raw: weld_tree_info, _ patch: weld_patch_info) -> TreeInfo {
     TreeInfo(files: raw.files, folders: raw.folders, links: raw.links, kept: raw.kept, copied: raw.copied,
-             rebuilt: raw.rebuilt, removed: raw.removed, read: raw.read, patch: patchInfo(raw.patch))
+             rebuilt: raw.rebuilt, removed: raw.removed, read: raw.read, patch: patchInfo(patch))
 }
 
 /// Binary diff and patch through the C interface of the weld shared library. Calls may run on any thread.
@@ -333,18 +333,22 @@ public enum Weld {
     public static func inspectTree(_ patch: URL) throws -> TreeInfo {
         var info = weld_tree_info()
         info.size = MemoryLayout<weld_tree_info>.size
+        var inner = weld_patch_info()
+        inner.size = MemoryLayout<weld_patch_info>.size
         var error = weld_error()
-        try check(weld_inspect_tree(patch.path, &info, &error), &error)
-        return treeInfo(info)
+        try check(weld_inspect_tree(patch.path, &info, &inner, &error), &error)
+        return treeInfo(info, inner)
     }
 
     /// With an old tree, also rebuilds what applyTree would without writing it.
     public static func verifyTree(_ patch: URL, old: URL? = nil) throws -> TreeInfo {
         var info = weld_tree_info()
         info.size = MemoryLayout<weld_tree_info>.size
+        var inner = weld_patch_info()
+        inner.size = MemoryLayout<weld_patch_info>.size
         var error = weld_error()
-        let status = withPath(old) { weld_verify_tree(patch.path, $0, nil, &info, &error) }
+        let status = withPath(old) { weld_verify_tree(patch.path, $0, nil, &info, &inner, &error) }
         try check(status, &error)
-        return treeInfo(info)
+        return treeInfo(info, inner)
     }
 }

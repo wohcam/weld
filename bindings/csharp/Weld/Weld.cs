@@ -245,8 +245,8 @@ public static unsafe class Delta
         raw.HashSize, raw.Chunks, raw.Memory, raw.ExecutableAware != 0, raw.ExecutableFormat, raw.InstructionSet,
         raw.ExecutableElements, raw.MapBlocks, raw.ChangedFields, raw.ExecutableRules, raw.CompressedStreams);
 
-    private static TreeInfo ToTreeInfo(Native.TreeInfo raw) => new(raw.Files, raw.Folders, raw.Links, raw.Kept,
-        raw.Copied, raw.Rebuilt, raw.Removed, raw.Read, ToInfo(raw.Patch));
+    private static TreeInfo ToTreeInfo(Native.TreeInfo raw, Native.PatchInfo patch) => new(raw.Files, raw.Folders,
+        raw.Links, raw.Kept, raw.Copied, raw.Rebuilt, raw.Removed, raw.Read, ToInfo(patch));
 
     /// <summary>A patch that turns oldData into newData.</summary>
     public static byte[] Diff(ReadOnlySpan<byte> oldData, ReadOnlySpan<byte> newData, DiffOptions? options = null,
@@ -430,9 +430,11 @@ public static unsafe class Delta
     {
         Native.TreeInfo info = default;
         info.Size = (nuint)sizeof(Native.TreeInfo);
+        Native.PatchInfo inner = default;
+        inner.Size = (nuint)sizeof(Native.PatchInfo);
         Native.Error error;
-        Check(Native.InspectTree(patchPath, &info, &error), error);
-        return ToTreeInfo(info);
+        Check(Native.InspectTree(patchPath, &info, &inner, &error), error);
+        return ToTreeInfo(info, inner);
     }
 
     /// <summary>With an old tree, also rebuilds what ApplyTree would without writing it.</summary>
@@ -442,8 +444,10 @@ public static unsafe class Delta
         Native.ApplyOptions raw = MakeApplyOptions(null, call);
         Native.TreeInfo info = default;
         info.Size = (nuint)sizeof(Native.TreeInfo);
+        Native.PatchInfo inner = default;
+        inner.Size = (nuint)sizeof(Native.PatchInfo);
         Native.Error error;
-        call.Check(Native.VerifyTree(patchPath, oldTree, &raw, &info, &error), error);
-        return ToTreeInfo(info);
+        call.Check(Native.VerifyTree(patchPath, oldTree, &raw, &info, &inner, &error), error);
+        return ToTreeInfo(info, inner);
     }
 }

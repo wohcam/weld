@@ -114,7 +114,6 @@ mod sys {
         pub rebuilt: u64,
         pub removed: u64,
         pub read: u64,
-        pub patch: PatchInfo,
     }
 
     extern "C" {
@@ -214,6 +213,7 @@ mod sys {
         pub fn weld_inspect_tree(
             patch: *const c_char,
             info: *mut TreeInfo,
+            patch_info: *mut PatchInfo,
             error: *mut Error,
         ) -> c_int;
         pub fn weld_verify_tree(
@@ -221,6 +221,7 @@ mod sys {
             old: *const c_char,
             options: *const ApplyOptions,
             info: *mut TreeInfo,
+            patch_info: *mut PatchInfo,
             error: *mut Error,
         ) -> c_int;
     }
@@ -506,7 +507,7 @@ fn patch_info(raw: &sys::PatchInfo) -> PatchInfo {
     }
 }
 
-fn tree_info(raw: &sys::TreeInfo) -> TreeInfo {
+fn tree_info(raw: &sys::TreeInfo, patch: &sys::PatchInfo) -> TreeInfo {
     TreeInfo {
         files: raw.files,
         folders: raw.folders,
@@ -516,7 +517,7 @@ fn tree_info(raw: &sys::TreeInfo) -> TreeInfo {
         rebuilt: raw.rebuilt,
         removed: raw.removed,
         read: raw.read,
-        patch: patch_info(&raw.patch),
+        patch: patch_info(patch),
     }
 }
 
@@ -816,14 +817,14 @@ pub fn rollback_tree(tree: &Path) -> Result<()> {
 
 pub fn inspect_tree(patch: &Path) -> Result<TreeInfo> {
     let patch = c_path(patch)?;
-    let mut info: sys::TreeInfo = unsafe { std::mem::zeroed() };
-    info.size = std::mem::size_of::<sys::TreeInfo>();
+    let mut info: sys::TreeInfo = sized();
+    let mut inner = empty_info();
     let mut error = new_error();
     check(
-        unsafe { sys::weld_inspect_tree(patch.as_ptr(), &mut info, &mut error) },
+        unsafe { sys::weld_inspect_tree(patch.as_ptr(), &mut info, &mut inner, &mut error) },
         &error,
     )?;
-    Ok(tree_info(&info))
+    Ok(tree_info(&info, &inner))
 }
 
 /// With an old tree, also rebuilds what `apply_tree` would without writing it.
@@ -831,13 +832,22 @@ pub fn verify_tree(patch: &Path, old: Option<&Path>) -> Result<TreeInfo> {
     let patch = c_path(patch)?;
     let old = old.map(c_path).transpose()?;
     let raw = raw_apply_options(&ApplyOptions::default(), &None);
-    let mut info: sys::TreeInfo = unsafe { std::mem::zeroed() };
-    info.size = std::mem::size_of::<sys::TreeInfo>();
+    let mut info: sys::TreeInfo = sized();
+    let mut inner = empty_info();
     let mut error = new_error();
     let old_ptr: *const c_char = old.as_ref().map_or(ptr::null(), |o| o.as_ptr());
     check(
-        unsafe { sys::weld_verify_tree(patch.as_ptr(), old_ptr, &raw, &mut info, &mut error) },
+        unsafe {
+            sys::weld_verify_tree(
+                patch.as_ptr(),
+                old_ptr,
+                &raw,
+                &mut info,
+                &mut inner,
+                &mut error,
+            )
+        },
         &error,
     )?;
-    Ok(tree_info(&info))
+    Ok(tree_info(&info, &inner))
 }

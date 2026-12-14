@@ -132,7 +132,6 @@ internal static unsafe partial class Native
         public ulong Rebuilt;
         public ulong Removed;
         public ulong Read;
-        public PatchInfo Patch;
     }
 
     [LibraryImport(Library, EntryPoint = "weld_version")]
@@ -195,9 +194,9 @@ internal static unsafe partial class Native
     internal static partial int RollbackTree(string tree, TreeOptions* treeOptions, Error* error);
 
     [LibraryImport(Library, EntryPoint = "weld_inspect_tree", StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial int InspectTree(string patch, TreeInfo* info, Error* error);
+    internal static partial int InspectTree(string patch, TreeInfo* info, PatchInfo* patchInfo, Error* error);
 
     [LibraryImport(Library, EntryPoint = "weld_verify_tree", StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int VerifyTree(string patch, string? old, ApplyOptions* options, TreeInfo* info,
-        Error* error);
+        PatchInfo* patchInfo, Error* error);
 }

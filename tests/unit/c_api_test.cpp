@@ -379,7 +379,7 @@ TEST_F(CInterfaceFiles, ZeroedTreeOptionsAreTheDefaultsAndTheirSizesAreChecked)
 		return status;
 	});
 	expect_result_sizes<weld_tree_info>([&](weld_tree_info *info) {
-		const int status = weld_inspect_tree(at("cpp.weld").c_str(), info, nullptr);
+		const int status = weld_inspect_tree(at("cpp.weld").c_str(), info, nullptr, nullptr);
 		EXPECT_TRUE(status != WELD_OK || info->files == 1);
 		return status;
 	});
@@ -403,11 +403,18 @@ TEST_F(CInterfaceFiles, DiffsAndAppliesTrees)
 		<< static_cast<const char *>(error.detail);
 	weld_tree_info info{};
 	info.size = sizeof(info);
-	ASSERT_EQ(weld_inspect_tree(at("tree.weld").c_str(), &info, &error), WELD_OK);
+	weld_patch_info patch_info{};
+	patch_info.size = sizeof(patch_info);
+	ASSERT_EQ(weld_inspect_tree(at("tree.weld").c_str(), &info, &patch_info, &error), WELD_OK);
 	EXPECT_EQ(info.files, 2U);
 	EXPECT_EQ(info.copied, 1U);
-	EXPECT_EQ(info.patch.new_size, edited.size());
-	ASSERT_EQ(weld_verify_tree(at("tree.weld").c_str(), at("work").c_str(), nullptr, &info, &error), WELD_OK);
+	EXPECT_EQ(patch_info.new_size, edited.size());
+	patch_info.new_size = 0;
+	ASSERT_EQ(weld_verify_tree(at("tree.weld").c_str(), at("work").c_str(), nullptr, nullptr, &patch_info, &error),
+		  WELD_OK);
+	EXPECT_EQ(patch_info.new_size, edited.size());
+	patch_info.size = sizeof(patch_info) - 1;
+	EXPECT_EQ(weld_inspect_tree(at("tree.weld").c_str(), &info, &patch_info, &error), WELD_ERROR_INVALID_ARGUMENT);
 	weld_tree_options backup{};
 	weld_tree_options_init(&backup, sizeof(backup));
 	backup.backup = 1;

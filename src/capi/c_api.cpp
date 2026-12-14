@@ -258,8 +258,6 @@ weld_tree_info c_tree_info(const weld::TreeInfo &info) noexcept
 	all.rebuilt = info.rebuilt;
 	all.removed = info.removed;
 	all.read = info.read;
-	all.patch = c_info(info.patch);
-	all.patch.size = sizeof(all.patch);
 	return all;
 }
 
@@ -909,7 +907,8 @@ WELD_C_API int weld_rollback_tree(const char *tree, const weld_tree_options *tre
 	}
 }
 
-WELD_C_API int weld_inspect_tree(const char *patch, weld_tree_info *info, weld_error *error)
+WELD_C_API int weld_inspect_tree(const char *patch, weld_tree_info *info, weld_patch_info *patch_info,
+				 weld_error *error)
 {
 	try {
 		const std::optional<fs::path> patch_path = path_of(patch);
@@ -919,9 +918,13 @@ WELD_C_API int weld_inspect_tree(const char *patch, weld_tree_info *info, weld_e
 		if (const int status = check_result(info, error); status != WELD_OK) {
 			return status;
 		}
+		if (const int status = check_result(patch_info, error); status != WELD_OK) {
+			return status;
+		}
 		const std::expected<weld::TreeInfo, weld::Error> inspected = weld::inspect_tree(*patch_path);
 		if (inspected) {
 			put_result(c_tree_info(*inspected), info);
+			put_result(c_info(inspected->patch), patch_info);
 		}
 		return result(inspected, error);
 	} catch (const std::exception &) {
@@ -930,7 +933,7 @@ WELD_C_API int weld_inspect_tree(const char *patch, weld_tree_info *info, weld_e
 }
 
 WELD_C_API int weld_verify_tree(const char *patch, const char *old_tree, const weld_apply_options *options,
-				weld_tree_info *info, weld_error *error)
+				weld_tree_info *info, weld_patch_info *patch_info, weld_error *error)
 {
 	try {
 		const std::optional<fs::path> patch_path = path_of(patch);
@@ -938,6 +941,9 @@ WELD_C_API int weld_verify_tree(const char *patch, const char *old_tree, const w
 			return null_argument(error, "the patch path is null");
 		}
 		if (const int status = check_result(info, error); status != WELD_OK) {
+			return status;
+		}
+		if (const int status = check_result(patch_info, error); status != WELD_OK) {
 			return status;
 		}
 		weld_apply_options given{};
@@ -949,6 +955,7 @@ WELD_C_API int weld_verify_tree(const char *patch, const char *old_tree, const w
 			*patch_path, path_of(old_tree).value_or(fs::path()), apply_options(given, stop));
 		if (verified) {
 			put_result(c_tree_info(*verified), info);
+			put_result(c_info(verified->patch), patch_info);
 		}
 		return result(verified, error);
 	} catch (const std::exception &) {

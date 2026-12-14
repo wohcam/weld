@@ -173,6 +173,7 @@ typedef struct weld_patch_info {
 	uint64_t compressed_streams;
 } weld_patch_info;
 
+/* What weld::TreeInfo reports but its inner patch, whose weld_patch_info comes on its own. */
 typedef struct weld_tree_info {
 	size_t size;
 	uint64_t files;
@@ -183,7 +184,6 @@ typedef struct weld_tree_info {
 	uint64_t rebuilt;
 	uint64_t removed;
 	uint64_t read;
-	weld_patch_info patch;
 } weld_tree_info;
 
 WELD_C_API const char *weld_version(void);
@@ -257,11 +257,13 @@ WELD_C_API int weld_apply_tree(const char *tree, const char *patch, const weld_a
 
 WELD_C_API int weld_rollback_tree(const char *tree, const weld_tree_options *tree_options, weld_error *error);
 
-WELD_C_API int weld_inspect_tree(const char *patch, weld_tree_info *info, weld_error *error);
+/* patch_info receives what the inner patch reports; info and patch_info may be null. */
+WELD_C_API int weld_inspect_tree(const char *patch, weld_tree_info *info, weld_patch_info *patch_info,
+				 weld_error *error);
 
 /* With an old tree, also rebuilds what weld_apply_tree would without writing it; old_tree may be null. */
 WELD_C_API int weld_verify_tree(const char *patch, const char *old_tree, const weld_apply_options *options,
-				weld_tree_info *info, weld_error *error);
+				weld_tree_info *info, weld_patch_info *patch_info, weld_error *error);
 
 #ifdef __cplusplus
 }

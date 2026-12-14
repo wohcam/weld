@@ -163,11 +163,11 @@ static jobject patch_info(JNIEnv *env, const weld_patch_info *info)
 				 (jlong)info->compressed_streams);
 }
 
-static jobject tree_info(JNIEnv *env, const weld_tree_info *info)
+static jobject tree_info(JNIEnv *env, const weld_tree_info *info, const weld_patch_info *inner)
 {
 	jclass type = (*env)->FindClass(env, "weld/Weld$TreeInfo");
 	jmethodID make = (*env)->GetMethodID(env, type, "<init>", "(JJJJJJJJLweld/Weld$PatchInfo;)V");
-	jobject patch = patch_info(env, &info->patch);
+	jobject patch = patch_info(env, inner);
 	return (*env)->NewObject(env, type, make, (jlong)info->files, (jlong)info->folders, (jlong)info->links,
 				 (jlong)info->kept, (jlong)info->copied, (jlong)info->rebuilt, (jlong)info->removed,
 				 (jlong)info->read, patch);
@@ -434,31 +434,37 @@ JNIEXPORT void JNICALL Java_weld_Weld_rollbackTree(JNIEnv *env, jclass type, jby
 JNIEXPORT jobject JNICALL Java_weld_Weld_inspectTree(JNIEnv *env, jclass type, jbyteArray patch_path)
 {
 	weld_tree_info info;
+	weld_patch_info inner;
 	weld_error error;
 	bytes a = borrow(env, patch_path);
 	int status;
 	(void)type;
 	memset(&info, 0, sizeof info);
 	info.size = sizeof info;
-	status = weld_inspect_tree(path_of(a), &info, &error);
+	memset(&inner, 0, sizeof inner);
+	inner.size = sizeof inner;
+	status = weld_inspect_tree(path_of(a), &info, &inner, &error);
 	give_back(env, a, 0);
 	end(env, NULL, status, &error);
-	return status == WELD_OK ? tree_info(env, &info) : NULL;
+	return status == WELD_OK ? tree_info(env, &info, &inner) : NULL;
 }
 
 JNIEXPORT jobject JNICALL Java_weld_Weld_verifyTree(JNIEnv *env, jclass type, jbyteArray patch_path,
 						    jbyteArray old_tree)
 {
 	weld_tree_info info;
+	weld_patch_info inner;
 	weld_error error;
 	bytes a = borrow(env, patch_path), b = borrow(env, old_tree);
 	int status;
 	(void)type;
 	memset(&info, 0, sizeof info);
 	info.size = sizeof info;
-	status = weld_verify_tree(path_of(a), path_of(b), NULL, &info, &error);
+	memset(&inner, 0, sizeof inner);
+	inner.size = sizeof inner;
+	status = weld_verify_tree(path_of(a), path_of(b), NULL, &info, &inner, &error);
 	give_back(env, b, 0);
 	give_back(env, a, 0);
 	end(env, NULL, status, &error);
-	return status == WELD_OK ? tree_info(env, &info) : NULL;
+	return status == WELD_OK ? tree_info(env, &info, &inner) : NULL;
 }

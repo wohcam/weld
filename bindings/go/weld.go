@@ -310,9 +310,9 @@ func patchInfo(raw *C.weld_patch_info) PatchInfo {
 	return info
 }
 
-func treeInfo(raw *C.weld_tree_info) TreeInfo {
+func treeInfo(raw *C.weld_tree_info, patch *C.weld_patch_info) TreeInfo {
 	return TreeInfo{uint64(raw.files), uint64(raw.folders), uint64(raw.links), uint64(raw.kept), uint64(raw.copied),
-		uint64(raw.rebuilt), uint64(raw.removed), uint64(raw.read), patchInfo(&raw.patch)}
+		uint64(raw.rebuilt), uint64(raw.removed), uint64(raw.read), patchInfo(patch)}
 }
 
 // Version is the library's version.
@@ -528,11 +528,13 @@ func InspectTree(patch string) (TreeInfo, error) {
 	defer s.free()
 	var info C.weld_tree_info
 	info.size = C.size_t(unsafe.Sizeof(info))
+	var inner C.weld_patch_info
+	inner.size = C.size_t(unsafe.Sizeof(inner))
 	var cerr C.weld_error
-	if err := check(C.weld_inspect_tree(s.of(patch), &info, &cerr), &cerr); err != nil {
+	if err := check(C.weld_inspect_tree(s.of(patch), &info, &inner, &cerr), &cerr); err != nil {
 		return TreeInfo{}, err
 	}
-	return treeInfo(&info), nil
+	return treeInfo(&info, &inner), nil
 }
 
 // VerifyTree also rebuilds what ApplyTree would without writing it when old is not empty.
@@ -545,9 +547,11 @@ func VerifyTree(patch, old string) (TreeInfo, error) {
 	}
 	var info C.weld_tree_info
 	info.size = C.size_t(unsafe.Sizeof(info))
+	var inner C.weld_patch_info
+	inner.size = C.size_t(unsafe.Sizeof(inner))
 	var cerr C.weld_error
-	if err := check(C.weld_verify_tree(s.of(patch), oldPath, nil, &info, &cerr), &cerr); err != nil {
+	if err := check(C.weld_verify_tree(s.of(patch), oldPath, nil, &info, &inner, &cerr), &cerr); err != nil {
 		return TreeInfo{}, err
 	}
-	return treeInfo(&info), nil
+	return treeInfo(&info, &inner), nil
 }
