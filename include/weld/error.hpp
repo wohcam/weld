@@ -20,6 +20,7 @@ WELD_EXPORT enum class ErrorCode : std::uint8_t {
 	kLimits = 3,
 	kOldMismatch = 4,
 	kNewMismatch = 5,
+	// A read or write failed: of a file, or of a callable, which a callable that throws counts as.
 	kIo = 6,
 	kExists = 7,
 	kCancelled = 8,
@@ -27,7 +28,7 @@ WELD_EXPORT enum class ErrorCode : std::uint8_t {
 	kInvalidArgument = 10,
 	// weld_set_allocator while calls run or memory weld allocated is held.
 	kBusy = 11,
-	// An exception that weld did not expect, such as one a callback threw.
+	// An exception inside weld that is neither out of memory nor an I/O error.
 	kInternal = 12,
 };
 

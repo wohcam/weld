@@ -1,6 +1,8 @@
-/* The C interface to weld. Every function but weld_set_allocator is safe to call from any thread at once with
-   distinct arguments. A call that fails returns one of the WELD_ERROR_ codes and, given an error, fills it in. Paths
-   are UTF-8.
+/* The C interface to weld. Calls may run on several threads at once, weld_set_allocator aside. They may share what
+   they only read, such as input buffers, paths, options and a weld_cancel; outputs, results, errors and callback
+   contexts are each call's own. A call that fails returns one of the WELD_ERROR_ codes and, given an error, fills it
+   in. Paths are UTF-8, and a null result pointer asks for no result. Callbacks run on weld's threads, the calling
+   one among them, never after the call returns, and must return normally, without throwing, unwinding or jumping out.
 
    Options and results are structs that start with their own size, so that a caller built against an older or a
    newer header keeps working. Zero an options struct, or init it, before setting its fields: every option field
@@ -13,8 +15,9 @@
    past them, and stores their size in size, and on failure it leaves the struct alone.
 
    A 1.x release may add error codes, phases, profiles, codecs, executable formats and instruction sets, and fields at
-   the end of the structs, so a caller accepts values it does not know and sets fields by name. The text of a
-   weld_error's detail is for people and may change. */
+   the end of the structs that start with their size, so a caller accepts values it does not know and sets fields by
+   name. weld_error and weld_progress, which have no size, stay as they are. The text of a weld_error's detail is for
+   people and may change. */
 #ifndef WELD_C_H
 #define WELD_C_H
 
@@ -101,7 +104,7 @@ typedef struct weld_error {
 	uint32_t system_error;
 	/* Bytes of the patch read when the error was found; 0 when the patch is not involved. */
 	uint64_t offset;
-	/* Zero. */
+	/* 0; a 1.x release may give them meanings, with 0 for none. */
 	uint64_t reserved[4];
 	/* What went wrong, for people, in UTF-8: cut to fit at a character's start and always ended by a zero byte. */
 	char detail[512];
@@ -113,14 +116,16 @@ typedef struct weld_progress {
 	uint64_t total;
 } weld_progress;
 
-/* Called from weld's threads, never twice at once for one call. Returns 0 to go on, or anything else to stop the
-   call, which then fails with WELD_ERROR_CANCELLED. */
+/* Never called twice at once for one call. Returns 0 to go on, or anything else to ask the call to stop, which it
+   then does as soon as it can, failing with WELD_ERROR_CANCELLED unless it finishes first. A call that returns WELD_OK
+   has done all its work. */
 typedef int (*weld_progress_fn)(void *context, const weld_progress *progress);
 
-/* Receives the patch in order. Returns 0, or anything else when writing failed. */
+/* Receives the patch in order, on the calling thread, once the patch is checked. Returns 0, or anything else when
+   writing failed, which fails the call with WELD_ERROR_IO. */
 typedef int (*weld_write_fn)(void *context, const uint8_t *data, size_t size);
 
-/* Stops the calls whose options name it, from any thread. */
+/* Asks the calls whose options name it to stop, from any thread, as a progress callback's nonzero return does. */
 typedef struct weld_cancel weld_cancel;
 
 /* Where the shared library takes its heap memory: allocate returns size bytes aligned to alignment, a power of two, or
@@ -233,11 +238,12 @@ typedef struct weld_tree_info {
 
 WELD_C_API const char *weld_version(void);
 
-/* The library's WELD_VERSION_NUMBER and WELD_FORMAT_VERSION, which may be newer than the header's. */
+/* The library's WELD_VERSION_NUMBER, which may differ from the header's, and WELD_FORMAT_VERSION, which is 1 for
+   every 1.x release. weld_version and weld_error_name return strings that are not to be freed. */
 WELD_C_API int weld_version_number(void);
 WELD_C_API int weld_format_version(void);
 
-/* A short description of a WELD_ERROR_ code, or of WELD_OK. */
+/* A short description of a WELD_ERROR_ code, of WELD_OK, or "unknown error" for a code the library does not know. */
 WELD_C_API const char *weld_error_name(int code);
 
 /* Sends every allocation the shared library makes from now on, the buffers it returns included, to allocator, or
@@ -270,7 +276,8 @@ WELD_C_API int weld_inspect(const uint8_t *patch, size_t patch_size, weld_patch_
 WELD_C_API int weld_verify(const uint8_t *patch, size_t patch_size, const weld_apply_options *options,
 			   weld_patch_info *info, weld_error *error);
 
-/* Rebuilds the new file into out, which must hold exactly the new size that weld_inspect reports. */
+/* Rebuilds the new file into out, which must hold exactly the new size that weld_inspect reports; after a failure,
+   what out holds is to be discarded. */
 WELD_C_API int weld_apply(const uint8_t *old_data, size_t old_size, const uint8_t *patch, size_t patch_size,
 			  uint8_t *out, size_t out_size, const weld_apply_options *options, weld_error *error);
 

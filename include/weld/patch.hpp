@@ -79,7 +79,8 @@ WELD_EXPORT struct Progress {
 	std::uint64_t total = 0;
 };
 
-// Called from weld's threads, never twice at once for one call. An exception it throws is ignored.
+// Called from weld's threads, the calling one among them, never twice at once for one call nor after it returns. An
+// exception it throws is ignored.
 WELD_EXPORT using ProgressCallback = std::function<void(const Progress &)>;
 
 WELD_EXPORT struct PatchInfo {
@@ -202,9 +203,9 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 WELD_EXPORT [[nodiscard]] std::expected<PatchInfo, Error> verify(std::span<const std::byte> patch,
 								 const ApplyOptions &options = {}) noexcept;
 
-// Writes a patch from old_data to new_data to out, after checking that it applies. Concurrent calls with distinct
-// outputs and callables are safe; callers must not mutate input buffers during the call. Cancellation through
-// options.stop is best-effort and may race normal completion.
+// Writes a patch from old_data to new_data to out, after checking that it applies; out is called on the calling
+// thread, in order. Concurrent calls with distinct outputs and callables are safe; callers must not mutate input
+// buffers during the call. Cancellation through options.stop is best-effort and may race normal completion.
 WELD_EXPORT template<Sink Out>
 [[nodiscard]] std::expected<void, Error> diff(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 					      Out &&out, const DiffOptions &options = {}) noexcept

@@ -68,6 +68,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
 	weld_target_defaults(weld_zstd_bmi2)
 	target_sources(weld PRIVATE $<TARGET_OBJECTS:weld_zstd_bmi2>)
 endif()
+# WELD_VERSION_NUMBER gives the minor and patch numbers two digits each.
+if(PROJECT_VERSION_MINOR GREATER 99 OR PROJECT_VERSION_PATCH GREATER 99)
+	message(FATAL_ERROR "WELD_VERSION_NUMBER cannot hold version ${PROJECT_VERSION}")
+endif()
 configure_file("${PROJECT_SOURCE_DIR}/cmake/version.h.in" "${PROJECT_BINARY_DIR}/include/weld/version.h" @ONLY)
 target_sources(weld PUBLIC FILE_SET HEADERS BASE_DIRS "${PROJECT_SOURCE_DIR}/include" "${PROJECT_BINARY_DIR}/include"
 	FILES
