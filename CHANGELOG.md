@@ -3,7 +3,8 @@
 ## 1.0.0
 
 The first release. Patch format version 1 (`FORMAT.md`) is frozen: later 1.x releases apply every valid version 1
-patch, executable-aware patches of prediction rules 1 included, and may write smaller ones. Weld 1.0 reports
+patch, executable-aware patches of prediction rules 1 included, and may write smaller ones; a later 1.x release may
+add codecs, executable formats or instruction sets, which earlier releases report as unsupported. Weld 1.0 reports
 `kUnsupported` for version 0 patches; apply an old patch with the build that wrote it, or diff its original inputs
 again.
 
@@ -33,7 +34,7 @@ again.
 - The fast profile (`DiffOptions::profile`, `weld diff --fast`) finds copies through a hash index of the old file,
   compresses at level 3, and stores stretches of the new file that look random and match nothing uncompressed: it
   diffs the 80 MB `node.exe` in about 0.3 s on four cores. The max profile (`--max`) codes executables against the
-  old file as predicted until the prediction settles, at level 22; `weld diff --max` also picks LZMA2.
+  old file as predicted until the prediction settles, at level 22, with LZMA2 as its default codec.
 - The patch does not depend on the thread count (`DiffOptions::threads`, `--threads`; every core by default).
 - `DiffOptions::memory_budget` (`--memory`) runs fewer threads and zstd workers to stay within a budget; `diff_file`
   drops the files' pages as it reads them and, for files larger together than the budget, cuts smaller chunks and
@@ -67,7 +68,7 @@ again.
   x86-64 and the first ARM64, else x86-64, slice of a Universal file; .NET metadata and IL in PE images;
   WebAssembly modules; and DEX files. weld carries its own x86 instruction length decoder and its own parsers.
 - The rules rewrite old's reference fields by the address map before the copies read them: relative branches and
-  calls, RIP-relative and GOT-relative operands, ARM64 ADRP pairs, RISC-V AUIPC pairs and ARM literal pools,
+  calls (the 2-byte Thumb and compressed RISC-V ones too), RIP-relative and GOT-relative operands, ARM64 ADRP pairs, RISC-V AUIPC pairs and ARM literal pools,
   relocated, rebased and chained pointers, symbol values, unwind and exception tables, the PE base relocation table,
   the function, type and global indexes and memory addresses of WebAssembly code, the pool indexes and offsets of a
   DEX file, and the tokens, heap offsets and RVAs of .NET metadata and IL.
@@ -102,15 +103,22 @@ again.
 ### Interfaces
 
 - The C++ library `weld::weld` with `#include <weld/weld.hpp>`, and the module `weld::module` with `import weld;`.
-  Every function is `noexcept` and returns `std::expected` with a `weld::Error` (code, patch offset, detail).
+  Every function is `noexcept` and returns `std::expected` with a `weld::Error` (code, the failed system call's code,
+  patch offset, detail), which `weld::error_name` names; an exception inside weld becomes one of those codes. The
+  callbacks for the old file, the patch and the output must return exactly what they report, so a status code passed
+  for a result does not compile.
 - `DiffOptions::progress` and `ApplyOptions::progress` receive `weld::Progress` with the phase and how far it has
   come; a `std::stop_token` stops a call between chunks, streams, files and phases.
-- A C interface, `weld/c.h`, to every call, with caller-owned errors, options and results that carry their own size,
-  progress callbacks that can stop a call and cancel objects for other threads. `weld::c` links it statically;
-  `WELD_BUILD_SHARED` builds `weld::shared`, a shared library that exports the C functions alone and whose
-  `weld_set_allocator` sends all of its heap memory to the caller's allocator.
-- Bindings over the shared library for Python, Rust, C#, Go, Java, Node.js and Swift, each with tests that
-  `WELD_TEST_BINDINGS` runs through ctest.
+- A C interface, `weld/c.h`, to every call: errors the caller owns, written whole on every call; options and results
+  in structs that start with their own size and may grow at the end, where every option field means its default at
+  0 (so the flags on by default are negative in C); progress callbacks that can stop a call; cancel objects for
+  other threads; and `weld/version.h` with the version and the patch format version. `weld::c` links it statically;
+  `WELD_BUILD_SHARED` builds `weld::shared` (`weld-1.dll`, `libweld.so.1`, `libweld.1.dylib`), which exports the C
+  functions alone and, on Windows with the static runtime and on Linux, where it carries its own C++ runtime, can
+  send all of its heap memory to the caller's allocator.
+- Bindings over the shared library for Python, Rust, C#, Go (module `github.com/wohcam/weld/bindings/go`), Java,
+  Node.js and Swift, each with tests that `WELD_TEST_BINDINGS` runs through ctest; CI runs them on Linux, and the
+  Node.js addon on Windows and macOS too.
 - The `weld` tool: `diff`, `apply`, `info`, `verify`, `tree-diff`, `tree-apply`, `tree-verify` and `rollback`.
 
 ### Builds and tests
