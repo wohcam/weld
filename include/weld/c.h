@@ -16,8 +16,9 @@
 
    A 1.x release may add error codes, phases, profiles, codecs, executable formats and instruction sets, and fields at
    the end of the structs that start with their size, so a caller accepts values it does not know and sets fields by
-   name. weld_error and weld_progress, which have no size, stay as they are. The text of a weld_error's detail is for
-   people and may change. */
+   name. weld_error and weld_progress, which have no size, stay as they are. A patch that uses a codec, executable
+   format or instruction set a later release added is WELD_ERROR_UNSUPPORTED to an earlier one. The text of a
+   weld_error's detail is for people and may change. */
 #ifndef WELD_C_H
 #define WELD_C_H
 
