@@ -70,6 +70,10 @@ int main(void)
 	allocator.deallocate = deallocate;
 	allocator.context = &count;
 	status = weld_set_allocator(&allocator);
+	if (status == WELD_ERROR_UNSUPPORTED) {
+		printf("this build of weld keeps to its C++ runtime's heap\n");
+		return 0;
+	}
 	if (status != WELD_OK) {
 		fprintf(stderr, "weld_set_allocator: %s\n", weld_error_name(status));
 		return 1;

@@ -388,13 +388,24 @@ constinit weld_allocator chosen{};                  // NOLINT(cppcoreguidelines-
 constinit std::atomic<bool> custom{false};          // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 constinit std::atomic<std::uint64_t> blocks_out{0}; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
+// What plain operator new must align to, which the C heap gives too.
+constexpr std::size_t kPlain = __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+
+// The allocator sees every allocation only where the library carries its own C++ runtime, whose allocations then go
+// through this operator new: the static runtime on Windows, and the libstdc++ linked in on Linux.
+#if (defined(_WIN32) && !defined(_DLL)) || (defined(__linux__) && !defined(__ANDROID__))
+constexpr bool kRuntimeLinkedIn = true;
+#else
+constexpr bool kRuntimeLinkedIn = false;
+#endif
+
 void *take(std::size_t size, std::size_t alignment) noexcept
 {
 	size = std::max<std::size_t>(size, 1);
 	void *block = nullptr;
 	if (custom.load(std::memory_order_acquire)) {
 		block = chosen.allocate(chosen.context, size, alignment);
-	} else if (alignment <= alignof(std::max_align_t)) {
+	} else if (alignment <= kPlain) {
 		block = std::malloc(size); // NOLINT(cppcoreguidelines-no-malloc): operator new itself.
 	} else {
 #ifdef _WIN32
@@ -418,7 +429,7 @@ void give_back(void *block, [[maybe_unused]] std::size_t alignment) noexcept
 	if (custom.load(std::memory_order_acquire)) {
 		chosen.deallocate(chosen.context, block);
 #ifdef _WIN32
-	} else if (alignment > alignof(std::max_align_t)) {
+	} else if (alignment > kPlain) {
 		_aligned_free(block);
 #endif
 	} else {
@@ -434,8 +445,6 @@ void *take_or_throw(std::size_t size, std::size_t alignment)
 	}
 	return block;
 }
-
-constexpr std::size_t kPlain = alignof(std::max_align_t);
 
 } // namespace
 
@@ -557,16 +566,21 @@ WELD_C_API const char *weld_error_name(int code)
 WELD_C_API int weld_set_allocator(const weld_allocator *allocator)
 {
 #ifdef WELD_C_EXPORTS
+	if constexpr (!kRuntimeLinkedIn) {
+		return WELD_ERROR_UNSUPPORTED;
+	}
 	weld_allocator read{};
 	if (const int status = read_options(allocator, read, nullptr); status != WELD_OK) {
 		return status;
 	}
+	if (allocator != nullptr && (read.allocate == nullptr || read.deallocate == nullptr)) {
+		return WELD_ERROR_INVALID_ARGUMENT;
+	}
 	if (blocks_out.load(std::memory_order_acquire) != 0) {
 		return WELD_ERROR_BUSY;
 	}
-	const bool given = read.allocate != nullptr && read.deallocate != nullptr;
-	chosen = given ? read : weld_allocator{};
-	custom.store(given, std::memory_order_release);
+	chosen = read;
+	custom.store(allocator != nullptr, std::memory_order_release);
 	return WELD_OK;
 #else
 	(void)allocator;

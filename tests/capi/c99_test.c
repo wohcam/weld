@@ -49,6 +49,7 @@ static int stop_at_once(void *context, const weld_progress *progress)
 typedef struct counted {
 	long long live;
 	unsigned long long calls;
+	size_t least_alignment;
 } counted;
 
 static void *counted_allocate(void *context, size_t size, size_t alignment)
@@ -65,6 +66,9 @@ static void *counted_allocate(void *context, size_t size, size_t alignment)
 	memcpy(block - 2 * sizeof(void *), &size, sizeof size);
 	c->live += (long long)size;
 	++c->calls;
+	if (c->least_alignment == 0 || alignment < c->least_alignment) {
+		c->least_alignment = alignment;
+	}
 	return block;
 }
 
@@ -181,17 +185,20 @@ int main(void)
 	patch = NULL;
 
 	{
-		counted counts = {0, 0};
+		counted counts = {0, 0, 0};
 		weld_allocator allocator;
 		memset(&allocator, 0, sizeof allocator);
 		allocator.size = sizeof allocator;
 		allocator.allocate = counted_allocate;
 		allocator.deallocate = counted_deallocate;
 		allocator.context = &counts;
-#ifdef WELD_TEST_SHARED
+#if defined(WELD_TEST_SHARED) && ((defined(_WIN32) && !defined(_DLL)) || (defined(__linux__) && !defined(__ANDROID__)))
 		allocator.size = sizeof allocator - 1;
 		CHECK(weld_set_allocator(&allocator) == WELD_ERROR_INVALID_ARGUMENT);
 		allocator.size = sizeof allocator;
+		allocator.deallocate = NULL;
+		CHECK(weld_set_allocator(&allocator) == WELD_ERROR_INVALID_ARGUMENT);
+		allocator.deallocate = counted_deallocate;
 		CHECK(weld_set_allocator(&allocator) == WELD_OK);
 		weld_diff_options_init(&diff_options, sizeof diff_options);
 		diff_options.threads = 1;
@@ -206,6 +213,8 @@ int main(void)
 		weld_free(patch);
 		CHECK(weld_set_allocator(NULL) == WELD_OK);
 		CHECK(counts.calls > 10 && counts.live == 0);
+		/* Plain operator new asks for at least the alignment the C heap gives. */
+		CHECK(counts.least_alignment >= 2 * sizeof(void *));
 #else
 		CHECK(weld_set_allocator(&allocator) == WELD_ERROR_UNSUPPORTED);
 		(void)counts;
