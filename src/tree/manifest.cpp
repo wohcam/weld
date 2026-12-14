@@ -343,8 +343,12 @@ std::expected<Manifest, Error> decode_manifest(std::span<const std::byte> bytes)
 		Reader in(bytes);
 		Manifest manifest;
 		const std::optional<std::uint64_t> flags = in.uleb();
-		if (!flags || (*flags & ~(kTimes | kHoles)) != 0) {
-			return std::unexpected(invalid("the manifest's flags are not known"));
+		if (!flags) {
+			return std::unexpected(invalid("the manifest's flags are malformed"));
+		}
+		if ((*flags & ~(kTimes | kHoles)) != 0) {
+			return std::unexpected(
+				make_error(ErrorCode::kUnsupported, 0, "the manifest's flags are not known"));
 		}
 		manifest.times = (*flags & kTimes) != 0;
 		manifest.holes = (*flags & kHoles) != 0;

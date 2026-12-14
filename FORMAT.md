@@ -92,9 +92,9 @@ streams and then rebuilds its chunks.
 An applier reads `magic`, `version` and `flags` first, and `exe_rules` before the rest of `exe`.
 A different `magic` makes the patch invalid; a `version`, `flags`, `exe_rules` or codec value it
 does not know makes it unsupported, as do an `exe_format` value, a `stream_rules` value (section
-"Transformed patches") and, in a tree patch, a `flags` value other than 128 or a `tree_rules` or
-`manifest_codec` value (section "Tree patches") it does not know. Flags bits together that the table
-above rules out and reserved `manifest_flags` bits make the patch invalid. Either way it stops there.
+"Transformed patches") and, in a tree patch, a `flags` value other than 128, a `tree_rules` or
+`manifest_codec` value or a reserved `manifest_flags` bit (section "Tree patches") it does not know. Flags bits
+together that the table above rules out make the patch invalid. Either way it stops there.
 
 `inspect` and `weld info` report the wire version, old and new sizes and hashes as far as the patch
 states them, the number of chunks, the computed apply memory bound and whether bit 0 is set. For
@@ -366,7 +366,7 @@ path     = shared rest_length rest
 | `manifest_size` | uleb | Bytes of the manifest |
 | `manifest_hash` | 32 bytes | The hash of the manifest, as a file's hash is defined |
 | `inner` | patch | A patch of one file, to the end of the tree patch: from the *old files*, the bytes of the old entries with role 1 one after another in manifest order, to the *new files*, the bytes of the new files of source 1 one after another in manifest order |
-| `manifest_flags` | uleb | Bit 0: new files of a source other than 0 state a `time`; bit 1: they state their `holes`. All other bits are reserved |
+| `manifest_flags` | uleb | Bit 0: new files of a source other than 0 state a `time`; bit 1: they state their `holes`. All other bits are reserved: a reader that does not know one makes the patch unsupported |
 | `old_count`, `new_count` | uleb | Entries of each list; each list is sorted by path, byte by byte, with no path twice |
 | `shared`, `rest_length`, `rest` | uleb, uleb, bytes | The path is the first `shared` bytes of the path before it in the list (none for the first) followed by `rest`. Paths are UTF-8, which an applier does not check, with `/` between components, relative to the tree, at most 4096 bytes and each component at most 255 |
 | `kind` | uleb | 0 a file, 1 a folder, 2 a symbolic link |

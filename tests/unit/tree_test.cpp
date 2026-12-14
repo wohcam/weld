@@ -574,6 +574,24 @@ TEST(TreePaths, ManifestRefusesAttributesNoSystemStated)
 	}
 }
 
+// manifest_flags bits other than 0 and 1 are reserved for later readers, which makes them unsupported here.
+TEST(TreePaths, ManifestFlagsAReaderDoesNotKnowAreUnsupported)
+{
+	weld::detail::Manifest manifest;
+	manifest.times = true;
+	const Bytes bytes = weld::detail::encode_manifest(manifest);
+	ASSERT_EQ(bytes.front(), std::byte{1});
+	ASSERT_TRUE(weld::detail::decode_manifest(bytes));
+	for (const Bytes &flags : {Bytes{std::byte{5}}, Bytes{std::byte{0x81}, std::byte{0x01}}}) {
+		Bytes changed = flags;
+		changed.insert(changed.end(), bytes.begin() + 1, bytes.end());
+		const std::expected<weld::detail::Manifest, weld::Error> decoded =
+			weld::detail::decode_manifest(changed);
+		ASSERT_FALSE(decoded);
+		EXPECT_EQ(decoded.error().code, ErrorCode::kUnsupported);
+	}
+}
+
 TEST(TreePaths, FuzzSeedsDecode)
 {
 	for (const fs::directory_entry &seed : fs::directory_iterator(fs::path(WELD_TEST_EXE_DIR) / "tree_manifest")) {
