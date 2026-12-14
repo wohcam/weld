@@ -11,6 +11,41 @@
 #include <system_error>
 #endif
 
+namespace weld {
+
+std::string_view error_name(ErrorCode code) noexcept
+{
+	switch (code) {
+	case ErrorCode::kInvalidPatch:
+		return "invalid patch";
+	case ErrorCode::kUnsupported:
+		return "unsupported";
+	case ErrorCode::kLimits:
+		return "over the limits";
+	case ErrorCode::kOldMismatch:
+		return "old file mismatch";
+	case ErrorCode::kNewMismatch:
+		return "new file mismatch";
+	case ErrorCode::kIo:
+		return "input or output error";
+	case ErrorCode::kExists:
+		return "already exists";
+	case ErrorCode::kCancelled:
+		return "cancelled";
+	case ErrorCode::kOutOfMemory:
+		return "out of memory";
+	case ErrorCode::kInvalidArgument:
+		return "invalid argument";
+	case ErrorCode::kBusy:
+		return "busy";
+	case ErrorCode::kInternal:
+		return "internal error";
+	}
+	return "unknown error";
+}
+
+} // namespace weld
+
 namespace weld::detail {
 
 Error make_error(ErrorCode code, std::uint64_t offset, std::string_view detail) noexcept

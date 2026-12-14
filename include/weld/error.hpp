@@ -8,6 +8,7 @@ import std;
 #else
 #include <cstdint>
 #include <string>
+#include <string_view>
 #endif
 #endif
 
@@ -40,5 +41,8 @@ WELD_EXPORT struct Error {
 	std::uint64_t offset = 0;
 	std::string detail;
 };
+
+// A short description of the code, as weld_error_name gives in C, or "unknown error" for a value weld does not know.
+WELD_EXPORT [[nodiscard]] std::string_view error_name(ErrorCode code) noexcept;
 
 } // namespace weld

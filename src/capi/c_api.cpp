@@ -16,12 +16,14 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <limits>
 #include <new>
 #include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #ifdef WELD_C_EXPORTS
 #include <atomic>
@@ -488,36 +490,13 @@ WELD_C_API int weld_format_version(void)
 
 WELD_C_API const char *weld_error_name(int code)
 {
-	switch (code) {
-	case WELD_OK:
+	if (code == WELD_OK) {
 		return "success";
-	case WELD_ERROR_INVALID_PATCH:
-		return "invalid patch";
-	case WELD_ERROR_UNSUPPORTED:
-		return "unsupported";
-	case WELD_ERROR_LIMITS:
-		return "over the limits";
-	case WELD_ERROR_OLD_MISMATCH:
-		return "old file mismatch";
-	case WELD_ERROR_NEW_MISMATCH:
-		return "new file mismatch";
-	case WELD_ERROR_IO:
-		return "input or output error";
-	case WELD_ERROR_EXISTS:
-		return "already exists";
-	case WELD_ERROR_CANCELLED:
-		return "cancelled";
-	case WELD_ERROR_OUT_OF_MEMORY:
-		return "out of memory";
-	case WELD_ERROR_INVALID_ARGUMENT:
-		return "invalid argument";
-	case WELD_ERROR_BUSY:
-		return "busy";
-	case WELD_ERROR_INTERNAL:
-		return "internal error";
-	default:
+	}
+	if (code < 0 || std::cmp_greater(code, std::numeric_limits<std::uint8_t>::max())) {
 		return "unknown error";
 	}
+	return weld::error_name(static_cast<weld::ErrorCode>(code)).data();
 }
 
 WELD_C_API int weld_set_allocator(const weld_allocator *allocator)

@@ -255,6 +255,12 @@ TEST(CInterface, ReportsErrors)
 	EXPECT_STREQ(weld_error_name(WELD_ERROR_BUSY), "busy");
 	EXPECT_STREQ(weld_error_name(WELD_ERROR_INTERNAL), "internal error");
 	EXPECT_STREQ(weld_error_name(99), "unknown error");
+	EXPECT_STREQ(weld_error_name(-1), "unknown error");
+	for (int code = WELD_ERROR_INVALID_PATCH; code <= WELD_ERROR_INTERNAL; ++code) {
+		EXPECT_EQ(weld::error_name(static_cast<weld::ErrorCode>(code)), weld_error_name(code));
+	}
+	// NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): a code that weld does not know.
+	EXPECT_EQ(weld::error_name(static_cast<weld::ErrorCode>(99)), "unknown error");
 	// Linked statically, weld uses the program's operator new.
 	EXPECT_EQ(weld_set_allocator(nullptr), WELD_ERROR_UNSUPPORTED);
 }
