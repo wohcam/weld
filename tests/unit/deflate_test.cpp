@@ -628,6 +628,67 @@ TEST(Deflate, IncompleteCodesAreRefusedAsZlibRefusesThem)
 	EXPECT_FALSE(deflate::parse(dynamic_a(2, {0}), 1).has_value());
 }
 
+// A rebuilt stream inflates back to its plaintext: a token fix's match repeats the bytes it copies, and a block fix's
+// dynamic header gives codes that zlib's inflate accepts.
+TEST(Deflate, RebuiltStreamsInflateBackToTheirPlaintext)
+{
+	const Bytes data = weld_test::random_bytes(5000, 51, 12);
+	const std::vector<deflate::Token> zlib = tokens_of(zlib_deflate(data, 1));
+	// The first token from position 100 on whose byte differs from the one before, which a match of distance 1
+	// does not repeat.
+	std::size_t index = 0;
+	for (std::size_t at = 0; index < zlib.size(); ++index) {
+		if (at >= 100 && data[at] != data[at - 1]) {
+			break;
+		}
+		at += std::max<std::size_t>(zlib[index].length, 1);
+	}
+	ASSERT_LT(index, zlib.size());
+	Bytes wrong{std::byte{1}};
+	put_uleb(wrong, 1);
+	put_uleb(wrong, index);
+	put_uleb(wrong, 3);
+	put_uleb(wrong, 0);
+	put_uleb(wrong, 0);
+	wrong.push_back(std::byte{0});
+	put_uleb(wrong, 0);
+	EXPECT_FALSE(deflate::rebuild(data, wrong).has_value());
+
+	// One literal 'a' in the last block, coded with dynamic codes that give 'a' and end-of-block length bits each.
+	const auto header = [](unsigned length) {
+		std::vector<unsigned> numbers{0, 0, 15};
+		constexpr std::array<unsigned, 19> kOrder{16, 17, 18, 0, 8,  7, 9,  6, 10, 5,
+							  11, 4,  12, 3, 13, 2, 14, 1, 15};
+		std::array<unsigned, 19> lengths{};
+		lengths[18] = 1;
+		lengths[0] = 2;
+		lengths[1] = 3;
+		lengths[2] = 3;
+		for (const unsigned symbol : kOrder) {
+			numbers.push_back(lengths.at(symbol));
+		}
+		numbers.insert(numbers.end(), {18, 86, length, 18, 127, 18, 9, length, 0});
+		Bytes r{std::byte{1}};
+		put_uleb(r, 0);
+		put_uleb(r, 1);
+		put_uleb(r, 0);
+		r.push_back(std::byte{3U | (2U << 2U)});
+		put_uleb(r, numbers.size());
+		for (const unsigned n : numbers) {
+			r.push_back(static_cast<std::byte>(n));
+		}
+		r.push_back(std::byte{0});
+		put_uleb(r, 0);
+		return r;
+	};
+	const Bytes a{std::byte{'a'}};
+	const std::optional<Bytes> complete = deflate::rebuild(a, header(1));
+	ASSERT_TRUE(complete.has_value());
+	Bytes back(1);
+	EXPECT_TRUE(complete && deflate::inflate(*complete, back) && back == a);
+	EXPECT_FALSE(deflate::rebuild(a, header(2)).has_value());
+}
+
 // A fixed-code block of literals: one block, the last.
 Bytes fixed_literals(const Bytes &plain)
 {

@@ -254,7 +254,9 @@ numbers in order (HLIT, HDIST, HCLEN, the HCLEN + 4 code length code lengths, th
 for 16, 17 and 18, by the value of its extra bits); 3 stored. The bits after the last block, up to a byte boundary,
 are the low bits of `tail`. A recipe that names no token or block of the stream, a `tail` with a bit set above those
 bits, a recipe with bytes left over after
-its last field, or a stream that does not come out of the recipe, makes the patch invalid. Baselines 1 to 9 also
+its last field, or a stream that does not come out of the recipe, makes the patch invalid. The stream a recipe makes
+inflates back to the plaintext: a token fix whose match does not repeat the bytes it copies, or a dynamic header
+whose codes zlib 1.3.1's inflate refuses (see above), makes the patch invalid too. Baselines 1 to 9 also
 limit what a recipe may make: no block for which deflate tallies more than 65535 tokens, a stored block included, and
 no new stream whose `plain_size` is 2^31 or more; a recipe past either limit makes the patch invalid, and a later
 baseline states its own limits. An applier reads every recipe before it applies the inner patch, and a recipe's first
