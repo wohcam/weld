@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <thread>
 #include <vector>
 
@@ -199,6 +200,17 @@ TEST(CInterface, ZeroedOptionsAreTheDefaultsAndTheirSizesAreChecked)
 	EXPECT_EQ(weld_diff_buffer(data_of(old_data), old_data.size(), data_of(new_data), new_data.size(), &unused,
 				   &unused_size, &reserved, nullptr),
 		  WELD_ERROR_UNSUPPORTED);
+	// Values past the C++ enums' range do not wrap into known ones, and the others are unknown too.
+	for (const auto &[profile, codec] : {std::pair{3, 0}, std::pair{257, 0}, std::pair{-1, 0}, std::pair{0, 5},
+					     std::pair{0, 258}, std::pair{0, -1}}) {
+		auto unknown = zero_sized<weld_diff_options>();
+		unknown.profile = profile;
+		unknown.codec = codec;
+		EXPECT_EQ(weld_diff_buffer(data_of(old_data), old_data.size(), data_of(new_data), new_data.size(),
+					   &unused, &unused_size, &unknown, nullptr),
+			  WELD_ERROR_UNSUPPORTED)
+			<< profile << " " << codec;
+	}
 	expect_options_sizes<weld_diff_options>([&](const weld_diff_options *options) {
 		std::uint8_t *out = nullptr;
 		std::size_t size = 0;

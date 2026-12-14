@@ -32,7 +32,8 @@ WELD_EXPORT enum class Codec : std::uint8_t { kDefault = 0, kZstd = 1, kLzma2 = 
 // How diff searches for what new shares with old. kFast finds copies through a hash index of old instead of a
 // suffix array and codes every file the general way, trading patch size for diff time. kMax goes on coding
 // executables against old as predicted until the prediction settles, trading diff time for patch size; with LZMA2,
-// its default codec, its patches are the smallest. Patches of every profile apply the same way.
+// its default codec, its patches are the smallest. Patches of every profile apply the same way. diff reports a
+// profile or codec it does not know as kUnsupported.
 WELD_EXPORT enum class Profile : std::uint8_t { kBalanced = 0, kFast = 1, kMax = 2 };
 
 // What an executable-aware patch reads old as, and the instruction set of the code it reads.

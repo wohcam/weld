@@ -460,10 +460,10 @@ TEST(RoundTrip, LevelAndWindowOptions)
 		  *weld::diff(old_data, new_data, {.window_log = 23}));
 	// NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): a codec that the library does not know.
 	EXPECT_EQ(weld::diff(old_data, new_data, {.codec = static_cast<weld::Codec>(5)}).error().code,
-		  weld::ErrorCode::kInvalidArgument);
+		  weld::ErrorCode::kUnsupported);
 	// NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): a profile that the library does not know.
 	EXPECT_EQ(weld::diff(old_data, new_data, {.profile = static_cast<weld::Profile>(9)}).error().code,
-		  weld::ErrorCode::kInvalidArgument);
+		  weld::ErrorCode::kUnsupported);
 }
 
 TEST(RoundTrip, TheDefaultCodecIsLzma2ForTheMaxProfileAndZstdForTheOthers)

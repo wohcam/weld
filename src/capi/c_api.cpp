@@ -120,17 +120,21 @@ constexpr std::size_t kLeastSize<weld_patch_info> =
 	offsetof(weld_patch_info, compressed_streams) + sizeof(std::uint64_t);
 template<> constexpr std::size_t kLeastSize<weld_tree_info> = offsetof(weld_tree_info, read) + sizeof(std::uint64_t);
 
-bool reserved_zero(const weld_diff_options &options) noexcept
+// Whether the reserved fields are zero, and the profile and codec fit the C++ enums, which turn away the values they
+// do not know as unsupported.
+bool known_values(const weld_diff_options &options) noexcept
+{
+	constexpr int kMost = std::numeric_limits<std::uint8_t>::max();
+	return options.reserved == 0 && options.profile >= 0 && options.profile <= kMost && options.codec >= 0 &&
+	       options.codec <= kMost;
+}
+
+bool known_values(const weld_in_place_options &options) noexcept
 {
 	return options.reserved == 0;
 }
 
-bool reserved_zero(const weld_in_place_options &options) noexcept
-{
-	return options.reserved == 0;
-}
-
-template<class T> bool reserved_zero(const T & /*options*/) noexcept
+template<class T> bool known_values(const T & /*options*/) noexcept
 {
 	return true;
 }
@@ -187,9 +191,9 @@ template<class T> int read_options(const T *in, T &out, weld_error *error) noexc
 	const std::span<const std::byte> bytes(reinterpret_cast<const std::byte *>(in), in->size);
 	std::memcpy(static_cast<void *>(&out), in, known);
 	if (std::ranges::any_of(bytes.subspan(known), [](std::byte b) { return b != std::byte{0}; }) ||
-	    !reserved_zero(out)) {
+	    !known_values(out)) {
 		return fail(error, WELD_ERROR_UNSUPPORTED, 0,
-			    "an options struct sets a field this library does not know");
+			    "an options struct holds a field or value this library does not know");
 	}
 	return WELD_OK;
 }

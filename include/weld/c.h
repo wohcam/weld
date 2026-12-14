@@ -53,7 +53,8 @@ enum {
 	WELD_ERROR_INTERNAL = 12
 };
 
-/* As weld::Profile. */
+/* As weld::Profile; WELD_PROFILE_MAX is the profile of the smallest patches, not a bound. A profile or codec that the
+   library does not know is WELD_ERROR_UNSUPPORTED. */
 enum { WELD_PROFILE_BALANCED = 0, WELD_PROFILE_FAST = 1, WELD_PROFILE_MAX = 2 };
 
 /* As weld::Codec: the default is LZMA2 for the max profile and zstd for the others. */

@@ -215,7 +215,7 @@ std::expected<void, Error> validate_options(const DiffOptions &options) noexcept
 {
 	if (options.profile != Profile::kFast && options.profile != Profile::kBalanced &&
 	    options.profile != Profile::kMax) {
-		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the profile is unknown"));
+		return std::unexpected(make_error(ErrorCode::kUnsupported, 0, "the profile is one weld does not know"));
 	}
 	if (options.level < 1 || options.level > ZSTD_maxCLevel()) {
 		return std::unexpected(
@@ -225,7 +225,7 @@ std::expected<void, Error> validate_options(const DiffOptions &options) noexcept
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the window log is out of range"));
 	}
 	if (options.codec == Codec::kDefault || std::to_underlying(options.codec) > std::to_underlying(Codec::kRaw)) {
-		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the codec is unknown"));
+		return std::unexpected(make_error(ErrorCode::kUnsupported, 0, "the codec is one weld does not know"));
 	}
 	if (options.threads < 0) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the thread count is negative"));
