@@ -1,5 +1,7 @@
-/* Counts every malloc of the process while the shared library diffs, applies and verifies with an allocator of
-   mapped pages set: it must make none. The program's own malloc family forwards to glibc's. */
+/* Counts every malloc of the process while the shared library diffs, applies and verifies buffers with an allocator
+   of mapped pages set: it must make none. The file, in-place and tree calls also reach the C library's own heap (to
+   open folders, for one), so for them it checks that every block the allocator hands out comes back to it. The
+   program's own malloc family forwards to glibc's. */
 #define _GNU_SOURCE
 #include <weld/c.h>
 
@@ -11,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 #ifdef __GLIBC__
 extern void *__libc_malloc(size_t size);
@@ -103,9 +106,65 @@ static void map_deallocate(void *context, void *pointer)
 	atomic_fetch_sub(&live, 1);
 }
 
+static int write_file(const char *path, const uint8_t *data, size_t size)
+{
+	FILE *file = fopen(path, "wb");
+	int ok = file != NULL && fwrite(data, 1, size, file) == size;
+	if (file != NULL && fclose(file) != 0) {
+		ok = 0;
+	}
+	return ok;
+}
+
+static int holds(const char *path, const uint8_t *data, size_t size)
+{
+	FILE *file = fopen(path, "rb");
+	int ok = file != NULL;
+	size_t at = 0;
+	uint8_t chunk[4096];
+	while (ok) {
+		const size_t got = fread(chunk, 1, sizeof chunk, file);
+		if (got == 0) {
+			break;
+		}
+		ok = at + got <= size && memcmp(chunk, data + at, got) == 0;
+		at += got;
+	}
+	if (file != NULL) {
+		fclose(file);
+	}
+	return ok && at == size;
+}
+
+static void start_count(void)
+{
+	atomic_store(&heap_calls, 0);
+	atomic_store(&counting, 1);
+}
+
+/* Ends the count that start_count began before the call, and says whether the call failed or left a block of the
+   allocator out. */
+static int end_count(const char *what, int status, const weld_error *error)
+{
+	atomic_store(&counting, 0);
+	printf("%s: %lu calls of the malloc family\n", what, atomic_load(&heap_calls));
+	if (status != WELD_OK) {
+		fprintf(stderr, "%s failed: %s\n", what, error->detail);
+		return 1;
+	}
+	if (atomic_load(&live) != 0) {
+		fprintf(stderr, "%s left %lld blocks out\n", what, (long long)atomic_load(&live));
+		return 1;
+	}
+	return 0;
+}
+
 int main(void)
 {
 	enum { kSize = 1 << 20 };
+	char folder[] = "/tmp/weld-heap-XXXXXX";
+	char path[9][64];
+	char command[64];
 	uint8_t *old_data = (uint8_t *)malloc(kSize);
 	uint8_t *new_data = (uint8_t *)malloc(kSize);
 	uint8_t *rebuilt = (uint8_t *)malloc(kSize);
@@ -165,6 +224,66 @@ int main(void)
 		if (threads == 1 && calls != 0) {
 			failed = 1;
 		}
+	}
+	if (mkdtemp(folder) == NULL) {
+		return 2;
+	}
+	{
+		static const char *const names[9] = {"old",      "new",      "patch", "rebuilt",  "file",
+						     "old-tree", "new-tree", "work",  "tree.weld"};
+		for (i = 0; i < 9; ++i) {
+			snprintf(path[i], sizeof path[i], "%s/%s", folder, names[i]);
+		}
+	}
+	if (!write_file(path[0], old_data, kSize) || !write_file(path[1], new_data, kSize) ||
+	    !write_file(path[4], old_data, kSize) || mkdir(path[5], 0700) != 0 || mkdir(path[6], 0700) != 0 ||
+	    mkdir(path[7], 0700) != 0) {
+		return 2;
+	}
+	{
+		char a[96];
+		char b[96];
+		char c[96];
+		snprintf(a, sizeof a, "%s/a.bin", path[5]);
+		snprintf(b, sizeof b, "%s/a.bin", path[6]);
+		snprintf(c, sizeof c, "%s/a.bin", path[7]);
+		if (!write_file(a, old_data, kSize) || !write_file(b, new_data, kSize) ||
+		    !write_file(c, old_data, kSize)) {
+			return 2;
+		}
+		snprintf(b, sizeof b, "%s/b.bin", path[6]);
+		if (!write_file(b, old_data, kSize)) {
+			return 2;
+		}
+		start_count();
+		failed |= end_count("diff_file", weld_diff_file(path[0], path[1], path[2], NULL, NULL, &error), &error);
+		start_count();
+		failed |= end_count("verify_file", weld_verify_file(path[2], path[0], NULL, NULL, &error), &error);
+		start_count();
+		failed |=
+			end_count("apply_file", weld_apply_file(path[0], path[2], path[3], NULL, NULL, &error), &error);
+		start_count();
+		failed |=
+			end_count("apply_in_place", weld_apply_in_place(path[4], path[2], NULL, NULL, &error), &error);
+		start_count();
+		failed |= end_count("diff_tree", weld_diff_tree(path[5], path[6], path[8], NULL, NULL, &error), &error);
+		start_count();
+		failed |= end_count("inspect_tree", weld_inspect_tree(path[8], NULL, NULL, &error), &error);
+		start_count();
+		failed |=
+			end_count("verify_tree", weld_verify_tree(path[8], path[7], NULL, NULL, NULL, &error), &error);
+		start_count();
+		failed |= end_count("apply_tree", weld_apply_tree(path[7], path[8], NULL, NULL, &error), &error);
+		snprintf(b, sizeof b, "%s/b.bin", path[7]);
+		if (!holds(path[3], new_data, kSize) || !holds(path[4], new_data, kSize) ||
+		    !holds(c, new_data, kSize) || !holds(b, old_data, kSize)) {
+			fprintf(stderr, "a rebuilt file differs\n");
+			failed = 1;
+		}
+	}
+	snprintf(command, sizeof command, "rm -rf '%s'", folder);
+	if (system(command) != 0) {
+		failed = 1;
 	}
 	if (atomic_load(&live) != 0 || weld_set_allocator(NULL) != WELD_OK) {
 		fprintf(stderr, "%lld blocks are still out\n", (long long)atomic_load(&live));

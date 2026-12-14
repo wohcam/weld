@@ -229,9 +229,9 @@ WELD_C_API int weld_format_version(void);
 WELD_C_API const char *weld_error_name(int code);
 
 /* Sends every allocation the shared library makes from now on, the buffers it returns included, to allocator, or
-   back to the C heap for null. Call it while no weld call runs and nothing weld allocated is held, or it returns
-   WELD_ERROR_BUSY. A program that links weld statically keeps its own operator new, and gets
-   WELD_ERROR_UNSUPPORTED. */
+   back to the C heap for null. The C library's own functions that weld calls, such as those that read a folder, keep
+   to the C heap. Call it while no weld call runs and nothing weld allocated is held, or it returns WELD_ERROR_BUSY. A
+   program that links weld statically keeps its own operator new, and gets WELD_ERROR_UNSUPPORTED. */
 WELD_C_API int weld_set_allocator(const weld_allocator *allocator);
 
 /* Zero the size bytes at options and store size in its first field; pass sizeof the struct. */
