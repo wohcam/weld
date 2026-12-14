@@ -1,4 +1,5 @@
 #include "core/file_system.hpp"
+#include "format/codecs.hpp"
 #include "tree/manifest.hpp"
 #include "tree/tree.hpp"
 #include "test_data.hpp"
@@ -6,6 +7,8 @@
 #include <weld/weld.hpp>
 
 #include <gtest/gtest.h>
+
+#include <zstd.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -624,6 +627,26 @@ TEST(TreePaths, ManifestAllocationsStayWithinTheLimit)
 	ASSERT_FALSE(refused);
 	EXPECT_EQ(refused.error().code, ErrorCode::kLimits);
 	EXPECT_TRUE(weld::detail::decode_manifest(bytes, entries + paths));
+}
+
+// A manifest's zstd frame may state any window up to 2^31 bytes, the most libzstd decodes, whatever the manifest's
+// size; one of 2^32 is refused.
+TEST(TreePaths, ManifestFramesStateAWindowOfAtMostTwoGiB)
+{
+	const Bytes manifest = weld_test::random_bytes(5000, 31, 16);
+	ZSTD_CCtx *context = ZSTD_createCCtx();
+	ZSTD_CCtx_setParameter(context, ZSTD_c_contentSizeFlag, 0);
+	Bytes frame(ZSTD_compressBound(manifest.size()));
+	frame.resize(ZSTD_compress2(context, frame.data(), frame.size(), manifest.data(), manifest.size()));
+	ZSTD_freeCCtx(context);
+	ASSERT_FALSE(ZSTD_isError(frame.size()));
+	ASSERT_EQ(std::to_integer<unsigned>(frame[4]) & 0x20U, 0U);
+	Bytes out(manifest.size());
+	for (const unsigned window_log : {31U, 32U}) {
+		frame[5] = static_cast<std::byte>((window_log - 10) << 3U);
+		const std::size_t made = weld::detail::zstd_decompress(out, frame);
+		EXPECT_EQ(ZSTD_isError(made) == 0 && out == manifest, window_log <= 31) << window_log;
+	}
 }
 
 TEST(TreePaths, FuzzSeedsDecode)

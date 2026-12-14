@@ -1,4 +1,5 @@
 #include <lz4frame.h>
+#include <zstd.h>
 
 #include "format/encoder.hpp"
 #include "format/format.hpp"
@@ -243,8 +244,9 @@ std::size_t frame_at(const Bytes &patch, std::size_t f)
 	return at;
 }
 
-// The patch with frame f replaced by a frame of the codec, which the header then states.
-Bytes with_frame(const Bytes &patch, std::size_t f, weld::Codec codec, const Bytes &frame)
+// The patch with frame f replaced by a frame of the codec, which the header then states, with a window of
+// 2^window_log bytes when that is given.
+Bytes with_frame(const Bytes &patch, std::size_t f, weld::Codec codec, const Bytes &frame, std::uint64_t window_log = 0)
 {
 	Index index = index_of(patch);
 	const std::size_t at = frame_at(patch, f);
@@ -253,6 +255,7 @@ Bytes with_frame(const Bytes &patch, std::size_t f, weld::Codec codec, const Byt
 	target = {.codec = codec, .size = frame.size()};
 	weld::detail::Header header = header_of(patch);
 	header.flags |= weld::detail::codec_flag(codec);
+	header.window_log = window_log != 0 ? window_log : header.window_log;
 	Bytes result = weld::detail::encode_header(header);
 	weld::detail::encode_index(index.groups, index.chunks, header.chunk_hashes(), result);
 	result.insert(result.end(), patch.begin() + static_cast<std::ptrdiff_t>(index.end),
@@ -406,6 +409,94 @@ TEST(ApplyCodecs, Lz4FramesOf64KiBBlocks)
 		EXPECT_EQ(apply_error(pair.old_data, patch),
 			  block == LZ4F_max64KB ? std::nullopt : std::optional(ErrorCode::kInvalidPatch));
 	}
+}
+
+// What a compressed frame may hold where the documents FORMAT.md cites leave it open is what the libraries weld links
+// accept: a zstd frame with a dictionary ID, a wrong checksum or a wrong content size is refused; an LZ4 frame's
+// dictionary ID is ignored, while a wrong checksum or content size, or a skippable frame, is refused; an LZMA2 stream
+// whose first chunk does not reset the dictionary is refused.
+TEST(ApplyCodecs, FramesHoldWhatTheLinkedLibrariesRead)
+{
+	const Pair pair = codec_pair(weld::Codec::kRaw, 6);
+	const std::size_t f = weld::detail::kLiterals;
+	const std::size_t at = frame_at(pair.patch, f);
+	const Bytes content(pair.patch.begin() + static_cast<std::ptrdiff_t>(at),
+			    pair.patch.begin() + static_cast<std::ptrdiff_t>(at) +
+				    static_cast<std::ptrdiff_t>(index_of(pair.patch).groups[0].frames[f].size));
+	ASSERT_GT(content.size(), 100U);
+	const auto error = [&](weld::Codec codec, const Bytes &frame) {
+		return apply_error(pair.old_data, with_frame(pair.patch, f, codec, frame, 20));
+	};
+
+	ZSTD_CCtx *context = ZSTD_createCCtx();
+	ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, 1);
+	ZSTD_CCtx_setParameter(context, ZSTD_c_contentSizeFlag, 1);
+	Bytes zstd(ZSTD_compressBound(content.size()));
+	zstd.resize(ZSTD_compress2(context, zstd.data(), zstd.size(), content.data(), content.size()));
+	ZSTD_freeCCtx(context);
+	ASSERT_FALSE(ZSTD_isError(zstd.size()));
+	zstd.erase(zstd.begin(), zstd.begin() + 4);
+	EXPECT_EQ(error(weld::Codec::kZstd, zstd), std::nullopt);
+	const auto descriptor = std::to_integer<unsigned>(zstd[0]);
+	ASSERT_EQ(descriptor & 3U, 0U);
+	const std::size_t after_window = (descriptor & 0x20U) != 0 ? 1 : 2;
+	Bytes with_dictionary = zstd;
+	with_dictionary[0] |= std::byte{1};
+	with_dictionary.insert(with_dictionary.begin() + static_cast<std::ptrdiff_t>(after_window), std::byte{7});
+	EXPECT_EQ(error(weld::Codec::kZstd, with_dictionary), ErrorCode::kInvalidPatch);
+	Bytes wrong_checksum = zstd;
+	wrong_checksum.back() ^= std::byte{1};
+	EXPECT_EQ(error(weld::Codec::kZstd, wrong_checksum), ErrorCode::kInvalidPatch);
+	Bytes wrong_size = zstd;
+	ASSERT_NE(descriptor >> 6U, 0U);
+	wrong_size[after_window] = static_cast<std::byte>(std::to_integer<unsigned>(wrong_size[after_window]) ^ 1U);
+	EXPECT_EQ(error(weld::Codec::kZstd, wrong_size), ErrorCode::kInvalidPatch);
+
+	const auto lz4 = [&](unsigned dictionary, bool checksum, std::uint64_t stated) {
+		LZ4F_preferences_t preferences{};
+		preferences.frameInfo.blockSizeID = LZ4F_max64KB;
+		preferences.frameInfo.dictID = dictionary;
+		preferences.frameInfo.contentSize = stated;
+		preferences.frameInfo.contentChecksumFlag = checksum ? LZ4F_contentChecksumEnabled
+								     : LZ4F_noContentChecksum;
+		LZ4F_cctx *cctx = nullptr;
+		LZ4F_createCompressionContext(&cctx, LZ4F_VERSION);
+		Bytes frame(LZ4F_compressFrameBound(content.size(), &preferences) + 64);
+		std::size_t used = LZ4F_compressBegin(cctx, frame.data(), frame.size(), &preferences);
+		used += LZ4F_compressUpdate(cctx, frame.data() + used, frame.size() - used, content.data(),
+					    content.size(), nullptr);
+		const std::size_t end = LZ4F_compressEnd(cctx, frame.data() + used, frame.size() - used, nullptr);
+		LZ4F_freeCompressionContext(cctx);
+		if (LZ4F_isError(end) != 0) {
+			// LZ4 will not end a frame whose stated size is wrong; its end mark ends it here.
+			frame.resize(used);
+			frame.insert(frame.end(), 4, std::byte{0});
+		} else {
+			frame.resize(used + end);
+		}
+		return frame;
+	};
+	EXPECT_EQ(error(weld::Codec::kLz4, lz4(0, true, 0)), std::nullopt);
+	EXPECT_EQ(error(weld::Codec::kLz4, lz4(7, true, 0)), std::nullopt);
+	Bytes lz4_checksum = lz4(0, true, 0);
+	lz4_checksum.back() ^= std::byte{1};
+	EXPECT_EQ(error(weld::Codec::kLz4, lz4_checksum), ErrorCode::kInvalidPatch);
+	EXPECT_EQ(error(weld::Codec::kLz4, lz4(0, false, content.size())), std::nullopt);
+	EXPECT_EQ(error(weld::Codec::kLz4, lz4(0, false, content.size() + 1)), ErrorCode::kInvalidPatch);
+	Bytes skippable{std::byte{0x50}, std::byte{0x2A}, std::byte{0x4D}, std::byte{0x18},
+			std::byte{0},    std::byte{0},    std::byte{0},    std::byte{0}};
+	const Bytes plain = lz4(0, true, 0);
+	skippable.insert(skippable.end(), plain.begin(), plain.end());
+	EXPECT_EQ(error(weld::Codec::kLz4, skippable), ErrorCode::kInvalidPatch);
+
+	const Pair lzma2 = codec_pair(weld::Codec::kLzma2, 6);
+	const std::size_t lzma2_at = frame_at(lzma2.patch, f);
+	ASSERT_EQ(index_of(lzma2.patch).groups[0].frames[f].codec, weld::Codec::kLzma2);
+	const auto control = std::to_integer<unsigned>(lzma2.patch[lzma2_at]);
+	ASSERT_TRUE(control == 1 || control >= 0xE0) << control;
+	Bytes no_reset = lzma2.patch;
+	no_reset[lzma2_at] = control == 1 ? std::byte{2} : static_cast<std::byte>(control - 0x20);
+	EXPECT_EQ(apply_error(lzma2.old_data, no_reset), ErrorCode::kInvalidPatch);
 }
 
 // A patch of a few small chunks, in groups of about group_content bytes of sections.

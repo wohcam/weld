@@ -105,12 +105,15 @@ frames and checks the reconstructed bytes.
 A frame of codec 0 is its content, `frame_size` bytes. A frame of any other codec is exactly
 `frame_size` bytes, and its content is what it decompresses to. Codec 1 is one zstd frame
 ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)) without its magic number, whose header states a
-window of at most `2^window_log` bytes; skippable frames are not allowed. Codec 2 is one LZMA2
+window of at most `2^window_log` bytes and no dictionary ID; skippable frames are not allowed, and a content size
+or content checksum the frame states must match its content. Codec 2 is one LZMA2
 stream as the xz format's LZMA2 filter defines it ([the .xz file format](https://tukaani.org/xz/xz-file-format.txt)),
 with no container, from its first chunk, which resets the dictionary, to its end marker; it refers no
-further back than the dictionary that `window_log` gives. Codec 3 is one LZ4 frame
+further back than the dictionary that `window_log` gives. The xz document names the filter but not its chunks: they
+are what liblzma 5's raw LZMA2 decoder reads. Codec 3 is one LZ4 frame
 ([the LZ4 frame format](https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md)) with its magic
-number and a maximum block size of 64 KiB.
+number and a maximum block size of 64 KiB, not a skippable frame; a dictionary ID it states is ignored, its blocks
+being decoded with no dictionary, and a content size, content checksum or block checksum it states must match.
 
 ## Frames
 
@@ -371,7 +374,7 @@ path     = shared rest_length rest
 |---|---|---|
 | `flags` | uleb | 128 exactly: bit 7 marks a tree patch, which no patch of one file sets |
 | `tree_rules` | uleb | 1: the manifest and the update are the ones below |
-| `manifest_codec`, `manifest_frame_size` | uleb, uleb | 0: `manifest_frame` is the manifest as it is; 1: exactly one zstd frame of it, with its magic number, without restrictions on its window beyond its size; and the frame's size in bytes |
+| `manifest_codec`, `manifest_frame_size` | uleb, uleb | 0: `manifest_frame` is the manifest as it is; 1: exactly one zstd frame of it, with its magic number, whose header states a window of at most 2^31 bytes and no dictionary ID, and whose content size and checksum, when stated, match; and the frame's size in bytes |
 | `manifest_size` | uleb | Bytes of the manifest |
 | `manifest_hash` | 32 bytes | The hash of the manifest, as a file's hash is defined |
 | `inner` | patch | A patch of one file, to the end of the tree patch: from the *old files*, the bytes of the old entries with role 1 one after another in manifest order, to the *new files*, the bytes of the new files of source 1 one after another in manifest order |
