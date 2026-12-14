@@ -1,5 +1,5 @@
 WarningsAsErrors: "*"
-HeaderFilterRegex: '.*[/\\]weld[^/\\]*[/\\](include|src|tests|tools)[/\\].*'
+HeaderFilterRegex: '.*[/\\](include[/\\]weld|src|tests|tools)[/\\].*'
 Checks: "-*,
   clang-diagnostic-*,
   bugprone-*,

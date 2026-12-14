@@ -174,7 +174,10 @@ struct Header {
 	bool transformed() const noexcept { return (flags & kTransformed) != 0; }
 	std::uint64_t element_count() const noexcept
 	{
-		return !executable_aware() ? 0 : exe.listed != nullptr ? exe.listed->size() : 1;
+		if (!executable_aware()) {
+			return 0;
+		}
+		return exe.listed != nullptr ? exe.listed->size() : 1;
 	}
 	// Whether the index states each chunk's hash.
 	bool chunk_hashes() const noexcept { return (flags & kCompactHashes) == 0 && chunk_count() > 1; }

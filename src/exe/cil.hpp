@@ -8,7 +8,9 @@
 import std;
 #else
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 #endif
 
 // .NET metadata (ECMA-335 partition II) and CIL: the columns of each metadata table, the coded index families, and
@@ -47,7 +49,7 @@ struct ColumnSpec {
 	std::uint8_t of = 0;
 };
 
-enum Family : std::uint8_t {
+enum class Family : std::uint8_t {
 	kTypeDefOrRef,
 	kHasConstant,
 	kHasCustomAttribute,
@@ -61,8 +63,9 @@ enum Family : std::uint8_t {
 	kCustomAttributeType,
 	kResolutionScope,
 	kTypeOrMethodDef,
-	kFamilies,
 };
+using enum Family;
+inline constexpr std::size_t kFamilies = std::to_underlying(kTypeOrMethodDef) + 1;
 
 // The tables of each family by tag, 0xFF for a tag no table has.
 struct FamilySpec {
@@ -95,69 +98,69 @@ struct TableSpec {
 	std::uint8_t count = 0;
 };
 
-constexpr ColumnSpec f1{.column = Column::kFixed1};
-constexpr ColumnSpec f2{.column = Column::kFixed2};
-constexpr ColumnSpec f4{.column = Column::kFixed4};
-constexpr ColumnSpec rva{.column = Column::kRva};
-constexpr ColumnSpec str{.column = Column::kString};
-constexpr ColumnSpec guid{.column = Column::kGuid};
-constexpr ColumnSpec blob{.column = Column::kBlob};
+constexpr ColumnSpec kF1{.column = Column::kFixed1};
+constexpr ColumnSpec kF2{.column = Column::kFixed2};
+constexpr ColumnSpec kF4{.column = Column::kFixed4};
+constexpr ColumnSpec kRva{.column = Column::kRva};
+constexpr ColumnSpec kStr{.column = Column::kString};
+constexpr ColumnSpec kGuid{.column = Column::kGuid};
+constexpr ColumnSpec kBlob{.column = Column::kBlob};
 constexpr ColumnSpec table(std::uint8_t t) noexcept
 {
 	return {.column = Column::kTable, .of = t};
 }
 constexpr ColumnSpec coded(Family f) noexcept
 {
-	return {.column = Column::kCoded, .of = f};
+	return {.column = Column::kCoded, .of = std::to_underlying(f)};
 }
 
 // The columns of tables 0x00 to 0x2C.
 inline constexpr std::array<TableSpec, kTables> kTableSpecs = {{
-	{{f2, str, guid, guid, guid}, 5},                                     // Module
-	{{coded(kResolutionScope), str, str}, 3},                             // TypeRef
-	{{f4, str, str, coded(kTypeDefOrRef), table(0x04), table(0x06)}, 6},  // TypeDef
-	{{table(0x04)}, 1},                                                   // FieldPtr
-	{{f2, str, blob}, 3},                                                 // Field
-	{{table(0x06)}, 1},                                                   // MethodPtr
-	{{rva, f2, f2, str, blob, table(0x08)}, 6},                           // MethodDef
-	{{table(0x08)}, 1},                                                   // ParamPtr
-	{{f2, f2, str}, 3},                                                   // Param
-	{{table(0x02), coded(kTypeDefOrRef)}, 2},                             // InterfaceImpl
-	{{coded(kMemberRefParent), str, blob}, 3},                            // MemberRef
-	{{f2, coded(kHasConstant), blob}, 3},                                 // Constant
-	{{coded(kHasCustomAttribute), coded(kCustomAttributeType), blob}, 3}, // CustomAttribute
-	{{coded(kHasFieldMarshal), blob}, 2},                                 // FieldMarshal
-	{{f2, coded(kHasDeclSecurity), blob}, 3},                             // DeclSecurity
-	{{f2, f4, table(0x02)}, 3},                                           // ClassLayout
-	{{f4, table(0x04)}, 2},                                               // FieldLayout
-	{{blob}, 1},                                                          // StandAloneSig
-	{{table(0x02), table(0x14)}, 2},                                      // EventMap
-	{{table(0x14)}, 1},                                                   // EventPtr
-	{{f2, str, coded(kTypeDefOrRef)}, 3},                                 // Event
-	{{table(0x02), table(0x17)}, 2},                                      // PropertyMap
-	{{table(0x17)}, 1},                                                   // PropertyPtr
-	{{f2, str, blob}, 3},                                                 // Property
-	{{f2, table(0x06), coded(kHasSemantics)}, 3},                         // MethodSemantics
-	{{table(0x02), coded(kMethodDefOrRef), coded(kMethodDefOrRef)}, 3},   // MethodImpl
-	{{str}, 1},                                                           // ModuleRef
-	{{blob}, 1},                                                          // TypeSpec
-	{{f2, coded(kMemberForwarded), str, table(0x1A)}, 4},                 // ImplMap
-	{{rva, table(0x04)}, 2},                                              // FieldRVA
-	{{f4, f4}, 2},                                                        // EncLog
-	{{f4}, 1},                                                            // EncMap
-	{{f4, f2, f2, f2, f2, f4, blob, str, str}, 9},                        // Assembly
-	{{f4}, 1},                                                            // AssemblyProcessor
-	{{f4, f4, f4}, 3},                                                    // AssemblyOS
-	{{f2, f2, f2, f2, f4, blob, str, str, blob}, 9},                      // AssemblyRef
-	{{f4, table(0x23)}, 2},                                               // AssemblyRefProcessor
-	{{f4, f4, f4, table(0x23)}, 4},                                       // AssemblyRefOS
-	{{f4, str, blob}, 3},                                                 // File
-	{{f4, f4, str, str, coded(kImplementation)}, 5},                      // ExportedType
-	{{f4, f4, str, coded(kImplementation)}, 4},                           // ManifestResource
-	{{table(0x02), table(0x02)}, 2},                                      // NestedClass
-	{{f2, f2, coded(kTypeOrMethodDef), str}, 4},                          // GenericParam
-	{{coded(kMethodDefOrRef), blob}, 2},                                  // MethodSpec
-	{{table(0x2A), coded(kTypeDefOrRef)}, 2},                             // GenericParamConstraint
+	{{kF2, kStr, kGuid, kGuid, kGuid}, 5},                                  // Module
+	{{coded(kResolutionScope), kStr, kStr}, 3},                             // TypeRef
+	{{kF4, kStr, kStr, coded(kTypeDefOrRef), table(0x04), table(0x06)}, 6}, // TypeDef
+	{{table(0x04)}, 1},                                                     // FieldPtr
+	{{kF2, kStr, kBlob}, 3},                                                // Field
+	{{table(0x06)}, 1},                                                     // MethodPtr
+	{{kRva, kF2, kF2, kStr, kBlob, table(0x08)}, 6},                        // MethodDef
+	{{table(0x08)}, 1},                                                     // ParamPtr
+	{{kF2, kF2, kStr}, 3},                                                  // Param
+	{{table(0x02), coded(kTypeDefOrRef)}, 2},                               // InterfaceImpl
+	{{coded(kMemberRefParent), kStr, kBlob}, 3},                            // MemberRef
+	{{kF2, coded(kHasConstant), kBlob}, 3},                                 // Constant
+	{{coded(kHasCustomAttribute), coded(kCustomAttributeType), kBlob}, 3},  // CustomAttribute
+	{{coded(kHasFieldMarshal), kBlob}, 2},                                  // FieldMarshal
+	{{kF2, coded(kHasDeclSecurity), kBlob}, 3},                             // DeclSecurity
+	{{kF2, kF4, table(0x02)}, 3},                                           // ClassLayout
+	{{kF4, table(0x04)}, 2},                                                // FieldLayout
+	{{kBlob}, 1},                                                           // StandAloneSig
+	{{table(0x02), table(0x14)}, 2},                                        // EventMap
+	{{table(0x14)}, 1},                                                     // EventPtr
+	{{kF2, kStr, coded(kTypeDefOrRef)}, 3},                                 // Event
+	{{table(0x02), table(0x17)}, 2},                                        // PropertyMap
+	{{table(0x17)}, 1},                                                     // PropertyPtr
+	{{kF2, kStr, kBlob}, 3},                                                // Property
+	{{kF2, table(0x06), coded(kHasSemantics)}, 3},                          // MethodSemantics
+	{{table(0x02), coded(kMethodDefOrRef), coded(kMethodDefOrRef)}, 3},     // MethodImpl
+	{{kStr}, 1},                                                            // ModuleRef
+	{{kBlob}, 1},                                                           // TypeSpec
+	{{kF2, coded(kMemberForwarded), kStr, table(0x1A)}, 4},                 // ImplMap
+	{{kRva, table(0x04)}, 2},                                               // FieldRVA
+	{{kF4, kF4}, 2},                                                        // EncLog
+	{{kF4}, 1},                                                             // EncMap
+	{{kF4, kF2, kF2, kF2, kF2, kF4, kBlob, kStr, kStr}, 9},                 // Assembly
+	{{kF4}, 1},                                                             // AssemblyProcessor
+	{{kF4, kF4, kF4}, 3},                                                   // AssemblyOS
+	{{kF2, kF2, kF2, kF2, kF4, kBlob, kStr, kStr, kBlob}, 9},               // AssemblyRef
+	{{kF4, table(0x23)}, 2},                                                // AssemblyRefProcessor
+	{{kF4, kF4, kF4, table(0x23)}, 4},                                      // AssemblyRefOS
+	{{kF4, kStr, kBlob}, 3},                                                // File
+	{{kF4, kF4, kStr, kStr, coded(kImplementation)}, 5},                    // ExportedType
+	{{kF4, kF4, kStr, coded(kImplementation)}, 4},                          // ManifestResource
+	{{table(0x02), table(0x02)}, 2},                                        // NestedClass
+	{{kF2, kF2, coded(kTypeOrMethodDef), kStr}, 4},                         // GenericParam
+	{{coded(kMethodDefOrRef), kBlob}, 2},                                   // MethodSpec
+	{{table(0x2A), coded(kTypeDefOrRef)}, 2},                               // GenericParamConstraint
 }};
 
 // The operand of an IL instruction: its size in bytes, whether it is a token, and for switch a count of 4-byte
