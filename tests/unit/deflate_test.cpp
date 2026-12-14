@@ -9,6 +9,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -532,6 +533,89 @@ TEST(Deflate, APieceComparesEveryFieldOfTheCheckpointItReaches)
 		break;
 	}
 	EXPECT_TRUE(changed);
+}
+
+// One dynamic block, the last, that holds the byte 'a': its literal/length code gives 'a' and end-of-block lengths of
+// `length` and every other symbol none, and its distance code the lengths `distances`. The code length code gives 18 a
+// length of 1, 0 of 2, 1 of 3 and, when complete, 2 of 3.
+Bytes dynamic_a(unsigned length, const std::vector<unsigned> &distances, bool complete = true)
+{
+	Bytes out;
+	std::uint32_t buffer = 0;
+	unsigned held = 0;
+	const auto bits = [&](std::uint32_t value, unsigned count) {
+		buffer |= value << held;
+		held += count;
+		while (held >= 8) {
+			out.push_back(static_cast<std::byte>(buffer & 0xFFU));
+			buffer >>= 8U;
+			held -= 8;
+		}
+	};
+	const auto code = [&](std::uint32_t value, unsigned count) {
+		for (unsigned i = count; i-- > 0;) {
+			bits((value >> i) & 1U, 1);
+		}
+	};
+	bits(1, 1);
+	bits(2, 2);
+	bits(0, 5);
+	bits(static_cast<std::uint32_t>(distances.size() - 1), 5);
+	bits(15, 4);
+	constexpr std::array<unsigned, 19> kOrder{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+	std::array<unsigned, 19> lengths{};
+	lengths[18] = 1;
+	lengths[0] = 2;
+	lengths[1] = 3;
+	lengths[2] = complete ? 3 : 0;
+	for (const unsigned symbol : kOrder) {
+		bits(lengths.at(symbol), 3);
+	}
+	// Canonical codes: 18 is 0, 0 is 10, 1 is 110 and 2 is 111.
+	const auto length_symbol = [&](unsigned value) {
+		if (value == 0) {
+			code(2, 2);
+		} else {
+			code(value == 1 ? 6 : 7, 3);
+		}
+	};
+	const auto zeros = [&](unsigned count) {
+		code(0, 1);
+		bits(count - 11, 7);
+	};
+	zeros(97);
+	length_symbol(length);
+	zeros(138);
+	zeros(20);
+	length_symbol(length);
+	for (const unsigned d : distances) {
+		length_symbol(d);
+	}
+	code(0, length);
+	code(1, length);
+	if (held != 0) {
+		out.push_back(static_cast<std::byte>(buffer & 0xFFU));
+	}
+	return out;
+}
+
+// Inflate refuses what zlib 1.3.1's inflate refuses, incomplete codes among them: a code length code, a
+// literal/length code or a distance code with room for more codes, but for a distance code without codes and one of a
+// single code of 1 bit.
+TEST(Deflate, IncompleteCodesAreRefusedAsZlibRefusesThem)
+{
+	const auto inflates = [](const Bytes &stream) {
+		Bytes out(1);
+		return deflate::inflate(stream, out) && out[0] == std::byte{'a'};
+	};
+	EXPECT_TRUE(inflates(dynamic_a(1, {0})));
+	EXPECT_TRUE(inflates(dynamic_a(1, {1})));
+	EXPECT_TRUE(inflates(dynamic_a(1, {1, 1})));
+	EXPECT_FALSE(inflates(dynamic_a(2, {0})));
+	EXPECT_FALSE(inflates(dynamic_a(1, {2, 2})));
+	EXPECT_FALSE(inflates(dynamic_a(1, {0}, false)));
+	EXPECT_TRUE(deflate::parse(dynamic_a(1, {1}), 1).has_value());
+	EXPECT_FALSE(deflate::parse(dynamic_a(2, {0}), 1).has_value());
 }
 
 // A fixed-code block of literals: one block, the last.

@@ -210,7 +210,11 @@ new_stream = gap compressed_size plain_size recipe_size
 | `recipes_codec`, `recipes_frame_size` | uleb, uleb | The codec and size of `recipes_frame`, as for a group's frame, its codec's bit set in the header's `flags`; its content is every recipe in order |
 | `inner` | patch | A patch whose flags bit 6 is clear, from old' to new' |
 
-Each stream is a raw DEFLATE stream ([RFC 1951](https://www.rfc-editor.org/rfc/rfc1951)). old' is old with each old
+Each stream is a raw DEFLATE stream ([RFC 1951](https://www.rfc-editor.org/rfc/rfc1951)), read as zlib 1.3.1's
+inflate reads one with 15 window bits and no dictionary: what that inflate refuses is not a stream, among it an
+incomplete code (a code length code always; a literal/length or distance code unless its longest code is 1 bit, or a
+distance code has no codes), a symbol or distance code the block's code does not assign, a distance before the start
+of the stream and a repeat past the end of the code lengths. old' is old with each old
 stream replaced by what it inflates to, which must be exactly `plain_size` bytes from exactly `compressed_size`
 bytes, with the bits that pad a stored block's header to a byte all 0; an old stream that does not inflate so means
 the old file is not the one the patch was made from. new' is new with each new stream replaced by what it inflates to; the inner patch rebuilds new' from old'. new
