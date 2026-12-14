@@ -119,14 +119,16 @@ if(WELD_BUILD_SHARED)
 	set_target_properties(weld_shared PROPERTIES OUTPUT_NAME weld EXPORT_NAME shared CXX_VISIBILITY_PRESET hidden
 		VISIBILITY_INLINES_HIDDEN ON VERSION "${PROJECT_VERSION}" SOVERSION "${PROJECT_VERSION_MAJOR}")
 	if(WIN32)
-		# The import library and the debug information would otherwise take the static library's names.
-		set_target_properties(weld_shared PROPERTIES ARCHIVE_OUTPUT_NAME weld_shared PDB_NAME weld_shared)
+		# weld-1.dll carries the major version, as libweld.so.1 and libweld.1.dylib do. The import library and the
+		# debug information would otherwise take the static library's names.
+		set_target_properties(weld_shared PROPERTIES RUNTIME_OUTPUT_NAME weld-1 ARCHIVE_OUTPUT_NAME weld_shared
+			PDB_NAME weld_shared)
 	else()
 		# The functions weld/c.h declares, by name: a pattern would also catch the renamed zstd of the BMI2 build.
 		set(header "${PROJECT_SOURCE_DIR}/include/weld/c.h")
 		set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${header}")
 		file(STRINGS "${header}" declarations REGEX "^WELD_C_API ")
-		set(version_script "{\n\tglobal:\n")
+		set(version_script "WELD_1.0 {\n\tglobal:\n")
 		set(exported_list "")
 		foreach(line IN LISTS declarations)
 			if(line MATCHES "(weld_[a-z_0-9]+)[(]")
@@ -143,6 +145,11 @@ if(WELD_BUILD_SHARED)
 			file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/weld_exports.map" "${version_script}")
 			target_link_options(weld_shared PRIVATE
 				"LINKER:--version-script=${CMAKE_CURRENT_BINARY_DIR}/weld_exports.map")
+			# The C++ runtime linked in needs no particular libstdc++ on the system, and its own allocations go
+			# through the library's operator new, so the allocator weld_set_allocator names sees them too.
+			if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+				target_link_options(weld_shared PRIVATE -static-libstdc++ -static-libgcc)
+			endif()
 		endif()
 	endif()
 	weld_target_defaults(weld_shared)

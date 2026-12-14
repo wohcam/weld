@@ -10,18 +10,25 @@ internal static unsafe partial class Native
 
     static Native()
     {
-        // WELD_LIBRARY names the library to load instead of the one the usual search finds.
         NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, Resolve);
     }
 
+    // WELD_LIBRARY names the library to load; else the usual search looks for the file of major version 1.
     private static IntPtr Resolve(string name, Assembly assembly, DllImportSearchPath? path)
     {
+        if (name != Library)
+        {
+            return IntPtr.Zero;
+        }
         string? given = Environment.GetEnvironmentVariable("WELD_LIBRARY");
-        if (name == Library && !string.IsNullOrEmpty(given))
+        if (!string.IsNullOrEmpty(given))
         {
             return NativeLibrary.Load(given);
         }
-        return IntPtr.Zero;
+        string file = OperatingSystem.IsWindows() ? "weld-1.dll"
+            : OperatingSystem.IsMacOS() ? "libweld.1.dylib"
+            : "libweld.so.1";
+        return NativeLibrary.TryLoad(file, assembly, path, out IntPtr handle) ? handle : IntPtr.Zero;
     }
 
     [StructLayout(LayoutKind.Sequential)]

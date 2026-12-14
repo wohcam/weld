@@ -167,7 +167,7 @@ class _TreeInfo(ctypes.Structure):
 
 
 def _load() -> ctypes.CDLL:
-    names = {"win32": "weld.dll", "darwin": "libweld.dylib"}
+    names = {"win32": "weld-1.dll", "darwin": "libweld.1.dylib"}
     name = names.get(sys.platform, "libweld.so.1")
     given = os.environ.get("WELD_LIBRARY")
     if given:
