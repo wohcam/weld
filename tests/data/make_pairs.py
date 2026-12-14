@@ -1,12 +1,13 @@
 """Writes the small old/new file pairs and folder pair in this folder. Run with Python 3.12 or newer after
-make_exe_cases.py. The output is the same everywhere, except the archive pair's DEFLATE streams, which are what the
-zlib Python links writes."""
+make_exe_cases.py. The output is the same everywhere, except the archive and recipes pairs' DEFLATE streams, which are
+what the zlib Python links writes."""
 
 import io
 import random
 import shutil
 import struct
 import zipfile
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -108,6 +109,29 @@ def archive_pair(rng):
             zip_of([("notes.txt", notes_new), ("app.exe", exe("pe-shifted.exe"))]))
 
 
+def gzip_member(data, mem_level, flush_every):
+    deflater = zlib.compressobj(6, zlib.DEFLATED, -15, mem_level)
+    body = b""
+    for at in range(0, len(data), flush_every):
+        body += deflater.compress(data[at:at + flush_every]) + deflater.flush(zlib.Z_SYNC_FLUSH)
+    body += deflater.flush()
+    return b"\x1f\x8b\x08\0\0\0\0\0\0\xff" + body + struct.pack("<II", zlib.crc32(data), len(data))
+
+
+def recipes_pair(rng):
+    # Streams that zlib's level 6 alone does not make, so that their recipes hold token fixes, block fixes and
+    # checkpoints: one of over 2 MiB flushed every 64 KiB, and one deflated with a larger hash and token buffer.
+    notes_old, notes_new = text_pair(rng)
+    pattern = text_pair(rng)[0][:4096]
+    copies = [b"%06d " % i + pattern for i in range(540)]
+    long_old = b"".join(copies)
+    for at in rng.sample(range(len(copies)), 3):
+        copies[at] = copies[at].replace(b"patch", b"PATCH", 1)
+    long_new = b"".join(copies)
+    return (gzip_member(long_old, 8, 65536) + gzip_member(notes_old, 9, 8192),
+            gzip_member(long_new, 8, 65536) + gzip_member(notes_new, 9, 8192))
+
+
 def tree_pair(rng):
     readme_old, readme_new = text_pair(rng)
     table_old, table_new = table_pair(rng)
@@ -120,7 +144,7 @@ def tree_pair(rng):
 
 
 PAIRS = {"text": text_pair, "table": table_pair, "random": random_pair, "sparse": sparse_pair, "noise": noise_pair,
-         "bundle": bundle_pair, "archive": archive_pair}
+         "bundle": bundle_pair, "archive": archive_pair, "recipes": recipes_pair}
 
 
 def main():

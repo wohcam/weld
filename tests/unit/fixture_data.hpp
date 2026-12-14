@@ -75,6 +75,7 @@ inline constexpr Fixture kFixtures[] = {
 	 Isa::kX86},
 	{"bundle.weld", "bundle.old", "bundle.new", false, Codec::kZstd, Format::kPe, Isa::kX64, true},
 	{"archive.weld", "archive.old", "archive.new", false, Codec::kZstd, Format::kPe, Isa::kX64, false, true},
+	{"recipes.weld", "recipes.old", "recipes.new", false, Codec::kZstd, Format::kNone, Isa::kNone, false, true},
 };
 
 // A tree patch, from tree/old to tree/new; it states the file attributes of the system it was made on, so it is not
