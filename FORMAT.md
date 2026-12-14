@@ -231,8 +231,9 @@ byte of tail bits. The stream is what zlib 1.3.1's deflate makes of the plaintex
 memory level 8 and the default strategy, in one call that finishes it, but for the fixes. Counting the tokens deflate
 emits from 0, the first token fix replaces token `gap` and each later one token `p + 1 + gap`, where `p` is the token
 the fix before replaced, with its own token: `gap` counts the tokens deflate emits as it decides between two fixes.
-Deflate then goes on after that token with no literal pending, its hash chains holding the positions it would have
-inserted had it chosen that token itself. Counting blocks from 0 in the same way, the first block fix applies to
+A token fix whose token is the one deflate would have emitted there makes the patch invalid, so that a stream has
+one recipe. Deflate then goes on after that token with no literal pending, its hash chains holding the positions it
+would have inserted had it chosen that token itself. Counting blocks from 0 in the same way, the first block fix applies to
 block `gap` and each later one to block `p + 1 + gap`, where `p` is the block the fix before applied to; the other
 blocks end and are coded as deflate decides. The low 2 bits of `kind` say where the block ends: 0 as deflate decides; 1 after `value` tokens;
 2 after `value` bytes of plaintext, a token that would cross that end being cut there, to a literal when under 3
@@ -241,7 +242,8 @@ token would cross that end makes the patch invalid); 3 only at the end of the pl
 bits 4 to 7 are 0: 0 as deflate decides; 1 with the fixed codes; 2 with dynamic codes, the header given as its
 numbers in order (HLIT, HDIST, HCLEN, the HCLEN + 4 code length code lengths, then each code length symbol followed,
 for 16, 17 and 18, by the value of its extra bits); 3 stored. The bits after the last block, up to a byte boundary,
-are the low bits of `tail`. A recipe that names no token or block of the stream, a recipe with bytes left over after
+are the low bits of `tail`. A recipe that names no token or block of the stream, a `tail` with a bit set above those
+bits, a recipe with bytes left over after
 its last field, or a stream that does not come out of the recipe, makes the patch invalid. Baselines 1 to 9 also
 limit what a recipe may make: no block for which deflate tallies more than 65535 tokens, a stored block included, and
 no new stream whose `plain_size` is 2^31 or more; a recipe past either limit makes the patch invalid, and a later

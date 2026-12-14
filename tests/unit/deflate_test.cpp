@@ -422,6 +422,48 @@ TEST(Deflate, CheckpointCountsStayWithinThePlaintext)
 	EXPECT_EQ(deflate::check_recipe(recipe(kPlain - 1, 2, 1, 1), kPlain), deflate::RecipeKind::kValid);
 }
 
+// A token fix that names the token deflate emits there anyway makes the recipe invalid, so that a stream has one
+// recipe: a literal fix of a literal, at a fast and at a slow level.
+TEST(Deflate, AFixOfTheTokenDeflateEmitsIsRefused)
+{
+	const Bytes data = sample(20'000, 12);
+	for (const int level : {1, 6}) {
+		const std::vector<deflate::Token> zlib = tokens_of(zlib_deflate(data, level));
+		std::size_t literal = 10;
+		while (literal < zlib.size() && zlib[literal].length != 0) {
+			++literal;
+		}
+		std::size_t match = 10;
+		while (match < zlib.size() && zlib[match].length == 0) {
+			++match;
+		}
+		ASSERT_LT(std::max(literal, match), zlib.size()) << level;
+		EXPECT_FALSE(deflate::rebuild(data, literal_fixes(level, {literal})).has_value()) << level;
+		EXPECT_TRUE(deflate::rebuild(data, literal_fixes(level, {match})).has_value()) << level;
+	}
+}
+
+// The bits after the last block are the low bits of tail, and its other bits are 0.
+TEST(Deflate, TailBitsPastTheLastByteAreRefused)
+{
+	const Bytes data = sample(20'000, 13);
+	Bytes recipe = literal_fixes(6, {});
+	ASSERT_TRUE(deflate::rebuild(data, recipe).has_value());
+	// The padding is the first bit of tail that the recipe cannot set; it is under 8 bits.
+	unsigned room = 0;
+	for (; room < 8; ++room) {
+		recipe[recipe.size() - 2] = static_cast<std::byte>(1U << room);
+		if (!deflate::rebuild(data, recipe).has_value()) {
+			break;
+		}
+	}
+	ASSERT_LT(room, 8U);
+	for (unsigned bit = 0; bit < 8; ++bit) {
+		recipe[recipe.size() - 2] = static_cast<std::byte>(1U << bit);
+		EXPECT_EQ(deflate::rebuild(data, recipe).has_value(), bit < room) << bit;
+	}
+}
+
 // A fixed-code block of literals: one block, the last.
 Bytes fixed_literals(const Bytes &plain)
 {
