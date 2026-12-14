@@ -109,7 +109,7 @@ int main(void)
 	uint8_t *old_data = (uint8_t *)malloc(kSize);
 	uint8_t *new_data = (uint8_t *)malloc(kSize);
 	uint8_t *rebuilt = (uint8_t *)malloc(kSize);
-	weld_allocator allocator = {map_allocate, map_deallocate, NULL};
+	weld_allocator allocator = {sizeof(weld_allocator), map_allocate, map_deallocate, NULL};
 	weld_error error;
 	uint32_t state = 7;
 	size_t i;

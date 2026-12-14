@@ -176,10 +176,15 @@ int main(void)
 	{
 		counted counts = {0, 0};
 		weld_allocator allocator;
+		memset(&allocator, 0, sizeof allocator);
+		allocator.size = sizeof allocator;
 		allocator.allocate = counted_allocate;
 		allocator.deallocate = counted_deallocate;
 		allocator.context = &counts;
 #ifdef WELD_TEST_SHARED
+		allocator.size = sizeof allocator - 1;
+		CHECK(weld_set_allocator(&allocator) == WELD_ERROR_INVALID_ARGUMENT);
+		allocator.size = sizeof allocator;
 		CHECK(weld_set_allocator(&allocator) == WELD_OK);
 		weld_diff_options_init(&diff_options, sizeof diff_options);
 		diff_options.threads = 1;

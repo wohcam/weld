@@ -85,8 +85,10 @@ typedef int (*weld_write_fn)(void *context, const uint8_t *data, size_t size);
 typedef struct weld_cancel weld_cancel;
 
 /* Where the shared library takes its heap memory: allocate returns size bytes aligned to alignment, or null when out
-   of memory, and deallocate takes back what allocate returned. Both may run on several threads at once. */
+   of memory, and deallocate takes back what allocate returned. Both may run on several threads at once. Its size
+   follows the options' rules. */
 typedef struct weld_allocator {
+	size_t size;
 	void *(*allocate)(void *context, size_t size, size_t alignment);
 	void (*deallocate)(void *context, void *pointer);
 	void *context;

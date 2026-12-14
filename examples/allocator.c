@@ -64,6 +64,8 @@ int main(void)
 		old_data[i] = (uint8_t)((i * 2654435761u) >> 13);
 		new_data[i] = (uint8_t)(i % 4096 == 7 ? 0 : old_data[i]);
 	}
+	memset(&allocator, 0, sizeof allocator);
+	allocator.size = sizeof allocator;
 	allocator.allocate = allocate;
 	allocator.deallocate = deallocate;
 	allocator.context = &count;

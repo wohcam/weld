@@ -465,11 +465,15 @@ WELD_C_API const char *weld_error_name(int code)
 WELD_C_API int weld_set_allocator(const weld_allocator *allocator)
 {
 #ifdef WELD_C_EXPORTS
+	weld_allocator read{};
+	if (const int status = read_options(allocator, read, nullptr); status != WELD_OK) {
+		return status;
+	}
 	if (blocks_out.load(std::memory_order_acquire) != 0) {
 		return WELD_ERROR_EXISTS;
 	}
-	const bool given = allocator != nullptr && allocator->allocate != nullptr && allocator->deallocate != nullptr;
-	chosen = given ? *allocator : weld_allocator{};
+	const bool given = read.allocate != nullptr && read.deallocate != nullptr;
+	chosen = given ? read : weld_allocator{};
 	custom.store(given, std::memory_order_release);
 	return WELD_OK;
 #else
