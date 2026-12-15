@@ -4,7 +4,8 @@
 
 The first release. Patch format version 1 (`FORMAT.md`) is frozen: later 1.x releases apply every valid version 1
 patch, executable-aware patches of prediction rules 1 included, and may write smaller ones; a later 1.x release may
-add codecs, executable formats or instruction sets, which earlier releases report as unsupported. Weld 1.0 reports
+add codecs, executable formats or instruction sets, which earlier releases report as unsupported, but by default diff
+writes only patches 1.0.0 applies and uses an addition only when the caller asks for it. Weld 1.0 reports
 `kUnsupported` for version 0 patches; apply an old patch with the build that wrote it, or diff its original inputs
 again.
 
