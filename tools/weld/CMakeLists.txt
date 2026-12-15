@@ -6,7 +6,7 @@ if(WIN32)
 	target_sources(weld_tool PRIVATE weld.manifest)
 endif()
 target_link_libraries(weld_tool PRIVATE weld::weld)
-if(NOT WIN32 AND NOT (WELD_SANITIZERS OR WELD_FUZZ OR WELD_COVERAGE))
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT (WELD_SANITIZERS OR WELD_FUZZ OR WELD_COVERAGE))
 	# Loading libstdc++ and libgcc_s doubles the tool's start, which small patches feel.
 	target_link_options(weld_tool PRIVATE -static-libstdc++ -static-libgcc)
 endif()
