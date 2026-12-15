@@ -129,8 +129,10 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: fedora:44
-      # LeakSanitizer stops the process with ptrace.
-      options: --cap-add=SYS_PTRACE
+      # LeakSanitizer stops the process with ptrace. ThreadSanitizer turns address randomization off for its own process
+      # where the kernel randomizes more than it can map around (vm.mmap_rnd_bits 32), which Docker's default seccomp
+      # profile refuses.
+      options: --cap-add=SYS_PTRACE ${{ matrix.preset == 'clang-tsan' && '--security-opt seccomp=unconfined' || '' }}
     timeout-minutes: 90
     defaults:
       run:
