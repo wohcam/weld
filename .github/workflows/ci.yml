@@ -445,8 +445,6 @@ jobs:
         include:
           - runner: macos-15
             triplet: arm64-osx
-          - runner: macos-15-intel
-            triplet: x64-osx
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Apple's Clang lags the C++ library features weld uses; Homebrew's LLVM brings a current libc++.

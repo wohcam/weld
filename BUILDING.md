@@ -126,8 +126,8 @@ them, each from a configure line of its own:
   Emscripten 7, and `-sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1` in the linker flags to run the tool
   under Node 24 with `--threads 1`.
 
-`.github/workflows/ci.yml` also has jobs for Windows on arm64, macOS (Homebrew's LLVM) and FreeBSD;
-see there for their configure lines.
+`.github/workflows/ci.yml` also has jobs for Windows on arm64, macOS on arm64 (Homebrew's LLVM)
+and FreeBSD; see there for their configure lines. macOS on Intel is not tested.
 
 ## Install
 
