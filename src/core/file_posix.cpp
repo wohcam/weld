@@ -6,7 +6,11 @@
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
+#ifdef __APPLE__
+#include <sys/ucontext.h> // <ucontext.h> refuses to compile without _XOPEN_SOURCE.
+#else
 #include <ucontext.h>
+#endif
 #include <unistd.h>
 
 #include <cerrno>
@@ -907,7 +911,12 @@ std::expected<std::int64_t, Error> modified_time(const std::filesystem::path &pa
 	if (lstat(path.c_str(), &status) != 0) {
 		return std::unexpected(system_error("cannot read the time of", path, last_error()));
 	}
-	return (static_cast<std::int64_t>(status.st_mtim.tv_sec) * 1'000'000'000) + status.st_mtim.tv_nsec;
+#ifdef __APPLE__
+	const auto &modified = status.st_mtimespec;
+#else
+	const auto &modified = status.st_mtim;
+#endif
+	return (static_cast<std::int64_t>(modified.tv_sec) * 1'000'000'000) + modified.tv_nsec;
 }
 
 std::expected<void, Error> set_modified_time(const std::filesystem::path &path, std::int64_t nanoseconds) noexcept
