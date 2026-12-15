@@ -49,8 +49,9 @@ Options:
                     (default 0)
   --no-exe          diff codes executables the general way only
   --no-streams      diff codes the compressed streams of zip and gzip members as they are
-  --no-map-old      apply reads old without a memory mapping (Linux only)
-  --resume          apply keeps an unfinished new file as <new>.weld-partial and goes on from it
+  --no-map-old      apply reads old without a memory mapping (only Linux and Windows map it)
+  --resume          apply keeps an unfinished new file as <new>.weld-partial and, on Linux and Windows, keeps
+                    the chunks of it that match the next time
   --scratch-limit MIB
                     the most disk an in-place apply's journal may take, 0 for no limit (default 0)
   --flush           apply flushes what it writes to disk before it reports success, and at each step in place

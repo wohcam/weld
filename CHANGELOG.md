@@ -44,8 +44,9 @@ again.
 ### Apply
 
 - `weld::apply` on spans, or on an old-file object, a patch callable and an output callable; `weld::apply_file`,
-  which writes through a temporary file and on Linux reads the old file through a memory mapping guarded against
-  truncation; `weld::inspect` and `inspect_file` for the header.
+  which writes through a temporary file and on Linux, and on Windows for chunks rebuilt side by side or an
+  executable-aware patch, reads the old file through a memory mapping guarded against truncation; `weld::inspect` and
+  `inspect_file` for the header.
 - `ApplyOptions::threads` (`weld apply --threads`): `apply` on spans and `apply_file` rebuild the chunks of a patch of
   several chunks side by side and check each chunk's hash, or else decompress ahead of the copies and write behind
   them on threads of their own. The old file's hash is checked as it is read (`verify_old`), and the new file's
