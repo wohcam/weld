@@ -89,6 +89,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Formatting check
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git ls-files -z -- "include/*.h" "include/*.hpp" "src/*.cpp" "src/*.hpp" "src/*.cppm" "tests/*.c" "tests/*.cpp" \
             "tests/*.hpp" "tools/*.cpp" "bindings/*.c" "bindings/*.h" "examples/*.c" "examples/*.cpp" \
             | xargs -0 clang-format --dry-run --Werror
@@ -493,7 +494,7 @@ jobs:
       - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           usesh: true
-          prepare: pkg install -y bash cmake-core ninja git curl zip unzip pkgconf python3 llvm21
+          prepare: pkg install -y bash cmake-core ninja git curl zip unzip pkgconf python3 llvm21 patchelf
           run: |
             # FreeBSD packages CMake 3.31 and Kitware ships no FreeBSD build, so CMake 4.5.0 is built from source.
             curl -fsSL -o /tmp/cmake.tar.gz https://github.com/Kitware/CMake/releases/download/v4.5.0/cmake-4.5.0.tar.gz

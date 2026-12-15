@@ -30,7 +30,8 @@ WELD_EXPORT struct FileOptions {
 	bool map_old = true;
 	// apply_file writes the new file under its name with ".weld-partial" added, keeps that file when it fails, and
 	// when the file is there already, keeps those of its chunks that match the patch's chunk hashes instead of
-	// rebuilding them. Only a patch of several chunks that states their hashes, rebuilt side by side, reuses chunks.
+	// rebuilding them. Only a patch of several chunks that states their hashes, rebuilt side by side on Linux or
+	// Windows, reuses chunks.
 	bool resume = false;
 };
 

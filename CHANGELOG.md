@@ -54,8 +54,8 @@ again.
   a safe share of physical memory.
 - `weld::verify`, `verify_file` and `weld verify` check a patch without its old file, or with it rebuild the new file
   without keeping it.
-- `FileOptions::resume` (`weld apply --resume`) keeps an unfinished new file and, next time, the chunks of it that
-  match their hashes.
+- `FileOptions::resume` (`weld apply --resume`) keeps an unfinished new file and, next time on Linux and Windows,
+  the chunks of it that match their hashes.
 - `weld::apply_in_place` (`weld apply --in-place`) rebuilds a file over itself with a journal beside it instead of a
   second copy: nothing is written until the whole new file is checked, chunks are written in an order that reads old
   bytes before they are overwritten, and an apply that stops goes on from the journal when called again.

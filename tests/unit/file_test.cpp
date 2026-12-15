@@ -226,9 +226,10 @@ TEST_F(Files, Verify)
 	EXPECT_EQ(entries(folder_), 5U);
 }
 
-// With resume, a failed apply keeps what it wrote beside the new file, and the next one keeps the chunks of it that
-// match their hashes: here chunk 0, which the damaged old file can no longer rebuild, while it rebuilds the garbled
-// chunk 2. A partial file longer than the new one is cut to size, also when the patch is read front to back.
+// With resume, a failed apply keeps what it wrote beside the new file, and on Linux and Windows, where chunks are
+// rebuilt side by side, the next one keeps the chunks of it that match their hashes: here chunk 0, which the damaged
+// old file can no longer rebuild, while it rebuilds the garbled chunk 2. A partial file longer than the new one is cut
+// to size, also when the patch is read front to back.
 TEST_F(Files, ResumesFromAPartialOutput)
 {
 	constexpr std::size_t kChunk = 32768;
@@ -273,9 +274,14 @@ TEST_F(Files, ResumesFromAPartialOutput)
 	write_file(partial, stale);
 	applied = weld::apply_file(folder_ / "damaged.bin", folder_ / "chunks.weld", out,
 				   {.verify_old = false, .threads = 4}, {.resume = true});
+#if defined(__linux__) || defined(_WIN32)
 	ASSERT_TRUE(applied.has_value()) << applied.error().detail;
 	EXPECT_EQ(read_file(out), new_data);
 	fs::remove(out);
+#else
+	ASSERT_FALSE(applied.has_value());
+	EXPECT_EQ(applied.error().code, ErrorCode::kNewMismatch);
+#endif
 	write_file(partial, stale);
 	applied = weld::apply_file(folder_ / "big.bin", folder_ / "chunks.weld", out, {.threads = 1}, {.resume = true});
 	ASSERT_TRUE(applied.has_value()) << applied.error().detail;

@@ -86,7 +86,8 @@ if(NOT (WELD_SANITIZERS OR WELD_FUZZ OR WELD_COVERAGE))
 		add_test(NAME consumer_${consumer} COMMAND "${CMAKE_COMMAND}" "-DPREFIX_PATH=${consumer_prefix_path}"
 			"-DBINARY=${consumer_dir}/${consumer}" "-DGENERATOR=${generator}" "-DCOMPILER=${CMAKE_CXX_COMPILER}"
 			"-DBUILD_TYPE=$<CONFIG>" "-DMSVC_RUNTIME=${CMAKE_MSVC_RUNTIME_LIBRARY}" "-DMODULE=${module}"
-			"-DCTEST=${CMAKE_CTEST_COMMAND}" -P "${consumer_script}")
+			"-DCTEST=${CMAKE_CTEST_COMMAND}" "-DPLATFORM=${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}"
+			-P "${consumer_script}")
 		set_tests_properties(consumer_${consumer} PROPERTIES FIXTURES_REQUIRED weld_consumer LABELS consumer)
 	endforeach()
 endif()
