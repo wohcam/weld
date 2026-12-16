@@ -67,7 +67,7 @@ if(NOT (WELD_SANITIZERS OR WELD_FUZZ OR WELD_COVERAGE))
 		-P "${CMAKE_CURRENT_SOURCE_DIR}/tool/run.cmake")
 	set_tests_properties(consumer_cli PROPERTIES FIXTURES_REQUIRED weld_consumer LABELS consumer)
 
-	set(consumers header_ninja)
+	set(consumers header_ninja header_subdirectory header_fetchcontent)
 	if(WELD_BUILD_MODULE)
 		list(APPEND consumers module_ninja)
 	endif()
@@ -83,11 +83,16 @@ if(NOT (WELD_SANITIZERS OR WELD_FUZZ OR WELD_COVERAGE))
 		if(consumer STREQUAL "module_ninja")
 			set(module ON)
 		endif()
+		set(from package)
+		if(consumer MATCHES "^header_(subdirectory|fetchcontent)$")
+			set(from ${CMAKE_MATCH_1})
+		endif()
 		add_test(NAME consumer_${consumer} COMMAND "${CMAKE_COMMAND}" "-DPREFIX_PATH=${consumer_prefix_path}"
 			"-DBINARY=${consumer_dir}/${consumer}" "-DGENERATOR=${generator}" "-DCOMPILER=${CMAKE_CXX_COMPILER}"
 			"-DBUILD_TYPE=$<CONFIG>" "-DMSVC_RUNTIME=${CMAKE_MSVC_RUNTIME_LIBRARY}" "-DMODULE=${module}"
 			"-DCTEST=${CMAKE_CTEST_COMMAND}" "-DPLATFORM=${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}"
-			"-DCXX_FLAGS=${CMAKE_CXX_FLAGS}" -P "${consumer_script}")
+			"-DCXX_FLAGS=${CMAKE_CXX_FLAGS}" "-DFROM=${from}" "-DSOURCE=${PROJECT_SOURCE_DIR}"
+			"-DLAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}" -P "${consumer_script}")
 		set_tests_properties(consumer_${consumer} PROPERTIES FIXTURES_REQUIRED weld_consumer LABELS consumer)
 	endforeach()
 endif()

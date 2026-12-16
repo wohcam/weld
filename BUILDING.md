@@ -55,7 +55,9 @@ precondition checks (`_MSVC_STL_HARDENING` or `_GLIBCXX_ASSERTIONS`). Windows bu
 Outside the sanitiser, fuzz and coverage presets, the `consumer_*` tests install the build into
 `build/<preset>/consumer/prefix` and build `tests/consumer` against it: with the headers (including
 standalone compilation of each public header with every warning on, as errors) and with `import weld` through Ninja,
-and in the MSVC presets also with the headers through the Visual Studio 2026 generator. `layout_checks` verifies
+and in the MSVC presets also with the headers through the Visual Studio 2026 generator. `consumer_header_subdirectory`
+and `consumer_header_fetchcontent` build weld itself inside `tests/consumer`, through `add_subdirectory` and through
+FetchContent, with its dependencies from the build's vcpkg folder. `layout_checks` verifies
 header guards, public-surface isolation, include spelling and include-graph acyclicity.
 
 `clang-coverage` writes the line coverage of `src/` to `build/clang-coverage/coverage/report.txt`
