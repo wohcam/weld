@@ -53,6 +53,9 @@ test('errors', () => {
   assert.throws(() => weld.apply(wrong, patch), (error) => error.weldCode === weld.ErrorCode.OLD_MISMATCH);
   const limited = { memoryLimit: newData.length - 1 };
   assert.throws(() => weld.apply(oldData, patch, limited), (error) => error.weldCode === weld.ErrorCode.LIMITS);
+  assert.deepEqual(weld.apply(oldData, patch, { memoryLimit: -1 }), newData);
+  assert.deepEqual(weld.apply(oldData, patch, { memoryLimit: NaN }), newData);
+  assert.throws(() => weld.diff(oldData), TypeError);
 });
 
 test('an asynchronous apply over the limit is rejected', async () => {

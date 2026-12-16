@@ -134,6 +134,17 @@ static double number_property(napi_env env, napi_value object, const char *name,
 	return out;
 }
 
+/* A byte count from a JavaScript number: 0 for NaN or a negative number, and the most a uint64_t holds for one past
+   it, which a plain cast would leave undefined. */
+static uint64_t size_property(napi_env env, napi_value object, const char *name)
+{
+	const double value = number_property(env, object, name, 0);
+	if (!(value > 0)) {
+		return 0;
+	}
+	return value >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)value;
+}
+
 /* A Cancel object wraps a weld_cancel, which a finalizer destroys. */
 static void cancel_finalize(napi_env env, void *data, void *hint)
 {
@@ -167,7 +178,7 @@ static void read_diff_options(napi_env env, napi_value object, weld_diff_options
 	options->level = int_property(env, object, "level", 0);
 	options->codec = int_property(env, object, "codec", 0);
 	options->threads = int_property(env, object, "threads", 0);
-	options->memory_budget = (uint64_t)number_property(env, object, "memoryBudget", 0);
+	options->memory_budget = size_property(env, object, "memoryBudget");
 	options->no_executable_aware = int_property(env, object, "executableAware", 1) == 0;
 	options->no_transform_streams = int_property(env, object, "transformStreams", 1) == 0;
 	options->cancel = cancel_property(env, object);
@@ -177,7 +188,7 @@ static void read_apply_options(napi_env env, napi_value object, weld_apply_optio
 {
 	CLEAR_OPTIONS(*options);
 	options->threads = int_property(env, object, "threads", 0);
-	options->memory_limit = (uint64_t)number_property(env, object, "memoryLimit", 0);
+	options->memory_limit = size_property(env, object, "memoryLimit");
 	options->no_verify_old = int_property(env, object, "verifyOld", 1) == 0;
 	options->cancel = cancel_property(env, object);
 }
@@ -277,8 +288,7 @@ static napi_value js_diff(napi_env env, napi_callback_info call)
 	int status;
 	void *copy;
 	CHECK_NAPI(napi_get_cb_info(env, call, &argc, argv, NULL, NULL));
-	if (argc < 2 || !bytes_of(env, argv[0], &old_data, &old_size) ||
-	    !bytes_of(env, argv[1], &new_data, &new_size)) {
+	if (!bytes_of(env, argv[0], &old_data, &old_size) || !bytes_of(env, argv[1], &new_data, &new_size)) {
 		return NULL;
 	}
 	read_diff_options(env, argc > 2 ? argv[2] : argv[0], &options);
@@ -286,9 +296,10 @@ static napi_value js_diff(napi_env env, napi_callback_info call)
 	if (status != WELD_OK) {
 		return throw_weld(env, status, &error);
 	}
-	napi_create_buffer_copy(env, patch_size, patch, &copy, &out);
+	status = napi_create_buffer_copy(env, patch_size, patch, &copy, &out) == napi_ok ? WELD_OK
+											 : WELD_ERROR_OUT_OF_MEMORY;
 	weld_free(patch);
-	return out;
+	return status == WELD_OK ? out : NULL;
 }
 
 static napi_value js_inspect(napi_env env, napi_callback_info call)
@@ -357,7 +368,7 @@ static napi_value js_apply(napi_env env, napi_callback_info call)
 /* An asynchronous call: its inputs, output and options stay referenced until it settles. */
 typedef struct job {
 	int apply;
-	napi_ref refs[4];
+	napi_ref refs[5];
 	const uint8_t *old_data, *other;
 	size_t old_size, other_size;
 	uint8_t *out;
@@ -429,13 +440,18 @@ static void complete(napi_env env, napi_status result, void *data)
 		napi_resolve_deferred(env, j->deferred, value);
 	} else if (j->status == WELD_OK) {
 		void *copy;
-		napi_create_buffer_copy(env, j->patch_size, j->patch, &copy, &value);
-		napi_resolve_deferred(env, j->deferred, value);
+		if (napi_create_buffer_copy(env, j->patch_size, j->patch, &copy, &value) == napi_ok) {
+			napi_resolve_deferred(env, j->deferred, value);
+		} else {
+			napi_value pending;
+			napi_get_and_clear_last_exception(env, &pending);
+			napi_reject_deferred(env, j->deferred, pending);
+		}
 	} else {
 		napi_reject_deferred(env, j->deferred, make_error_value(env, j->status, &j->error));
 	}
 	weld_free(j->patch);
-	for (i = 0; i < 4; ++i) {
+	for (i = 0; i < 5; ++i) {
 		if (j->refs[i] != NULL) {
 			napi_delete_reference(env, j->refs[i]);
 		}
@@ -476,6 +492,18 @@ static napi_value start_job(napi_env env, napi_callback_info call, int apply)
 		bool has = false;
 		napi_create_reference(env, argv[2], 1, &j->refs[3]);
 		napi_typeof(env, argv[2], &type);
+		/* The Cancel object the options name now, held so that its weld_cancel outlives the call even if they
+		   later name another. */
+		if (type == napi_object && napi_has_named_property(env, argv[2], "cancel", &has) == napi_ok && has) {
+			napi_value cancel;
+			napi_valuetype cancel_type;
+			napi_get_named_property(env, argv[2], "cancel", &cancel);
+			napi_typeof(env, cancel, &cancel_type);
+			if (cancel_type == napi_object) {
+				napi_create_reference(env, cancel, 1, &j->refs[4]);
+			}
+		}
+		has = false;
 		if (type == napi_object && napi_has_named_property(env, argv[2], "progress", &has) == napi_ok && has) {
 			napi_get_named_property(env, argv[2], "progress", &callback);
 			napi_typeof(env, callback, &type);
