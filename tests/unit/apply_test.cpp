@@ -684,6 +684,29 @@ TEST(ApplyErrors, Limits)
 	EXPECT_EQ(apply_error(pair.old_data, with_header(pair.patch, header)), ErrorCode::kLimits);
 }
 
+// apply on spans holds the whole new file, so it refuses one larger than memory_limit, also when it reads the patch
+// front to back; apply into a callable holds none of it.
+TEST(ApplyErrors, NewFileOverTheLimit)
+{
+	const Pair pair = make_pair(std::size_t{8} << 20, 5);
+	const weld::PatchInfo info = *weld::inspect(pair.patch);
+	ASSERT_LT(info.memory, info.new_size);
+	for (const int threads : {1, 4}) {
+		const auto over =
+			weld::apply(pair.old_data, pair.patch, {.memory_limit = info.new_size - 1, .threads = threads});
+		ASSERT_FALSE(over.has_value()) << threads;
+		EXPECT_EQ(over.error().code, ErrorCode::kLimits) << threads;
+		EXPECT_TRUE(weld::apply(pair.old_data, pair.patch, {.memory_limit = info.new_size, .threads = threads})
+				    .has_value())
+			<< threads;
+	}
+	weld::detail::SpanOld old_file{pair.old_data};
+	weld::detail::SpanSource source{pair.patch};
+	EXPECT_TRUE(weld::apply(old_file, source, [](std::span<const std::byte>) { return true; },
+				{.memory_limit = info.new_size - 1, .threads = 1})
+			    .has_value());
+}
+
 TEST(ApplyErrors, OldMismatch)
 {
 	const Pair pair = make_pair(3000, 4);

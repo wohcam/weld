@@ -2100,6 +2100,8 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 		}
 		std::vector<std::byte> result;
 		const unsigned threads = detail::thread_count(options.threads);
+		const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit
+								      : detail::default_apply_memory_limit();
 		// The new file is made whole up front, so it is held to the memory apply may use.
 		const detail::OutputTarget target{.context = &result,
 						  .make = [](void *context, std::uint64_t size) noexcept
@@ -2113,9 +2115,8 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 							  return std::span(bytes);
 						  },
 						  .reuse = false};
-		std::expected<bool, Error> parallel = detail::apply_parallel(
-			old_data, nullptr, patch, target, options, threads,
-			options.memory_limit != 0 ? options.memory_limit : detail::default_apply_memory_limit());
+		std::expected<bool, Error> parallel =
+			detail::apply_parallel(old_data, nullptr, patch, target, options, threads, limit);
 		if (!parallel) {
 			return std::unexpected(std::move(parallel.error()));
 		}
@@ -2125,6 +2126,10 @@ apply(std::span<const std::byte> old_data, std::span<const std::byte> patch, con
 		// Grown as it is written, the result would be copied about twice over. The reservation stops at the size of the
 		// inputs, which the caller holds already, whatever size a patch states.
 		if (const std::expected<PatchInfo, Error> info = inspect(patch); info) {
+			if (info->new_size > limit) {
+				return std::unexpected(detail::make_error(
+					ErrorCode::kLimits, 0, "the patch needs more memory than the limit allows"));
+			}
 			try {
 				result.reserve(static_cast<std::size_t>(
 					std::min<std::uint64_t>(info->new_size, old_data.size() + patch.size())));
