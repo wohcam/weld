@@ -4,6 +4,7 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <PackageId>Weld.Patch</PackageId>
     <Version>1.0.0</Version>
     <Description>Binary diff and patch through weld's C interface</Description>
   </PropertyGroup>

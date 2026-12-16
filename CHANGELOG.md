@@ -121,7 +121,8 @@ again.
   send its allocations to the caller's allocator (the C library's own functions keep to the C heap).
 - Bindings over the shared library for Python, Rust, C#, Go (module `github.com/wohcam/weld/bindings/go`), Java,
   Node.js and Swift, each with tests that `WELD_TEST_BINDINGS` runs through ctest; CI runs them on Linux, and the
-  Node.js addon on Windows and macOS too.
+  Node.js addon on Windows and macOS too. The Python, Node.js and Rust packages are named `weld-patch` and the .NET
+  package `Weld.Patch`, while their code keeps the name `weld`.
 - The `weld` tool: `diff`, `apply`, `info`, `verify`, `tree-diff`, `tree-apply`, `tree-verify` and `rollback`.
 
 ### Builds and tests
