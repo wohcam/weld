@@ -65,19 +65,65 @@ public final class Weld {
         boolean report(Phase phase, long done, long total);
     }
 
-    /** Stops the calls given it, from any thread. Once requested, it stays requested. */
+    /**
+     * Stops the calls given it, from any thread. Once requested, it stays requested. Closing it while calls use it
+     * frees it once they end.
+     */
     public static final class Cancel implements AutoCloseable {
-        long handle = cancelCreate();
+        private long handle = cancelCreate();
+        private int users;
+        private boolean closed;
 
-        public void request() {
-            cancelRequest(handle);
+        public synchronized void request() {
+            if (handle != 0) {
+                cancelRequest(handle);
+            }
+        }
+
+        synchronized long acquire() {
+            if (closed) {
+                throw new IllegalStateException("the cancel is closed");
+            }
+            ++users;
+            return handle;
+        }
+
+        synchronized void release() {
+            if (--users == 0 && closed) {
+                destroy();
+            }
         }
 
         @Override
         public synchronized void close() {
+            closed = true;
+            if (users == 0) {
+                destroy();
+            }
+        }
+
+        private void destroy() {
             if (handle != 0) {
                 cancelDestroy(handle);
                 handle = 0;
+            }
+        }
+    }
+
+    /** A call's hold on its cancel, if it has one. */
+    private static final class Held implements AutoCloseable {
+        private final Cancel cancel;
+        final long handle;
+
+        Held(Cancel cancel) {
+            this.cancel = cancel;
+            this.handle = cancel != null ? cancel.acquire() : 0;
+        }
+
+        @Override
+        public void close() {
+            if (cancel != null) {
+                cancel.release();
             }
         }
     }
@@ -119,9 +165,9 @@ public final class Weld {
     public record TreeInfo(long files, long folders, long links, long kept, long copied, long rebuilt, long removed,
             long read, PatchInfo patch) {}
 
-    private static long[] diffSettings(DiffOptions o) {
+    private static long[] diffSettings(DiffOptions o, long cancel) {
         return new long[] {o.profile.ordinal(), o.level, o.codecNumber(), o.threads, o.memoryBudget,
-            o.executableAware ? 1 : 0, o.transformStreams ? 1 : 0, o.cancel != null ? o.cancel.handle : 0};
+            o.executableAware ? 1 : 0, o.transformStreams ? 1 : 0, cancel};
     }
 
     // A path as the C interface takes it: UTF-8 with a zero byte at the end, or null.
@@ -140,8 +186,8 @@ public final class Weld {
         return listener.report(Phase.of(phase), done, total);
     }
 
-    private static long[] applySettings(ApplyOptions o) {
-        return new long[] {o.threads, o.memoryLimit, o.verifyOld ? 1 : 0, o.cancel != null ? o.cancel.handle : 0};
+    private static long[] applySettings(ApplyOptions o, long cancel) {
+        return new long[] {o.threads, o.memoryLimit, o.verifyOld ? 1 : 0, cancel};
     }
 
     public static native String version();
@@ -149,7 +195,9 @@ public final class Weld {
     /** A patch that turns oldData into newData. */
     public static byte[] diff(byte[] oldData, byte[] newData, DiffOptions options) {
         DiffOptions o = options != null ? options : new DiffOptions();
-        return diffBuffer(oldData, newData, diffSettings(o), o.progress);
+        try (Held held = new Held(o.cancel)) {
+            return diffBuffer(oldData, newData, diffSettings(o, held.handle), o.progress);
+        }
     }
 
     public static PatchInfo inspect(byte[] patch) {
@@ -164,38 +212,53 @@ public final class Weld {
     /** The new file that the patch makes from oldData. */
     public static byte[] apply(byte[] oldData, byte[] patch, ApplyOptions options) {
         ApplyOptions o = options != null ? options : new ApplyOptions();
-        byte[] out = new byte[Math.toIntExact(applySize(patch, applySettings(o)))];
-        applyBuffer(oldData, patch, out, applySettings(o), o.progress);
-        return out;
+        try (Held held = new Held(o.cancel)) {
+            byte[] out = new byte[Math.toIntExact(applySize(patch, applySettings(o, held.handle)))];
+            applyBuffer(oldData, patch, out, applySettings(o, held.handle), o.progress);
+            return out;
+        }
     }
 
     public static void diffFile(String oldPath, String newPath, String patchPath, boolean overwrite,
             DiffOptions options) {
         DiffOptions o = options != null ? options : new DiffOptions();
-        diffFile(utf8(oldPath), utf8(newPath), utf8(patchPath), overwrite, diffSettings(o), o.progress);
+        try (Held held = new Held(o.cancel)) {
+            diffFile(utf8(oldPath), utf8(newPath), utf8(patchPath), overwrite, diffSettings(o, held.handle),
+                o.progress);
+        }
     }
 
     public static void applyFile(String oldPath, String patchPath, String newPath, boolean overwrite,
             ApplyOptions options) {
         ApplyOptions o = options != null ? options : new ApplyOptions();
-        applyFile(utf8(oldPath), utf8(patchPath), utf8(newPath), overwrite, applySettings(o), o.progress);
+        try (Held held = new Held(o.cancel)) {
+            applyFile(utf8(oldPath), utf8(patchPath), utf8(newPath), overwrite, applySettings(o, held.handle),
+                o.progress);
+        }
     }
 
     /** Rebuilds the new file over path, journaled so that a call after a crash goes on. */
     public static void applyInPlace(String path, String patchPath, ApplyOptions options) {
         ApplyOptions o = options != null ? options : new ApplyOptions();
-        applyInPlace(utf8(path), utf8(patchPath), applySettings(o), o.progress);
+        try (Held held = new Held(o.cancel)) {
+            applyInPlace(utf8(path), utf8(patchPath), applySettings(o, held.handle), o.progress);
+        }
     }
 
     public static void diffTree(String oldTree, String newTree, String patchPath, boolean overwrite,
             DiffOptions options) {
         DiffOptions o = options != null ? options : new DiffOptions();
-        diffTree(utf8(oldTree), utf8(newTree), utf8(patchPath), overwrite, diffSettings(o), o.progress);
+        try (Held held = new Held(o.cancel)) {
+            diffTree(utf8(oldTree), utf8(newTree), utf8(patchPath), overwrite, diffSettings(o, held.handle),
+                o.progress);
+        }
     }
 
     public static void applyTree(String tree, String patchPath, boolean backup, ApplyOptions options) {
         ApplyOptions o = options != null ? options : new ApplyOptions();
-        applyTree(utf8(tree), utf8(patchPath), backup, applySettings(o), o.progress);
+        try (Held held = new Held(o.cancel)) {
+            applyTree(utf8(tree), utf8(patchPath), backup, applySettings(o, held.handle), o.progress);
+        }
     }
 
     public static PatchInfo inspectFile(String patchPath) {

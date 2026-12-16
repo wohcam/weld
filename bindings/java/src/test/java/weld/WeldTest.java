@@ -85,6 +85,18 @@ public final class WeldTest {
         Weld.ApplyOptions limited = new Weld.ApplyOptions();
         limited.memoryLimit = Weld.inspect(patch).newSize() - 1;
         check(codeOf(() -> Weld.apply(old, patch, limited)) == Weld.ErrorCode.LIMITS, "a new file over the limit");
+        Weld.Cancel closed = new Weld.Cancel();
+        closed.close();
+        closed.request();
+        Weld.ApplyOptions withClosed = new Weld.ApplyOptions();
+        withClosed.cancel = closed;
+        boolean refused = false;
+        try {
+            Weld.apply(old, patch, withClosed);
+        } catch (IllegalStateException e) {
+            refused = true;
+        }
+        check(refused, "a closed cancel is refused");
 
         List<Weld.Phase> phases = new ArrayList<>();
         Weld.DiffOptions watched = new Weld.DiffOptions();
