@@ -30,7 +30,7 @@ if(weld_test_properties)
 endif()
 # The tests that apply patches, again through the build of zstd's decoder that this system does not pick by default.
 set(other_zstd portable)
-if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
 	set(other_zstd bmi2)
 endif()
 gtest_discover_tests(weld_unit_tests DISCOVERY_MODE PRE_TEST TEST_SUFFIX ".other_zstd"
