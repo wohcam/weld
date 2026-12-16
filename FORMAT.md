@@ -234,8 +234,9 @@ count of new streams.
 A recipe of rules 1 is `level token_fixes block_fixes tail checkpoints`: a byte, from 1 to 9 the level it starts from (a recipe
 whose first byte is from 10 to 255 names a baseline that later readers may define, which makes the patch unsupported,
 and one whose first byte is 0 is invalid), then a uleb count of fixes and each
-fix as `gap length distance?` (ulebs: `length` 0 for a literal, else 3 to 258 followed by the distance less 1, below
-2^15), then a uleb count of block fixes and each as `gap kind value? header?` (a uleb, a byte, then a uleb when the
+fix as `gap length distance?` (ulebs: `gap` at most the stream's `plain_size`, `length` 0 for a literal, else 3 to
+258 followed by the distance less 1, below 2^15), then a uleb count of block fixes and each as `gap kind value?
+header?` (a uleb at most `plain_size`, a byte, then a uleb when the
 kind's low 2 bits are 1 or 2, then a uleb count of at most 400 and as many bytes when its bits 2 and 3 are 2), and a
 byte of tail bits. The stream is what zlib 1.3.1's deflate makes of the plaintext at `level`, with 15 window bits,
 memory level 8 and the default strategy, in one call that finishes it, but for the fixes. Counting the tokens deflate
@@ -383,15 +384,15 @@ path     = shared rest_length rest
 | `manifest_codec`, `manifest_frame_size` | uleb, uleb | 0: `manifest_frame` is the manifest as it is; 1: exactly one zstd frame of it, with its magic number, whose header states a window of at most 2^31 bytes and no dictionary ID other than 0, and whose content size and checksum, when stated, match; and the frame's size in bytes |
 | `manifest_size` | uleb | Bytes of the manifest |
 | `manifest_hash` | 32 bytes | The hash of the manifest, as a file's hash is defined |
-| `inner` | patch | A patch of one file, to the end of the tree patch: from the *old files*, the bytes of the old entries with role 1 one after another in manifest order, to the *new files*, the bytes of the new files of source 1 one after another in manifest order |
+| `inner` | patch | A patch of one file, to the end of the tree patch: from the *old files*, the bytes of the old entries whose `roles` have bit 0 set one after another in manifest order, to the *new files*, the bytes of the new files of source 1 one after another in manifest order |
 | `manifest_flags` | uleb | Bit 0: new files of a source other than 0 state a `time`; bit 1: they state their `holes`. All other bits are reserved: a reader that does not know one makes the patch unsupported |
-| `old_count`, `new_count` | uleb | Entries of each list; each list is sorted by path, byte by byte, with no path twice |
+| `old_count`, `new_count` | uleb | Entries of each list; each list is sorted by path, byte by byte as unsigned values, with no path twice |
 | `shared`, `rest_length`, `rest` | uleb, uleb, bytes | The path is the first `shared` bytes of the path before it in the list (none for the first) followed by `rest`. Paths are UTF-8, which an applier does not check, with `/` between components, relative to the tree, at most 4096 bytes and each component at most 255 |
-| `kind` | uleb | 0 a file, 1 a folder, 2 a symbolic link |
+| `kind` | uleb | 0 a file, 1 a folder, 2 a symbolic link; any other value makes the patch invalid |
 | `attributes` | uleb | Bits 0 to 8: POSIX permissions, stated when bit 9 is set; bits 10, 11 and 12: Windows' read-only, hidden and system attributes, stated when bit 13 is set. Below 2^14; a permission bit without bit 9, or a Windows bit without bit 13, makes the patch invalid |
-| `roles` | uleb | Of an old entry: bit 0, its bytes are part of the old files (files only); bit 1, the update removes it; bit 2, it stays but its attributes change to its new entry's. Bits 1 and 2 are never set together |
+| `roles` | uleb | Of an old entry: bit 0, its bytes are part of the old files (files only); bit 1, the update removes it; bit 2, it stays but its attributes change to its new entry's. Bits 1 and 2 are never set together; any other bit makes the patch invalid |
 | `size` | uleb | Bytes of a file |
-| `source` | uleb | Of a new entry: 0, the old tree holds it at its place as it is; 1, a file is the next `size` bytes of the new files, a folder or a link is made; 2, a file is a copy of old entry `from`; 3, a file is a copy of new entry `from`, an earlier one. Folders and links are 0 or 1 |
+| `source` | uleb | Of a new entry: 0, the old tree holds it at its place as it is; 1, a file is the next `size` bytes of the new files, a folder or a link is made; 2, a file is a copy of old entry `from`; 3, a file is a copy of new entry `from`, an earlier one. Folders and links are 0 or 1; any other value makes the patch invalid |
 | `from` | uleb | The entry a copy copies: a file of the same size |
 | `time` | sleb | Nanoseconds since 1970-01-01 UTC: the file's modification time |
 | `hole_count`, `gap`, `length` | uleb | Ranges of the file that the file system keeps no data for, in order: each starts `gap` bytes after the end of the one before (after the start of the file for the first), is `length` bytes long, at least 1, and lies inside the file. Its bytes must be zeros |
@@ -693,8 +694,8 @@ ELF:
    augmentation length that follows `pc_begin` and `pc_range` lie inside the record and are not 0,
    the LSDA pointer there: pc-relative for LSDA encoding 0x1B, anchor 0 for 0x03.
 2. `abs64`: the 8 bytes at each relocated place, anchor 0; in ELF32 `abs32`, the 4 bytes there.
-3. `symbol`: in the last `SHT_DYNSYM` (11) section with entries of 24 bytes (16 in ELF32), then in
-   the last `SHT_SYMTAB` (2) one, each entry's value (8 bytes at 8; 4 at 4 in ELF32) when its
+3. `symbol`: in the last `SHT_DYNSYM` (11) section with entries of 24 bytes (16 in ELF32) and a size
+   of more than 0, then in the last such `SHT_SYMTAB` (2) one, each entry's value (8 bytes at 8; 4 at 4 in ELF32) when its
    section index (2 bytes at 6; at 14) is from 1 to 0xFEFF and its type (the low 4 bits of byte 4;
    of byte 12) is not 6, anchor 0.
 4. `rela`: `r_offset` and `r_addend` of every entry of the relocation tables (`r_offset` only in
