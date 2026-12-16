@@ -87,7 +87,7 @@ if(NOT (WELD_SANITIZERS OR WELD_FUZZ OR WELD_COVERAGE))
 			"-DBINARY=${consumer_dir}/${consumer}" "-DGENERATOR=${generator}" "-DCOMPILER=${CMAKE_CXX_COMPILER}"
 			"-DBUILD_TYPE=$<CONFIG>" "-DMSVC_RUNTIME=${CMAKE_MSVC_RUNTIME_LIBRARY}" "-DMODULE=${module}"
 			"-DCTEST=${CMAKE_CTEST_COMMAND}" "-DPLATFORM=${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}"
-			-P "${consumer_script}")
+			"-DCXX_FLAGS=${CMAKE_CXX_FLAGS}" -P "${consumer_script}")
 		set_tests_properties(consumer_${consumer} PROPERTIES FIXTURES_REQUIRED weld_consumer LABELS consumer)
 	endforeach()
 endif()

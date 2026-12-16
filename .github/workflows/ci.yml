@@ -509,8 +509,10 @@ jobs:
             git -C /tmp/vcpkg checkout --quiet "$baseline"
             VCPKG_FORCE_SYSTEM_BINARIES=1 /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
             export VCPKG_ROOT=/tmp/vcpkg VCPKG_FORCE_SYSTEM_BINARIES=1
+            # The base system's libc++ 19 keeps std::jthread and std::stop_token among its experimental features.
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_TOOLCHAIN_FILE=/tmp/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-freebsd \
-              -DVCPKG_MANIFEST_FEATURES=tests -DCMAKE_C_COMPILER=clang21 -DCMAKE_CXX_COMPILER=clang++21
+              -DVCPKG_MANIFEST_FEATURES=tests -DCMAKE_C_COMPILER=clang21 -DCMAKE_CXX_COMPILER=clang++21 \
+              -DCMAKE_CXX_FLAGS=-D_LIBCPP_ENABLE_EXPERIMENTAL
             cmake --build build
             ctest --test-dir build --output-on-failure
