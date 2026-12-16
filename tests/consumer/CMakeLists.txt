@@ -24,7 +24,21 @@ else()
 	endforeach()
 	add_library(weld_header_checks OBJECT ${header_check_sources})
 	target_link_libraries(weld_header_checks PRIVATE weld::weld)
-	set_target_properties(weld_header_checks PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+	# An imported target's include folders are system folders, whose warnings compilers hide; a project that builds
+	# weld as a subproject sees them, so they are checked here with every warning on.
+	set_target_properties(weld_header_checks PROPERTIES CXX_SCAN_FOR_MODULES OFF NO_SYSTEM_FROM_IMPORTED ON
+		COMPILE_WARNING_AS_ERROR ON)
+	if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+		target_compile_options(weld_header_checks PRIVATE /W4 /permissive-)
+	elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+		target_compile_options(weld_header_checks PRIVATE -Weverything -Wno-c++98-compat -Wno-c++98-compat-pedantic
+			-Wno-padded)
+	elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+		target_compile_options(weld_header_checks PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion
+			-Wshadow -Wold-style-cast -Wuseless-cast -Wcast-qual -Wcast-align -Wundef -Wdouble-promotion
+			-Wnull-dereference -Wformat=2 -Wnon-virtual-dtor -Woverloaded-virtual -Wduplicated-cond -Wlogical-op
+			-Wredundant-decls -Wmissing-declarations -Wsuggest-override -Wzero-as-null-pointer-constant -Wextra-semi)
+	endif()
 
 	add_executable(weld_consumer header_main.cpp)
 	target_link_libraries(weld_consumer PRIVATE weld::weld)
