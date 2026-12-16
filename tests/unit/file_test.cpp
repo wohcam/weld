@@ -1,5 +1,6 @@
 #include "core/file_system.hpp"
 #include "engine/memory_io.hpp"
+#include "format/format.hpp"
 #include "test_data.hpp"
 
 #ifdef __linux__
@@ -327,6 +328,35 @@ TEST_F(Files, MapOldFile)
 		EXPECT_EQ(entries(folder_), 4U);
 	}
 }
+
+#if defined(__linux__) || defined(_WIN32)
+// A chunk kept from an earlier apply is still checked as the patch codes it, so resuming refuses what a fresh apply
+// refuses: here the last control byte of chunk 0 is changed, which leaves its entries short of the chunk.
+TEST_F(Files, ResumeChecksTheChunksItKeeps)
+{
+	const Bytes old_data = weld_test::random_bytes(300'000, 8, 64);
+	const Bytes new_data = weld_test::mutate(old_data, 9, 30);
+	std::expected<Bytes, weld::Error> patch =
+		weld::detail::diff(old_data, new_data, {.level = 3, .codec = weld::Codec::kRaw},
+				   {.chunk_size = 32768, .check_buffers = std::nullopt});
+	ASSERT_TRUE(patch.has_value()) << patch.error().detail;
+	const auto decoded = weld::detail::decode_patch(old_data, nullptr, *patch, {}, 1, false);
+	ASSERT_TRUE(decoded.has_value()) << decoded.error().detail;
+	ASSERT_GE(decoded->sections.size(), 2U);
+	const std::span<const std::byte> control = decoded->sections[0][weld::detail::kControl];
+	ASSERT_FALSE(control.empty());
+	const auto at = static_cast<std::size_t>(control.data() + control.size() - 1 - patch->data());
+	(*patch)[at] = static_cast<std::byte>(std::to_integer<unsigned>((*patch)[at]) + 1U);
+	ASSERT_FALSE(weld::apply(old_data, *patch).has_value());
+	write_file(folder_ / "old.bin", old_data);
+	write_file(folder_ / "bad.weld", *patch);
+	write_file(folder_ / "out.bin.weld-partial", new_data);
+	const auto resumed = weld::apply_file(folder_ / "old.bin", folder_ / "bad.weld", folder_ / "out.bin",
+					      {.threads = 4}, {.resume = true});
+	ASSERT_FALSE(resumed.has_value());
+	EXPECT_EQ(resumed.error().code, ErrorCode::kInvalidPatch);
+}
+#endif
 
 #ifdef __linux__
 // Reading a page of a mapped file past its end raises SIGBUS, which the guard turns into an apply error.

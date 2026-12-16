@@ -729,13 +729,20 @@ private:
 		if (failed_.load(std::memory_order_relaxed)) {
 			return;
 		}
+		const std::optional<std::array<std::span<const std::byte>, kSections>> parts = chunk_parts(c);
+		if (!parts) {
+			return;
+		}
+		// A chunk kept from an earlier apply is checked as the patch codes it, so that resuming refuses what a fresh
+		// apply refuses.
+		if (std::optional<Error> error = check_content(c, *parts)) {
+			chunk_errors_[c] = std::move(error);
+			failed_.store(true, std::memory_order_relaxed);
+			return;
+		}
 		if (reuse_ && chunk_hash(c, chunk_bytes(c)) == plan_.chunks[c].hash) {
 			hash_leaves(c);
 			rebuilt(c);
-			return;
-		}
-		const std::optional<std::array<std::span<const std::byte>, kSections>> parts = chunk_parts(c);
-		if (!parts) {
 			return;
 		}
 		if (std::optional<Error> error = rebuild_content(c, *parts)) {
@@ -756,20 +763,25 @@ private:
 		report(options_.progress, Phase::kRebuild, rebuilt_, header_.new_size);
 	}
 
+	std::optional<Error> check_content(std::size_t c,
+					   const std::array<std::span<const std::byte>, kSections> &parts) const
+	{
+		if (const char *wrong = check_sections(parts[kControl], parts[kRuns], parts[kOthers], parts[kLiterals],
+						       header_.old_size, header_.chunk_length(c), header_.control_size);
+		    wrong != nullptr) {
+			return invalid(plan_.frame_at[plan_.chunk_group[c] * kSections], wrong);
+		}
+		return std::nullopt;
+	}
+
 	std::optional<Error> rebuild_content(std::size_t c,
 					     const std::array<std::span<const std::byte>, kSections> &parts)
 	{
 		const std::uint64_t offset = plan_.frame_at[plan_.chunk_group[c] * kSections];
-		const std::uint64_t length = header_.chunk_length(c);
 		const std::span<const std::byte> control = parts[kControl];
 		const std::span<const std::byte> runs_bytes = parts[kRuns];
 		const std::span<const std::byte> others = parts[kOthers];
 		const std::span<const std::byte> literals = parts[kLiterals];
-		if (const char *wrong = check_sections(control, runs_bytes, others, literals, header_.old_size, length,
-						       header_.control_size);
-		    wrong != nullptr) {
-			return invalid(offset, wrong);
-		}
 		Runs runs(runs_bytes);
 		const std::span<std::byte> target = chunk_bytes(c);
 		struct Job {
