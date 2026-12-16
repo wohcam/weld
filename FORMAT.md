@@ -347,7 +347,8 @@ of the three, the earlier on a tie. Otherwise it looks inside old and new for ex
 formats the rules read, each as long as its headers say, pairs each of new with the one of old of its
 format that the general patch copies the most bytes from (one of new per one of old), and writes the
 executable-aware patches with an element per pair whose map is not empty. When new holds the DEFLATE streams of zip
-or gzip members, the general patch is at least a thousandth of new and no memory budget bounds the diff, it also
+or gzip members, the general patch is at least a thousandth of new and no memory budget smaller than old and new
+together bounds `diff_file`, it also
 writes a transformed patch whose new streams are those whose bytes old does not hold as a
 stream and whose recipe rebuilds them, and whose old streams are the others of old, leaving as they are streams that inflate to more than 2^30 bytes,
 and keeps it when it is smaller. Each map comes from votes: in each copy of the patch before it,
