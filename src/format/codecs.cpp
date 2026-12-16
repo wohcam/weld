@@ -332,6 +332,12 @@ std::size_t zstd_compress(std::span<std::byte> out, std::span<const std::byte> i
 
 std::size_t zstd_decompress(std::span<std::byte> out, std::span<const std::byte> in) noexcept
 {
+	ZSTD_frameHeader header{};
+	if (ZSTD_getFrameHeader(&header, in.data(), in.size()) != 0 || header.frameType != ZSTD_frame ||
+	    header.windowSize > (std::uint64_t{1} << 31U) || header.dictID != 0 ||
+	    ZSTD_findFrameCompressedSize(in.data(), in.size()) != in.size()) {
+		return static_cast<std::size_t>(-ZSTD_error_frameParameter_unsupported);
+	}
 	ZSTD_DCtx *context =
 		ZSTD_createDCtx_advanced({.customAlloc = allocate_bytes, .customFree = free_bytes, .opaque = nullptr});
 	if (context == nullptr) {

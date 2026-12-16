@@ -81,7 +81,8 @@ void free_bytes(void *opaque, void *address) noexcept;
 
 // zstd's one-shot compression and decompression: the bytes written, or an error code ZSTD_isError tells. Like every
 // compression context weld makes, theirs come from operator new, which the shared library routes to the allocator
-// weld_set_allocator names.
+// weld_set_allocator names. Decompression takes exactly one frame, with its magic number, that states a window of at
+// most 2^31 bytes and no dictionary.
 std::size_t zstd_compress(std::span<std::byte> out, std::span<const std::byte> in, int level) noexcept;
 std::size_t zstd_decompress(std::span<std::byte> out, std::span<const std::byte> in) noexcept;
 

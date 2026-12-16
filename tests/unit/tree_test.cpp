@@ -630,7 +630,7 @@ TEST(TreePaths, ManifestAllocationsStayWithinTheLimit)
 }
 
 // A manifest's zstd frame may state any window up to 2^31 bytes, the most libzstd decodes, whatever the manifest's
-// size; one of 2^32 is refused.
+// size; a larger one is refused, as is a second frame.
 TEST(TreePaths, ManifestFramesStateAWindowOfAtMostTwoGiB)
 {
 	const Bytes manifest = weld_test::random_bytes(5000, 31, 16);
@@ -647,6 +647,14 @@ TEST(TreePaths, ManifestFramesStateAWindowOfAtMostTwoGiB)
 		const std::size_t made = weld::detail::zstd_decompress(out, frame);
 		EXPECT_EQ(ZSTD_isError(made) == 0 && out == manifest, window_log <= 31) << window_log;
 	}
+	// Window log 31 with a mantissa of 1: 2^31 + 2^28 bytes.
+	frame[5] = static_cast<std::byte>((21U << 3U) | 1U);
+	EXPECT_TRUE(ZSTD_isError(weld::detail::zstd_decompress(out, frame)));
+	frame[5] = static_cast<std::byte>(21U << 3U);
+	Bytes twice = frame;
+	twice.insert(twice.end(), frame.begin(), frame.end());
+	Bytes both(2 * manifest.size());
+	EXPECT_TRUE(ZSTD_isError(weld::detail::zstd_decompress(both, twice)));
 }
 
 TEST(TreePaths, FuzzSeedsDecode)
