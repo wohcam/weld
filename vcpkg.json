@@ -9,14 +9,14 @@
     "liblzma",
     "lz4",
     "xxhash",
-    "zlib",
     "zstd"
   ],
   "features": {
     "tests": {
       "description": "Build the tests",
       "dependencies": [
-        "gtest"
+        "gtest",
+        "zlib"
       ]
     }
   }

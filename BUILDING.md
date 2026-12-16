@@ -8,7 +8,8 @@
   `libstdc++-static` on Fedora), clang-tidy, compiler-rt and llvm (for the sanitiser, fuzz and
   coverage presets), CMake 4.5 or newer, Ninja, and vcpkg at `$VCPKG_ROOT`.
 
-vcpkg installs zstd, xxHash and GoogleTest into the build folder from `vcpkg.json`.
+vcpkg installs BLAKE3, liblzma, LZ4, xxHash and zstd, and for the tests GoogleTest and zlib, into the build
+folder from `vcpkg.json`.
 `third_party/zstd/` holds the decoder sources of the same zstd release, which the build compiles a
 second time for BMI2. When vcpkg's zstd moves to a new release, replace those files with the new
 release's copies, run `python third_party/zstd/names.py`, and update the version check in
@@ -140,8 +141,8 @@ shared library when `WELD_BUILD_SHARED` is on, the `weld` tool, and the CMake pa
 targets `weld::weld`, `weld::c`, `weld::module` and `weld::shared`.
 
 Point a downstream project's `CMAKE_PREFIX_PATH` at the installation and at the matching
-zstd and xxHash installations, or resolve the dependencies through the same vcpkg toolchain
-and triplet. Use one of the following targets:
+BLAKE3, liblzma, LZ4, xxHash and zstd installations, or resolve the dependencies through the
+same vcpkg toolchain and triplet. Use one of the following targets:
 
 ```cmake
 find_package(weld CONFIG REQUIRED)
@@ -151,5 +152,5 @@ target_link_libraries(app PRIVATE weld::weld)    # #include <weld/weld.hpp>
 ```
 
 Visual Studio generator projects use the headers. Match the installed library's MSVC runtime.
-Library consumers need zstd, xxHash and platform threads. GoogleTest is a build-time dependency
-of the tests.
+Library consumers need BLAKE3, liblzma, LZ4, xxHash, zstd and platform threads. GoogleTest and
+zlib are build-time dependencies of the tests.

@@ -2,7 +2,6 @@ find_package(blake3 CONFIG REQUIRED)
 find_package(liblzma CONFIG REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
 find_package(xxHash CONFIG REQUIRED)
-find_package(ZLIB REQUIRED)
 find_package(zstd CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 include(GNUInstallDirs)
@@ -90,7 +89,7 @@ target_compile_definitions(weld PRIVATE WELD_VERSION="${PROJECT_VERSION}" LZ4F_S
 if(WIN32)
 	target_compile_definitions(weld PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
-target_link_libraries(weld PRIVATE BLAKE3::blake3 liblzma::liblzma lz4::lz4 xxHash::xxhash ZLIB::ZLIB zstd::libzstd
+target_link_libraries(weld PRIVATE BLAKE3::blake3 liblzma::liblzma lz4::lz4 xxHash::xxhash zstd::libzstd
 	Threads::Threads)
 weld_target_defaults(weld)
 if(WELD_IPO_ENABLED)
