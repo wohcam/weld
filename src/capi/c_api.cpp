@@ -6,6 +6,7 @@
 #include <weld/c.h>
 #include <weld/error.hpp>
 #include <weld/file.hpp>
+#include <weld/io.hpp>
 #include <weld/patch.hpp>
 #include <weld/tree.hpp>
 #include <weld/version.hpp>
@@ -737,28 +738,8 @@ WELD_C_API int weld_apply(const std::uint8_t *old_data, std::size_t old_size, co
 		if (*parallel) {
 			return done(error);
 		}
-		struct Old {
-			std::span<const std::byte> bytes;
-			std::uint64_t size() const noexcept { return bytes.size(); }
-			bool read(std::uint64_t offset, std::span<std::byte> buffer) const noexcept
-			{
-				if (offset > bytes.size() || buffer.size() > bytes.size() - offset) {
-					return false;
-				}
-				std::ranges::copy(bytes.subspan(static_cast<std::size_t>(offset), buffer.size()),
-						  buffer.begin());
-				return true;
-			}
-		} old_file{old_bytes};
-		std::span<const std::byte> unread = patch_bytes;
-		auto source = [&unread](std::span<std::byte> buffer) -> std::optional<std::size_t> {
-			const std::size_t count = std::min(buffer.size(), unread.size());
-			std::ranges::copy(unread.first(count), buffer.begin());
-			unread = unread.subspan(count);
-			return count;
-		};
 		std::size_t written = 0;
-		auto sink = [&room, &written](std::span<const std::byte> data) {
+		auto sink = [&room, &written](std::span<const std::byte> data) noexcept {
 			if (data.size() > room.size() - written) {
 				return false;
 			}
@@ -766,7 +747,13 @@ WELD_C_API int weld_apply(const std::uint8_t *old_data, std::size_t old_size, co
 			written += data.size();
 			return true;
 		};
-		return result(weld::apply(old_file, source, sink, apply), error);
+		const unsigned threads = weld::detail::thread_count(apply.threads);
+		weld::detail::SpanSource source{patch_bytes};
+		return result(weld::detail::apply_in_memory(
+				      old_bytes, weld::detail::patch_reader(source), weld::detail::writer(sink), apply,
+				      threads > 1 ? weld::detail::apply_threads(patch_bytes.size(), threads)
+						  : weld::detail::ApplyThreads{}),
+			      error);
 	} catch (...) {
 		return fail(error, weld::detail::caught_error());
 	}
