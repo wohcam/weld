@@ -2,6 +2,7 @@ include_guard(GLOBAL)
 
 option(WELD_CLANG_TIDY "Run clang-tidy on weld's sources" OFF)
 option(WELD_HARDENED_STDLIB "Turn on the standard library's precondition checks" OFF)
+option(WELD_WARNINGS_AS_ERRORS "Make warnings in weld's own targets errors" OFF)
 set(WELD_SANITIZERS "" CACHE STRING "Sanitizers to build with: address, undefined, thread")
 option(WELD_FUZZ "Instrument for libFuzzer" OFF)
 option(WELD_COVERAGE "Build with Clang source-based coverage" OFF)

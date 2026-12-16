@@ -47,8 +47,9 @@ Each name is a configure, build, test and workflow preset; build folders are `bu
 `tidy` is only a configure and build preset: a clang-cl debug configuration without the module,
 whose `build/tidy/compile_commands.json` is for a whole-tree
 `run-clang-tidy -p build/tidy -extra-arg=/EHsc`.
-Warnings are errors. Debug and fuzz builds turn on the standard library's precondition checks
-(`_MSVC_STL_HARDENING` or `_GLIBCXX_ASSERTIONS`). Windows builds link the static CRT, as the
+The presets make warnings in weld's own targets errors (`WELD_WARNINGS_AS_ERRORS`); a build configured without them,
+such as a package manager's, reports warnings without failing. Debug and fuzz builds turn on the standard library's
+precondition checks (`_MSVC_STL_HARDENING` or `_GLIBCXX_ASSERTIONS`). Windows builds link the static CRT, as the
 `x64-windows-static` triplet does.
 
 Outside the sanitiser, fuzz and coverage presets, the `consumer_*` tests install the build into
@@ -96,6 +97,7 @@ cd build/clang-fuzz/tests/fuzz
 | `WELD_IMPORT_STD` | on where `WELD_BUILD_MODULE` is and CMake discovers stdlib module metadata (`CMAKE_CXX_STDLIB_MODULES_JSON`), except Windows sanitiser and fuzz builds | weld's own sources use `import std;` |
 | `WELD_CLANG_TIDY` | off | Run clang-tidy on weld's sources |
 | `WELD_HARDENED_STDLIB` | off | Standard library precondition checks |
+| `WELD_WARNINGS_AS_ERRORS` | off; on in every preset | Warnings in weld's own targets are errors |
 | `WELD_SANITIZERS` | empty | `address`, `undefined`, `thread` |
 | `WELD_FUZZ` | off | libFuzzer instrumentation (Clang, clang-cl) |
 | `WELD_COVERAGE` | off | Clang source-based coverage and the `coverage_report` test |

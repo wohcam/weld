@@ -1,7 +1,7 @@
 include_guard(GLOBAL)
 
 function(weld_target_defaults target)
-	set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF COMPILE_WARNING_AS_ERROR ON)
+	set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF COMPILE_WARNING_AS_ERROR ${WELD_WARNINGS_AS_ERRORS})
 	if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
 		target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
 		if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
