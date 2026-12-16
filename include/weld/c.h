@@ -30,6 +30,8 @@
 
 #include <weld/version.h>
 
+/* A function added after 1.0.0 follows a comment line that reads "since 1.N", which puts it in the shared library's
+   version node WELD_1.N; the others are in WELD_1.0. */
 #if defined(WELD_C_EXPORTS) && defined(_WIN32)
 #define WELD_C_API __declspec(dllexport)
 #elif defined(WELD_C_EXPORTS)
