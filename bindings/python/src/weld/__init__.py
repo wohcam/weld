@@ -199,6 +199,8 @@ _signatures = {
     "weld_verify": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_size_t, _P(_ApplyOptions), _P(_PatchInfo), _P(_Error)]),
     "weld_apply": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                                   ctypes.c_size_t, _P(_ApplyOptions), _P(_Error)]),
+    "weld_apply_size": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_size_t, _P(_ApplyOptions), _P(ctypes.c_uint64),
+                                       _P(_Error)]),
     "weld_diff_buffer": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, _P(_u8p),
                                         _P(ctypes.c_size_t), _P(_DiffOptions), _P(_Error)]),
     "weld_inspect_file": (ctypes.c_int, [_c, _P(_PatchInfo), _P(_Error)]),
@@ -405,7 +407,14 @@ def apply_into(old: Buffer, patch: Buffer, out: Buffer, *, threads: int = 0, mem
 
 def apply(old: Buffer, patch: Buffer, **options) -> bytearray:
     """The new file that the patch makes from old."""
-    out = bytearray(inspect(patch).new_size)
+    call = _Call(None, None)
+    limits = _apply_options(call, 0, options.get("memory_limit", 0), True)
+    data = _Bytes(patch)
+    size = ctypes.c_uint64()
+    error = _Error()
+    call.check(_lib.weld_apply_size(data.pointer, data.size, ctypes.byref(limits), ctypes.byref(size),
+                                    ctypes.byref(error)), error)
+    out = bytearray(size.value)
     apply_into(old, patch, out, **options)
     return out
 

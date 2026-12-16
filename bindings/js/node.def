@@ -17,6 +17,7 @@ EXPORTS
 	napi_define_properties
 	napi_delete_async_work
 	napi_delete_reference
+	napi_get_and_clear_last_exception
 	napi_get_boolean
 	napi_get_buffer_info
 	napi_get_cb_info

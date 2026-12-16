@@ -63,6 +63,9 @@ public class DeltaTests
         error = Assert.Throws<WeldException>(() => Delta.Apply(wrong, patch));
         Assert.Equal(ErrorCode.OldMismatch, error.Code);
         Assert.NotEmpty(error.Detail);
+        var limited = new ApplyOptions { MemoryLimit = (ulong)New.Length - 1 };
+        error = Assert.Throws<WeldException>(() => Delta.Apply(Old, patch, limited));
+        Assert.Equal(ErrorCode.Limits, error.Code);
     }
 
     [Fact]

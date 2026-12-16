@@ -170,6 +170,10 @@ internal static unsafe partial class Native
     internal static partial int Apply(byte* old, nuint oldSize, byte* patch, nuint patchSize, byte* output,
         nuint outputSize, ApplyOptions* options, Error* error);
 
+    [LibraryImport(Library, EntryPoint = "weld_apply_size")]
+    internal static partial int ApplySize(byte* patch, nuint patchSize, ApplyOptions* options, ulong* newSize,
+        Error* error);
+
     [LibraryImport(Library, EntryPoint = "weld_diff_buffer")]
     internal static partial int DiffBuffer(byte* old, nuint oldSize, byte* next, nuint newSize, IntPtr* patch,
         nuint* patchSize, DiffOptions* options, Error* error);

@@ -83,10 +83,10 @@ export declare function applyFile(oldPath: string, patchPath: string, newPath: s
   options?: ApplyOptions & { overwrite?: boolean }): void;
 export declare function applyInPlace(path: string, patchPath: string, options?: ApplyOptions): void;
 export declare function inspectFile(patchPath: string): PatchInfo;
-export declare function verifyFile(patchPath: string, oldPath?: string): PatchInfo;
+export declare function verifyFile(patchPath: string, oldPath?: string | null, options?: ApplyOptions): PatchInfo;
 export declare function diffTree(oldTree: string, newTree: string, patchPath: string,
   options?: DiffOptions & { overwrite?: boolean; times?: boolean }): void;
 export declare function applyTree(tree: string, patchPath: string, options?: ApplyOptions & { backup?: boolean }): void;
 export declare function rollbackTree(tree: string): void;
 export declare function inspectTree(patchPath: string): TreeInfo;
-export declare function verifyTree(patchPath: string, oldTree?: string): TreeInfo;
+export declare function verifyTree(patchPath: string, oldTree?: string | null, options?: ApplyOptions): TreeInfo;

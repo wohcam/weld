@@ -227,8 +227,18 @@ public enum Weld {
 
     /// The new file that the patch makes from old.
     public static func apply(_ old: Data, _ patch: Data, options: ApplyOptions = ApplyOptions()) throws -> Data {
-        var out = Data(count: Int(try inspect(patch).newSize))
+        var size: UInt64 = 0
         var error = weld_error()
+        let sized = withApplyOptions(options) { raw in
+            patch.withUnsafeBytes { p in
+                weld_apply_size(p.bindMemory(to: UInt8.self).baseAddress, p.count, raw, &size, &error)
+            }
+        }
+        try check(sized, &error)
+        guard let count = Int(exactly: size) else {
+            throw WeldError(code: .limits, offset: 0, detail: "the new file does not fit in memory")
+        }
+        var out = Data(count: count)
         let status = withApplyOptions(options) { raw in
             old.withUnsafeBytes { o in
                 patch.withUnsafeBytes { p in

@@ -82,6 +82,9 @@ public final class WeldTest {
         byte[] wrong = old.clone();
         wrong[11] ^= 1;
         check(codeOf(() -> Weld.apply(wrong, patch, null)) == Weld.ErrorCode.OLD_MISMATCH, "wrong old file");
+        Weld.ApplyOptions limited = new Weld.ApplyOptions();
+        limited.memoryLimit = Weld.inspect(patch).newSize() - 1;
+        check(codeOf(() -> Weld.apply(old, patch, limited)) == Weld.ErrorCode.LIMITS, "a new file over the limit");
 
         List<Weld.Phase> phases = new ArrayList<>();
         Weld.DiffOptions watched = new Weld.DiffOptions();

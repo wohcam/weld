@@ -149,6 +149,13 @@ mod sys {
             options: *const ApplyOptions,
             error: *mut Error,
         ) -> c_int;
+        pub fn weld_apply_size(
+            patch: *const u8,
+            patch_size: usize,
+            options: *const ApplyOptions,
+            new_size: *mut u64,
+            error: *mut Error,
+        ) -> c_int;
         pub fn weld_diff_buffer(
             old: *const u8,
             old_size: usize,
@@ -676,7 +683,13 @@ pub fn apply_into(
 
 /// The new file that `patch` makes from `old`.
 pub fn apply(old: &[u8], patch: &[u8], options: &ApplyOptions<'_>) -> Result<Vec<u8>> {
-    let size = usize::try_from(inspect(patch)?.new_size).map_err(|_| Error {
+    let raw = raw_apply_options(options, &None);
+    let mut new_size = 0u64;
+    let mut error = new_error();
+    let status =
+        unsafe { sys::weld_apply_size(patch.as_ptr(), patch.len(), &raw, &mut new_size, &mut error) };
+    check(status, &error)?;
+    let size = usize::try_from(new_size).map_err(|_| Error {
         code: ErrorCode::Limits,
         offset: 0,
         detail: "the new file does not fit in memory".into(),

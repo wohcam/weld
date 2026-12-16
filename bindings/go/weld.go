@@ -20,8 +20,10 @@ void *weld_go_context(uintptr_t handle);
 import "C"
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"runtime/cgo"
 	"sync"
 	"unsafe"
@@ -340,7 +342,7 @@ func Diff(ctx context.Context, old, next []byte, options *DiffOptions) ([]byte, 
 	if err := c.check(status, &cerr); err != nil {
 		return nil, err
 	}
-	return C.GoBytes(unsafe.Pointer(patch), C.int(size)), nil
+	return bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(patch)), size)), nil
 }
 
 func Inspect(patch []byte) (PatchInfo, error) {
@@ -380,11 +382,20 @@ func ApplyInto(ctx context.Context, old, patch, out []byte, options *ApplyOption
 
 // Apply returns the new file that patch makes from old.
 func Apply(ctx context.Context, old, patch []byte, options *ApplyOptions) ([]byte, error) {
-	info, err := Inspect(patch)
-	if err != nil {
+	var raw C.weld_apply_options
+	raw.size = C.size_t(unsafe.Sizeof(raw))
+	if options != nil {
+		raw.memory_limit = C.uint64_t(options.MemoryLimit)
+	}
+	var size C.uint64_t
+	var cerr C.weld_error
+	if err := check(C.weld_apply_size(bytesOf(patch), C.size_t(len(patch)), &raw, &size, &cerr), &cerr); err != nil {
 		return nil, err
 	}
-	out := make([]byte, info.NewSize)
+	if uint64(size) > uint64(math.MaxInt) {
+		return nil, &Error{Code: Limits, Detail: "the new file does not fit in memory"}
+	}
+	out := make([]byte, int(size))
 	if err := ApplyInto(ctx, old, patch, out, options); err != nil {
 		return nil, err
 	}

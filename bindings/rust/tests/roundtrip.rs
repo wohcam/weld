@@ -90,6 +90,12 @@ fn errors() {
     let error = weld::apply(&wrong, &patch, &weld::ApplyOptions::default()).unwrap_err();
     assert_eq!(error.code, weld::ErrorCode::OldMismatch);
     assert!(!error.detail.is_empty());
+    let limited = weld::ApplyOptions {
+        memory_limit: weld::inspect(&patch).unwrap().new_size - 1,
+        ..Default::default()
+    };
+    let error = weld::apply(&old, &patch, &limited).unwrap_err();
+    assert_eq!(error.code, weld::ErrorCode::Limits);
 }
 
 #[test]

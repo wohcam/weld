@@ -51,6 +51,14 @@ test('errors', () => {
   const wrong = Buffer.from(oldData);
   wrong[13] ^= 1;
   assert.throws(() => weld.apply(wrong, patch), (error) => error.weldCode === weld.ErrorCode.OLD_MISMATCH);
+  const limited = { memoryLimit: newData.length - 1 };
+  assert.throws(() => weld.apply(oldData, patch, limited), (error) => error.weldCode === weld.ErrorCode.LIMITS);
+});
+
+test('an asynchronous apply over the limit is rejected', async () => {
+  const patch = weld.diff(oldData, newData);
+  await assert.rejects(weld.applyAsync(oldData, patch, { memoryLimit: newData.length - 1 }),
+    (error) => error.weldCode === weld.ErrorCode.LIMITS);
 });
 
 test('asynchronous calls report progress and stop when cancelled', async () => {

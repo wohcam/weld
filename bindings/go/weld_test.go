@@ -83,6 +83,11 @@ func TestErrors(t *testing.T) {
 	if _, err := weld.Apply(nil, wrong, patch, nil); code(err) != weld.OldMismatch {
 		t.Fatalf("apply: %v", err)
 	}
+	info, _ := weld.Inspect(patch)
+	limited := &weld.ApplyOptions{MemoryLimit: info.NewSize - 1}
+	if _, err := weld.Apply(nil, old, patch, limited); code(err) != weld.Limits {
+		t.Fatalf("apply over the limit: %v", err)
+	}
 }
 
 func TestProgressAndCancel(t *testing.T) {

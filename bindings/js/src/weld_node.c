@@ -65,6 +65,7 @@ static int bytes_of(napi_env env, napi_value value, const uint8_t **data, size_t
 		napi_value array_buffer;
 		if (napi_get_typedarray_info(env, value, &type, &length, &raw, &array_buffer, &offset) != napi_ok ||
 		    type != napi_uint8_array) {
+			napi_throw_type_error(env, NULL, "expected a Buffer or Uint8Array");
 			return 0;
 		}
 		*data = (const uint8_t *)raw;
@@ -334,25 +335,22 @@ static napi_value js_apply(napi_env env, napi_callback_info call)
 	napi_value argv[3], out;
 	const uint8_t *old_data = NULL, *patch = NULL;
 	size_t old_size = 0, patch_size = 0;
-	weld_patch_info info;
+	uint64_t new_size = 0;
 	weld_apply_options options;
 	weld_error error;
 	void *room;
 	int status;
 	CHECK_NAPI(napi_get_cb_info(env, call, &argc, argv, NULL, NULL));
-	if (argc < 2 || !bytes_of(env, argv[0], &old_data, &old_size) || !bytes_of(env, argv[1], &patch, &patch_size)) {
+	if (!bytes_of(env, argv[0], &old_data, &old_size) || !bytes_of(env, argv[1], &patch, &patch_size)) {
 		return NULL;
 	}
-	memset(&info, 0, sizeof info);
-	info.size = sizeof info;
-	status = weld_inspect(patch, patch_size, &info, &error);
+	read_apply_options(env, argc > 2 ? argv[2] : argv[0], &options);
+	status = weld_apply_size(patch, patch_size, &options, &new_size, &error);
 	if (status != WELD_OK) {
 		return throw_weld(env, status, &error);
 	}
-	CHECK_NAPI(napi_create_buffer(env, (size_t)info.new_size, &room, &out));
-	read_apply_options(env, argc > 2 ? argv[2] : argv[0], &options);
-	status = weld_apply(old_data, old_size, patch, patch_size, (uint8_t *)room, (size_t)info.new_size, &options,
-			    &error);
+	CHECK_NAPI(napi_create_buffer(env, (size_t)new_size, &room, &out));
+	status = weld_apply(old_data, old_size, patch, patch_size, (uint8_t *)room, (size_t)new_size, &options, &error);
 	return status == WELD_OK ? out : throw_weld(env, status, &error);
 }
 
@@ -489,23 +487,28 @@ static napi_value start_job(napi_env env, napi_callback_info call, int apply)
 		}
 	}
 	if (apply) {
-		weld_patch_info info;
+		uint64_t new_size = 0;
 		weld_error error;
-		napi_value out;
+		napi_value out, pending;
 		void *room;
 		int status;
-		memset(&info, 0, sizeof info);
-		info.size = sizeof info;
-		status = weld_inspect(j->other, j->other_size, &info, &error);
-		if (status != WELD_OK || napi_create_buffer(env, (size_t)info.new_size, &room, &out) != napi_ok) {
-			j->status = status != WELD_OK ? status : WELD_ERROR_OUT_OF_MEMORY;
+		read_apply_options(env, argc > 2 ? argv[2] : argv[0], &j->apply_options);
+		status = weld_apply_size(j->other, j->other_size, &j->apply_options, &new_size, &error);
+		if (status == WELD_OK && napi_create_buffer(env, (size_t)new_size, &room, &out) != napi_ok) {
+			napi_get_and_clear_last_exception(env, &pending);
+			status = WELD_ERROR_OUT_OF_MEMORY;
+			error.code = status;
+			error.offset = 0;
+			strcpy(error.detail, "out of memory");
+		}
+		if (status != WELD_OK) {
+			j->status = status;
 			j->error = error;
 		} else {
 			j->out = (uint8_t *)room;
-			j->out_size = (size_t)info.new_size;
+			j->out_size = (size_t)new_size;
 			napi_create_reference(env, out, 1, &j->refs[2]);
 		}
-		read_apply_options(env, argc > 2 ? argv[2] : argv[0], &j->apply_options);
 		if (j->progress != NULL) {
 			j->apply_options.progress = queue_progress;
 			j->apply_options.progress_context = j;

@@ -52,6 +52,9 @@ class Buffers(unittest.TestCase):
             weld.apply(wrong, patch)
         self.assertEqual(raised.exception.code, weld.ErrorCode.OLD_MISMATCH)
         self.assertTrue(raised.exception.detail)
+        with self.assertRaises(weld.WeldError) as raised:
+            weld.apply(self.old, patch, memory_limit=len(self.new) - 1)
+        self.assertEqual(raised.exception.code, weld.ErrorCode.LIMITS)
 
     def test_progress_and_cancel(self):
         seen = []

@@ -1,4 +1,5 @@
 #include "core/error.hpp"
+#include "core/memory.hpp"
 #include "core/parallel.hpp"
 #include "engine/memory_io.hpp"
 
@@ -766,6 +767,34 @@ WELD_C_API int weld_apply(const std::uint8_t *old_data, std::size_t old_size, co
 			return true;
 		};
 		return result(weld::apply(old_file, source, sink, apply), error);
+	} catch (...) {
+		return fail(error, weld::detail::caught_error());
+	}
+}
+
+WELD_C_API int weld_apply_size(const std::uint8_t *patch, std::size_t patch_size, const weld_apply_options *options,
+			       std::uint64_t *new_size, weld_error *error)
+{
+	if ((patch == nullptr && patch_size != 0) || new_size == nullptr) {
+		return null_argument(error, "the patch or the output is null");
+	}
+	*new_size = 0;
+	try {
+		weld_apply_options given{};
+		if (const int status = read_options(options, given, error); status != WELD_OK) {
+			return status;
+		}
+		const std::expected<weld::PatchInfo, weld::Error> info = weld::inspect(bytes_of(patch, patch_size));
+		if (!info) {
+			return fail(error, info.error());
+		}
+		const std::uint64_t limit = given.memory_limit != 0 ? given.memory_limit
+								    : weld::detail::default_apply_memory_limit();
+		if (info->new_size > limit) {
+			return fail(error, WELD_ERROR_LIMITS, 0, "the patch needs more memory than the limit allows");
+		}
+		*new_size = info->new_size;
+		return done(error);
 	} catch (...) {
 		return fail(error, weld::detail::caught_error());
 	}

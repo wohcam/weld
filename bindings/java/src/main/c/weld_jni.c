@@ -258,6 +258,21 @@ JNIEXPORT jobject JNICALL Java_weld_Weld_verifyBuffer(JNIEnv *env, jclass type, 
 	return status == WELD_OK ? patch_info(env, &info) : NULL;
 }
 
+JNIEXPORT jlong JNICALL Java_weld_Weld_applySize(JNIEnv *env, jclass type, jbyteArray patch_array, jlongArray settings)
+{
+	weld_apply_options options;
+	weld_error error;
+	bytes patch = borrow(env, patch_array);
+	uint64_t size = 0;
+	int status;
+	(void)type;
+	apply_settings(env, settings, &options);
+	status = weld_apply_size((const uint8_t *)patch.data, patch.size, &options, &size, &error);
+	give_back(env, patch, 0);
+	end(env, NULL, status, &error);
+	return (jlong)size;
+}
+
 JNIEXPORT void JNICALL Java_weld_Weld_applyBuffer(JNIEnv *env, jclass type, jbyteArray old_array,
 						  jbyteArray patch_array, jbyteArray out_array, jlongArray settings,
 						  jobject progress)

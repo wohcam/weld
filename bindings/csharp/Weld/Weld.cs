@@ -327,7 +327,19 @@ public static unsafe class Delta
     public static byte[] Apply(ReadOnlySpan<byte> oldData, ReadOnlySpan<byte> patch, ApplyOptions? options = null,
         CancellationToken cancellation = default)
     {
-        var output = new byte[checked((int)Inspect(patch).NewSize)];
+        ulong size = 0;
+        using (var call = new Call(null, default))
+        {
+            Native.ApplyOptions raw = MakeApplyOptions(options, call);
+            Native.Error error;
+            int status;
+            fixed (byte* bytes = patch)
+            {
+                status = Native.ApplySize(bytes, (nuint)patch.Length, &raw, &size, &error);
+            }
+            call.Check(status, error);
+        }
+        var output = new byte[checked((int)size)];
         ApplyInto(oldData, patch, output, options, cancellation);
         return output;
     }

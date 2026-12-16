@@ -57,6 +57,9 @@ final class WeldTests: XCTestCase {
         var wrong = old
         wrong[17] ^= 1
         XCTAssertEqual(code { _ = try Weld.apply(wrong, patch) }, .oldMismatch)
+        var limited = ApplyOptions()
+        limited.memoryLimit = try Weld.inspect(patch).newSize - 1
+        XCTAssertEqual(code { _ = try Weld.apply(old, patch, options: limited) }, .limits)
     }
 
     func testProgressAndCancel() async throws {

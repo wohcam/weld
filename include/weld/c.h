@@ -283,6 +283,11 @@ WELD_C_API int weld_verify(const uint8_t *patch, size_t patch_size, const weld_a
 WELD_C_API int weld_apply(const uint8_t *old_data, size_t old_size, const uint8_t *patch, size_t patch_size,
 			  uint8_t *out, size_t out_size, const weld_apply_options *options, weld_error *error);
 
+/* The new size weld_apply's out must hold, for a caller that allocates it as weld::apply on spans would: LIMITS when
+   it is more than options->memory_limit allows, or a safe share of physical memory when that is 0. */
+WELD_C_API int weld_apply_size(const uint8_t *patch, size_t patch_size, const weld_apply_options *options,
+			       uint64_t *new_size, weld_error *error);
+
 /* Writes a patch from old to new through write, after checking that it applies. */
 WELD_C_API int weld_diff(const uint8_t *old_data, size_t old_size, const uint8_t *new_data, size_t new_size,
 			 weld_write_fn write, void *write_context, const weld_diff_options *options, weld_error *error);

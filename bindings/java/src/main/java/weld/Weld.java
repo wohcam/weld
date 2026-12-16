@@ -164,7 +164,7 @@ public final class Weld {
     /** The new file that the patch makes from oldData. */
     public static byte[] apply(byte[] oldData, byte[] patch, ApplyOptions options) {
         ApplyOptions o = options != null ? options : new ApplyOptions();
-        byte[] out = new byte[Math.toIntExact(inspect(patch).newSize())];
+        byte[] out = new byte[Math.toIntExact(applySize(patch, applySettings(o)))];
         applyBuffer(oldData, patch, out, applySettings(o), o.progress);
         return out;
     }
@@ -241,6 +241,8 @@ public final class Weld {
     private static native PatchInfo inspectBuffer(byte[] patch);
 
     private static native PatchInfo verifyBuffer(byte[] patch);
+
+    private static native long applySize(byte[] patch, long[] settings);
 
     private static native void applyBuffer(byte[] oldData, byte[] patch, byte[] out, long[] settings,
             ProgressListener progress);

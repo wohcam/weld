@@ -177,6 +177,16 @@ TEST(CInterface, DiffsAndAppliesBuffers)
 			<< static_cast<const char *>(error.detail);
 		EXPECT_EQ(out, new_data);
 	}
+
+	std::uint64_t size = 1;
+	ASSERT_EQ(weld_apply_size(data_of(patch), patch.size(), nullptr, &size, &error), WELD_OK);
+	EXPECT_EQ(size, new_data.size());
+	weld_apply_options limited{};
+	weld_apply_options_init(&limited, sizeof(limited));
+	limited.memory_limit = new_data.size() - 1;
+	EXPECT_EQ(weld_apply_size(data_of(patch), patch.size(), &limited, &size, &error), WELD_ERROR_LIMITS);
+	EXPECT_EQ(size, 0U);
+	EXPECT_EQ(weld_apply_size(data_of(patch), patch.size(), nullptr, nullptr, &error), WELD_ERROR_INVALID_ARGUMENT);
 }
 
 TEST(CInterface, InitFunctionsZeroTheSizeTheyAreGiven)
