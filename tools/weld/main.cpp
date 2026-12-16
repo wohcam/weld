@@ -318,7 +318,8 @@ int run(std::span<char *> argv)
 		std::expected<weld::PatchInfo, weld::Error> file = weld::inspect_file(arguments.paths[0]);
 		if (!file && file.error().code == weld::ErrorCode::kUnsupported) {
 			std::expected<weld::TreeInfo, weld::Error> tree = weld::inspect_tree(arguments.paths[0]);
-			if (tree) {
+			// inspect_tree reports a patch of one file as an invalid argument; any other answer is the tree's.
+			if (tree || tree.error().code != weld::ErrorCode::kInvalidArgument) {
 				return tree_info(tree);
 			}
 		}
