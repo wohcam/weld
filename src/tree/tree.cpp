@@ -637,6 +637,41 @@ bool present(const fs::path &place) noexcept
 	return type_of(place) != EntryType::kNone;
 }
 
+// Removing a folder removes nothing it holds, so an update refuses to start while a folder it removes holds an entry
+// it does not remove.
+std::expected<void, Error> check_removed_folders(const Manifest &manifest, Places &places)
+{
+	const std::span<const OldEntry> olds = manifest.old_entries;
+	for (const OldEntry &folder : olds) {
+		if (folder.kind != EntryKind::kFolder || (folder.roles & kRemoved) == 0) {
+			continue;
+		}
+		std::expected<fs::path, Error> place = places.at(folder.path);
+		if (!place) {
+			return std::unexpected(std::move(place.error()));
+		}
+		if (type_of(*place) != EntryType::kFolder) {
+			continue;
+		}
+		std::error_code error;
+		for (fs::directory_iterator it(*place, error), end; !error && it != end; it.increment(error)) {
+			const std::string child = folder.path + "/" + text_of(it->path().filename());
+			const auto listed =
+				std::ranges::lower_bound(olds, std::string_view(child), {},
+							 [](const OldEntry &e) { return std::string_view(e.path); });
+			if (listed == olds.end() || listed->path != child || (listed->roles & kRemoved) == 0) {
+				return std::unexpected(
+					failed(ErrorCode::kOldMismatch, child,
+					       "it is inside a folder the update removes, which leaves it"));
+			}
+		}
+		if (error) {
+			return std::unexpected(system_error("cannot list", *place, error));
+		}
+	}
+	return {};
+}
+
 // Deletes place and, when it is a folder, all it holds, never following a link.
 std::expected<void, Error> remove_tree(const fs::path &place)
 {
@@ -1413,6 +1448,10 @@ std::expected<void, Error> run_apply(const fs::path &tree, const fs::path &patch
 				   path_text(tree) + " is being rolled back: finish that with rollback_tree"));
 	}
 	if (!*found) {
+		Places places(tree);
+		if (std::expected<void, Error> checked = check_removed_folders(patch->manifest, places); !checked) {
+			return checked;
+		}
 		if (std::expected<void, Error> begun = update.begin(*patch); !begun) {
 			return begun;
 		}
@@ -1487,6 +1526,9 @@ std::expected<void, Error> check_old_tree(const TreePatch &patch, const fs::path
 			donors.push_back(std::move(*place));
 			sizes.push_back(entry.size);
 		}
+	}
+	if (std::expected<void, Error> checked = check_removed_folders(manifest, places); !checked) {
+		return checked;
 	}
 	std::vector<std::byte> old_files(static_cast<std::size_t>(patch.inner_info.old_size));
 	if (std::expected<void, Error> read = read_files(donors, sizes, old_files, workers, options.stop); !read) {

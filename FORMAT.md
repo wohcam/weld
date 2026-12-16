@@ -402,6 +402,10 @@ The old list names only the old entries an update touches: those it removes, tho
 whose attributes change; every other entry of the old tree that the new tree holds is a new entry of source 0. An old
 entry that stays must be a new entry of its kind with source 0, one that is removed must not be, and a new entry of
 another source may take the place of an old entry only when that one is removed. Every new entry inside a folder follows a new entry for that folder.
+An old entry that the update neither removes, reads, restyles nor copies makes the patch invalid. Removing a folder
+removes nothing inside it: every old entry inside a removed folder is in the old list and removed too, so a new entry
+of source 0 inside a removed old folder makes the patch invalid, and an applier refuses to start an update while a
+folder it removes holds any entry the old list does not remove.
 
 An applier holds the tree patch, the manifest and what the manifest's entries decode to. weld takes from its memory
 limit, less the patch's and the manifest's bytes, a fixed size per old and per new entry as it reads each count, and

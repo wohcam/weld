@@ -207,10 +207,11 @@ std::optional<EntryKind> kind_of(std::uint64_t value) noexcept
 	return static_cast<EntryKind>(value);
 }
 
-const char *check_lists(const Manifest &manifest) noexcept
+const char *check_lists(const Manifest &manifest)
 {
 	const std::span<const OldEntry> olds = manifest.old_entries;
 	const std::span<const NewEntry> news = manifest.new_entries;
+	std::vector<bool> copied(olds.size());
 	for (const OldEntry &old : olds) {
 		const NewEntry *now = find(news, old.path);
 		if ((old.roles & kRemoved) == 0 &&
@@ -234,14 +235,30 @@ const char *check_lists(const Manifest &manifest) noexcept
 				return "a new entry is not inside a folder of the new tree";
 			}
 		}
+		if (entry.source == Source::kKeep) {
+			for (std::string_view up = parent; !up.empty(); up = parent_of(up)) {
+				const OldEntry *above = find(olds, up);
+				if (above != nullptr && (above->roles & kRemoved) != 0) {
+					return "a kept entry is inside a folder that is removed";
+				}
+			}
+		}
 		if (entry.source == Source::kOld &&
 		    (entry.from >= olds.size() || olds[entry.from].kind != EntryKind::kFile ||
 		     olds[entry.from].size != entry.size)) {
 			return "a new file copies an old entry that is not a file of its size";
 		}
+		if (entry.source == Source::kOld) {
+			copied[static_cast<std::size_t>(entry.from)] = true;
+		}
 		if (entry.source == Source::kNew && (entry.from >= i || news[entry.from].kind != EntryKind::kFile ||
 						     news[entry.from].size != entry.size)) {
 			return "a new file copies an entry that is not an earlier file of its size";
+		}
+	}
+	for (std::size_t k = 0; k < olds.size(); ++k) {
+		if (olds[k].roles == 0 && !copied[k]) {
+			return "the old list names an entry the update does not touch";
 		}
 	}
 	return nullptr;

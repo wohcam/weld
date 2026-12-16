@@ -433,6 +433,22 @@ TEST_F(Trees, VerifiesAgainstTheOldTree)
 	EXPECT_FALSE(has_update_folder(work()));
 }
 
+// The patch removes gone_dir and the x.txt it held; an entry it does not know of in gone_dir stops the update before it
+// changes anything, as removing the folder would not remove it.
+TEST_F(Trees, RefusesARemovedFolderThatHoldsMore)
+{
+	copy_tree(old_tree(), work());
+	write_file(work() / "gone_dir" / "extra.txt", weld_test::random_bytes(100, 23, 30));
+	const std::expected<weld::TreeInfo, weld::Error> checked = weld::verify_tree(patch(), work());
+	ASSERT_FALSE(checked);
+	EXPECT_EQ(checked.error().code, ErrorCode::kOldMismatch);
+	const std::expected<void, weld::Error> refused = weld::apply_tree(work(), patch());
+	ASSERT_FALSE(refused);
+	EXPECT_EQ(refused.error().code, ErrorCode::kOldMismatch);
+	EXPECT_TRUE(fs::exists(work() / "gone_dir" / "x.txt"));
+	EXPECT_FALSE(has_update_folder(work()));
+}
+
 TEST_F(Trees, KeepsFilesAndPatchesApart)
 {
 	const fs::path file_patch = folder_ / "file.weld";
@@ -543,6 +559,47 @@ TEST(TreePaths, ManifestRefusesPathsThatLeaveTheTree)
 	EXPECT_TRUE(weld::detail::decode_manifest(weld::detail::encode_manifest(manifest)));
 }
 
+// A folder that is removed takes what it holds with it, so nothing inside it can be kept, even when it is made again.
+TEST(TreePaths, ManifestRefusesAKeptEntryInARemovedFolder)
+{
+	using weld::detail::EntryKind;
+	using weld::detail::Manifest;
+	using weld::detail::NewEntry;
+	using weld::detail::OldEntry;
+	using weld::detail::Source;
+	Manifest manifest;
+	manifest.old_entries.push_back(
+		OldEntry{.path = "a", .kind = EntryKind::kFolder, .roles = weld::detail::kRemoved});
+	manifest.new_entries.push_back(NewEntry{.path = "a", .kind = EntryKind::kFolder, .source = Source::kMake});
+	manifest.new_entries.push_back(NewEntry{.path = "a/b", .kind = EntryKind::kFolder, .source = Source::kMake});
+	EXPECT_TRUE(weld::detail::decode_manifest(weld::detail::encode_manifest(manifest)));
+	manifest.new_entries.push_back(NewEntry{.path = "a/b/k", .kind = EntryKind::kFile, .source = Source::kKeep});
+	const std::expected<Manifest, weld::Error> decoded =
+		weld::detail::decode_manifest(weld::detail::encode_manifest(manifest));
+	ASSERT_FALSE(decoded);
+	EXPECT_EQ(decoded.error().code, ErrorCode::kInvalidPatch);
+}
+
+// The old list names only what the update touches: an entry it neither removes, reads, restyles nor copies is refused.
+TEST(TreePaths, ManifestRefusesAnUntouchedOldEntry)
+{
+	using weld::detail::EntryKind;
+	using weld::detail::Manifest;
+	using weld::detail::NewEntry;
+	using weld::detail::OldEntry;
+	using weld::detail::Source;
+	Manifest manifest;
+	manifest.old_entries.push_back(OldEntry{.path = "s", .kind = EntryKind::kFile, .size = 3});
+	manifest.new_entries.push_back(NewEntry{.path = "s", .kind = EntryKind::kFile, .source = Source::kKeep});
+	const std::expected<Manifest, weld::Error> untouched =
+		weld::detail::decode_manifest(weld::detail::encode_manifest(manifest));
+	ASSERT_FALSE(untouched);
+	EXPECT_EQ(untouched.error().code, ErrorCode::kInvalidPatch);
+	manifest.new_entries.push_back(
+		NewEntry{.path = "t", .kind = EntryKind::kFile, .source = Source::kOld, .from = 0, .size = 3});
+	EXPECT_TRUE(weld::detail::decode_manifest(weld::detail::encode_manifest(manifest)));
+}
+
 // Permission bits come with bit 9 and Windows attribute bits with bit 13, in old and new entries alike.
 TEST(TreePaths, ManifestRefusesAttributesNoSystemStated)
 {
@@ -554,8 +611,10 @@ TEST(TreePaths, ManifestRefusesAttributesNoSystemStated)
 	const auto decodes = [](std::uint64_t attributes, bool old_entry) {
 		Manifest manifest;
 		if (old_entry) {
-			manifest.old_entries.push_back(
-				OldEntry{.path = "x", .kind = EntryKind::kFolder, .attributes = attributes});
+			manifest.old_entries.push_back(OldEntry{.path = "x",
+								.kind = EntryKind::kFolder,
+								.attributes = attributes,
+								.roles = weld::detail::kRestyled});
 			manifest.new_entries.push_back(NewEntry{.path = "x", .kind = EntryKind::kFolder});
 		} else {
 			manifest.new_entries.push_back(NewEntry{.path = "x",
