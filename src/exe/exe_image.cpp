@@ -1115,9 +1115,11 @@ std::expected<Image, ImageError> parse_wasm(ExeFile &file)
 	if (memories.size != 0 && u(5) != 0 && !pages) {
 		pages = limits();
 	}
-	// The addresses of the data that active segments of memory 0 place with an i32.const.
+	// The addresses of the data that active segments of memory 0 place with an i32.const, which exist only when one of
+	// those segments holds a byte.
 	std::uint64_t lo = std::numeric_limits<std::uint64_t>::max();
 	std::uint64_t hi = 0;
+	bool holds_bytes = false;
 	p = m.data.offset;
 	end = m.data.offset + m.data.size;
 	for (std::uint64_t i = 0, n = m.data.size != 0 ? u(5) : 0; i < n && ok; ++i) {
@@ -1146,13 +1148,14 @@ std::expected<Image, ImageError> parse_wasm(ExeFile &file)
 		if (ok && address) {
 			lo = std::min(lo, *address);
 			hi = std::max(hi, *address + length);
+			holds_bytes = holds_bytes || length != 0;
 		}
 	}
 	if (!ok) {
 		return std::unexpected(ImageError::kUnknownFormat);
 	}
 	constexpr std::uint64_t kMemoryEnd = std::uint64_t{1} << kSpaceShift;
-	if (lo < hi) {
+	if (holds_bytes) {
 		hi = std::max(hi, std::min(pages.value_or(0), kMemoryEnd / kWasmPage) * kWasmPage);
 		hi = std::min(hi, kMemoryEnd);
 		if (lo < hi) {

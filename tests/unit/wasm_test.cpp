@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -154,6 +155,33 @@ TEST(Wasm, FindsTheIndexesAndAddressesOfEverySection)
 	EXPECT_EQ(counts[static_cast<std::size_t>(Kind::kData32)], 1U);
 	EXPECT_EQ(refs.size(), 18U);
 	EXPECT_TRUE(weld::detail::predict(*image, file, {}).empty());
+}
+
+// Memory addresses exist only when a placed data segment holds a byte: two empty ones at different addresses place
+// none.
+TEST(Wasm, EmptyDataSegmentsPlaceNoAddresses)
+{
+	for (const unsigned length : {0U, 1U}) {
+		Bytes file;
+		put(file, {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00});
+		Bytes memory;
+		put(memory, {1, 0, 2});
+		section(file, 5, memory);
+		Bytes data;
+		put(data, {2, 0, 0x41});
+		put_leb(data, 0x100, 3, true);
+		put(data, {0x0B, 0, 0, 0x41});
+		put_leb(data, 0x200, 3, true);
+		put(data, {0x0B, length});
+		data.insert(data.end(), length, std::byte{1});
+		section(file, 11, data);
+		const auto image = weld::detail::parse_image(file);
+		ASSERT_TRUE(image) << length;
+		const bool has_memory = std::ranges::any_of(image->address_ranges, [](const weld::detail::Range &r) {
+			return r.offset < (std::uint64_t{1} << 40U);
+		});
+		EXPECT_EQ(has_memory, length != 0) << length;
+	}
 }
 
 TEST(Wasm, PredictsMovedIndexesAndAddressesInTheirOwnBytes)
