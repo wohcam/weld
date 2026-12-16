@@ -382,7 +382,7 @@ jobs:
           git -C "$RUNNER_TEMP/vcpkg" checkout --quiet "$baseline"
           "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
           echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
-      - name: Build the tool for wasm32
+      - name: Build the tool for wasm64
         run: |
           cmake -S . -B build/wasm -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \

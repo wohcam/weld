@@ -13,7 +13,8 @@ again.
 
 - A patch states the old and new sizes and their BLAKE3 hashes, built as a tree over 1 MiB leaves so that they are
   worked out on every core; a patch under 4 KiB states the first 16 of their 32 bytes.
-- The new file is cut into chunks of 2 MiB, or a 64th of the file when that is more, and the patch indexes them:
+- The new file is cut into chunks of 2 MiB, or a 64th of the file rounded up to a power of two when that is more,
+  and the patch indexes them:
   each chunk's section lengths and, but in a patch under 4 KiB, a 16-byte hash of its bytes, so that each chunk can be
   rebuilt and checked on its own. Groups of chunks store each kind of section in a frame of its own.
 - Frames are stored as they are or compressed with zstd, LZMA2 or LZ4 (`DiffOptions::codec`, `weld diff --codec`);
@@ -21,8 +22,8 @@ again.
 - Executable-aware patches carry an address map and the rules that turn old into what the copies read; transformed
   patches carry recipes that rebuild compressed streams around an inner patch; tree patches carry a manifest of a
   folder's entries around an inner patch.
-- Every patch can be applied front to back, from a pipe or as it downloads, writing the new file in order, and
-  states the memory its apply needs, which an applier checks before it allocates.
+- Every patch of one file can be applied front to back, from a pipe or as it downloads, writing the new file in
+  order, and states the memory its apply needs, which an applier checks before it allocates.
 
 ### Diff
 
@@ -97,15 +98,15 @@ again.
 - `diff_tree`, `apply_tree`, `verify_tree`, `inspect_tree` and `rollback_tree`, and `weld tree-diff`, `tree-apply`,
   `tree-verify` and `rollback`, turn one folder into another: files kept at their place are only named, equal files
   copied, the rest rebuilt by one inner patch from the changed and removed files to the new ones, each side joined;
-  with permissions or Windows attributes, links that stay inside the folder, the holes of sparse files and, when
-  asked, modification times.
+  with permissions or Windows attributes, links that stay inside the folder, the holes of sparse files on Linux and
+  Windows and, when asked, modification times.
 - The update is built and checked in `<folder>/.weld-update-<id>` before anything moves, goes on after a crash, can
   be rolled back, keeps what it replaced with `TreeOptions::backup`, and never follows a link out of the folder.
 
 ### Interfaces
 
 - The C++ library `weld::weld` with `#include <weld/weld.hpp>`, and the module `weld::module` with `import weld;`.
-  Every function is `noexcept` and returns `std::expected` with a `weld::Error` (code, the failed system call's code,
+  Every function is `noexcept`, and every one that can fail returns `std::expected` with a `weld::Error` (code, the failed system call's code,
   patch offset, detail), which `weld::error_name` names; an exception inside weld becomes one of those codes. The
   callbacks for the old file, the patch and the output must return exactly what they report, so a status code passed
   for a result does not compile.
@@ -117,7 +118,7 @@ again.
   other threads; and `weld/version.h` with the version and the patch format version. `weld::c` links it statically;
   `WELD_BUILD_SHARED` builds `weld::shared` (`weld-1.dll`, `libweld.so.1`, `libweld.1.dylib`), which exports the C
   functions alone and, on Windows with the static runtime and on Linux, where it carries its own C++ runtime, can
-  send all of its heap memory to the caller's allocator.
+  send its allocations to the caller's allocator (the C library's own functions keep to the C heap).
 - Bindings over the shared library for Python, Rust, C#, Go (module `github.com/wohcam/weld/bindings/go`), Java,
   Node.js and Swift, each with tests that `WELD_TEST_BINDINGS` runs through ctest; CI runs them on Linux, and the
   Node.js addon on Windows and macOS too.

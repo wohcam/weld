@@ -3,7 +3,8 @@
 ## Requirements
 
 - Windows: Visual Studio 2026 with the C++ and ClangCL workloads (MSVC 14.51, clang-cl 22),
-  CMake 4.5 or newer, Ninja, and vcpkg at `%VCPKG_ROOT%`.
+  CMake 4.5 or newer, Ninja, ccache on `PATH` (the presets launch the compilers through it), and
+  vcpkg at `%VCPKG_ROOT%`.
 - Linux: GCC 16 or Clang 22 with libstdc++ and its static library (the tool links it statically;
   `libstdc++-static` on Fedora), clang-tidy, compiler-rt and llvm (for the sanitiser, fuzz and
   coverage presets), CMake 4.5 or newer, Ninja, and vcpkg at `$VCPKG_ROOT`.
@@ -61,8 +62,9 @@ and prints it in the `coverage_report` test.
 
 The `tool` and `consumer_cli` tests run the build-tree and installed tools. The `DataPairs` reader
 test applies every committed v1 fixture and compares all output bytes. The general pairs have
-default and 1 KiB chunk variants. The executable pairs use shifted PE32+, ELF64 PIE and ELF64
-ET_EXEC images. The v0 rejection test uses the pre-1.0 v0 format text patch.
+default and 1 KiB chunk variants. The executable pairs cover every format and instruction set the
+prediction rules read, and the bundle, archive and recipes pairs cover several files, zip members
+and recipes. The v0 rejection test uses the pre-1.0 v0 format text patch.
 
 `writer_determinism` generates the same cases at 1, 2 and 32 requested threads in the build
 directory. Each compiler checks the same SHA-256 list in `tests/unit/writer.sha256`. To review a
@@ -74,8 +76,8 @@ development tools in a release build's `tests/exe` directory.
 
 ## Fuzzing
 
-The fuzz presets build `fuzz_apply`, `fuzz_inspect`, `fuzz_roundtrip`, `fuzz_pe`, `fuzz_elf` and
-`fuzz_exe_roundtrip` (in `build/<preset>/tests/fuzz`) and run each for a few thousand inputs as a
+The fuzz presets build the fifteen targets `tests/fuzz/CMakeLists.txt` lists, from `fuzz_apply` to
+`fuzz_cil` (in `build/<preset>/tests/fuzz`), and run each for a few thousand inputs as a
 test. A longer run, with new inputs kept in the build folder and the committed seeds read from
 `tests/fuzz/corpus`:
 
@@ -106,7 +108,7 @@ configure step. The header library builds either way.
 
 The bindings' tests need, where they run: Python 3.9 or newer, Rust's cargo, the .NET 8 SDK (or a
 later one), Go with cgo and a GNU-style C compiler (not on MSVC builds), a JDK with its JNI headers,
-Node.js with its `node_api.h` headers (the addon's target links on Linux only), and Swift 5.9 or
+Node.js with its `node_api.h` headers (the addon links on Linux, Windows and macOS), and Swift 5.9 or
 newer (not on Windows).
 
 ## Other platforms
@@ -118,13 +120,13 @@ them, each from a configure line of its own:
   `-DVCPKG_HOST_TRIPLET` set to `arm64-linux` or `riscv64-linux`, natively or in an emulated
   container (vcpkg needs `VCPKG_FORCE_SYSTEM_BINARIES=1` there).
 - Linux with musl (Alpine): the `gcc-release` preset, with vcpkg bootstrapped by
-  `bootstrap-vcpkg.sh -musl`. GCC 15 builds weld as well as GCC 16.
+  `bootstrap-vcpkg.sh -musl` and `VCPKG_FORCE_SYSTEM_BINARIES=1`. GCC 15 builds weld as well as GCC 16.
 - Android arm64 (build only): the NDK's toolchain chained from vcpkg's, triplet `arm64-android`,
-  `-DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29`.
+  `-DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DVCPKG_MANIFEST_FEATURES=tests`.
 - WebAssembly with 64-bit memory (weld's sizes are 64-bit, so there is no wasm32 build):
   `-DVCPKG_OVERLAY_TRIPLETS=cmake/triplets -DVCPKG_TARGET_TRIPLET=wasm64-emscripten` and
-  `-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=cmake/triplets/wasm64-emscripten-toolchain.cmake` with
-  Emscripten 7, and `-sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1` in the linker flags to run the tool
+  `-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=cmake/triplets/wasm64-emscripten-toolchain.cmake` and
+  `-DWELD_BUILD_TESTS=OFF` with Emscripten 7, and `-sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1` in the linker flags to run the tool
   under Node 24 with `--threads 1`.
 
 `.github/workflows/ci.yml` also has jobs for Windows on arm64, macOS on arm64 (Homebrew's LLVM)
