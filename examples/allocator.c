@@ -3,6 +3,9 @@
    then diffs and applies two buffers through the C interface. */
 #include <weld/c.h>
 
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -10,9 +13,19 @@
 #include <string.h>
 
 typedef struct counter {
-	size_t blocks;
-	size_t bytes;
+	int64_t blocks;
+	int64_t bytes;
 } counter;
+
+/* weld may allocate and free on several threads at once, so the counts change atomically. */
+static void count_add(int64_t *total, int64_t change)
+{
+#ifdef _MSC_VER
+	_InterlockedExchangeAdd64((volatile long long *)total, change);
+#else
+	__atomic_fetch_add(total, change, __ATOMIC_RELAXED);
+#endif
+}
 
 /* Each block keeps its size and the address malloc gave in front of it. */
 static void *allocate(void *context, size_t size, size_t alignment)
@@ -27,8 +40,8 @@ static void *allocate(void *context, size_t size, size_t alignment)
 	block = start + header + (alignment - (size_t)((uintptr_t)(start + header) % alignment)) % alignment;
 	memcpy(block - sizeof(void *), &start, sizeof start);
 	memcpy(block - header, &size, sizeof size);
-	++count->blocks;
-	count->bytes += size;
+	count_add(&count->blocks, 1);
+	count_add(&count->bytes, (int64_t)size);
 	return block;
 }
 
@@ -42,8 +55,8 @@ static void deallocate(void *context, void *pointer)
 	}
 	memcpy(&start, (unsigned char *)pointer - sizeof(void *), sizeof start);
 	memcpy(&size, (unsigned char *)pointer - 2 * sizeof(void *), sizeof size);
-	--count->blocks;
-	count->bytes -= size;
+	count_add(&count->blocks, -1);
+	count_add(&count->bytes, -(int64_t)size);
 	free(start);
 }
 

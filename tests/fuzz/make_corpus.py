@@ -16,6 +16,8 @@ def main():
     for patch_path in sorted(DATA.glob("*.weld")):
         name = patch_path.name.removesuffix(".weld")
         pair = name.removesuffix(".chunked")
+        if not (DATA / f"{pair}.old").exists():
+            continue
         old = (DATA / f"{pair}.old").read_bytes()
         new = (DATA / f"{pair}.new").read_bytes()
         patch = patch_path.read_bytes()
