@@ -441,20 +441,26 @@ std::expected<TreePatch, Error> parse_tree_patch(std::vector<std::byte> bytes, s
 		return invalid("the file is not a weld patch");
 	}
 	const std::optional<std::uint64_t> version = in.uleb();
-	const std::optional<std::uint64_t> flags = in.uleb();
-	if (!version || !flags) {
+	if (!version) {
 		return invalid("the patch's header is cut short");
 	}
 	if (*version != 1) {
 		return std::unexpected(
 			make_error(ErrorCode::kUnsupported, 0, "the patch has a wire version weld does not read"));
 	}
+	const std::optional<std::uint64_t> flags = in.uleb();
+	if (!flags) {
+		return invalid("the patch's header is cut short");
+	}
 	if ((*flags & kTreePatch) == 0) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0,
 						  "the patch is for a file, not a tree: apply it with apply"));
 	}
 	const std::optional<std::uint64_t> rules = in.uleb();
-	if (*flags != kTreePatch || !rules || *rules != kTreeRules) {
+	if (!rules) {
+		return invalid("the tree patch's header is cut short");
+	}
+	if (*flags != kTreePatch || *rules != kTreeRules) {
 		return std::unexpected(
 			make_error(ErrorCode::kUnsupported, 0, "the tree patch has flags or rules weld does not know"));
 	}

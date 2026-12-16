@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -714,6 +715,28 @@ TEST(TreePaths, ManifestFramesStateAWindowOfAtMostTwoGiB)
 	twice.insert(twice.end(), frame.begin(), frame.end());
 	Bytes both(2 * manifest.size());
 	EXPECT_TRUE(ZSTD_isError(weld::detail::zstd_decompress(both, twice)));
+}
+
+// The header is read in order: a later wire version is unsupported however the patch goes on, and a tree patch cut
+// short before its rules is invalid, as apply reports them for a patch of one file.
+TEST(TreePaths, HeaderFaultsHaveTheirCodes)
+{
+	const fs::path folder =
+		fs::path(testing::TempDir()) / ("weld-tree-header-" + std::to_string(std::random_device{}()));
+	const auto code_of = [&](std::initializer_list<unsigned> bytes) {
+		Bytes patch = weld_test::from_string("WELD");
+		for (const unsigned b : bytes) {
+			patch.push_back(static_cast<std::byte>(b));
+		}
+		write_file(folder / "p.weld", patch);
+		const std::expected<weld::TreeInfo, weld::Error> info = weld::inspect_tree(folder / "p.weld");
+		return info ? std::optional<ErrorCode>{} : std::optional(info.error().code);
+	};
+	EXPECT_EQ(code_of({2}), ErrorCode::kUnsupported);
+	EXPECT_EQ(code_of({1}), ErrorCode::kInvalidPatch);
+	EXPECT_EQ(code_of({1, 0x80, 0x01}), ErrorCode::kInvalidPatch);
+	EXPECT_EQ(code_of({1, 0x80, 0x01, 2}), ErrorCode::kUnsupported);
+	fs::remove_all(folder);
 }
 
 TEST(TreePaths, FuzzSeedsDecode)
