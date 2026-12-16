@@ -95,6 +95,8 @@ does not know makes it unsupported, as do an `exe_format` value, a `stream_rules
 "Transformed patches") and, in a tree patch, a `flags` value other than 128, a `tree_rules` or
 `manifest_codec` value or a reserved `manifest_flags` bit (section "Tree patches") it does not know. Flags bits
 together that the table above rules out make the patch invalid. Either way it stops there.
+Past these checks and the recipes' order (section "Transformed patches"), when a patch breaks more than one
+rule the format does not fix which of them an applier reports.
 
 `inspect` and `weld info` report the wire version, old and new sizes and hashes as far as the patch
 states them, the number of chunks, the computed apply memory bound and whether bit 0 is set. For
@@ -391,7 +393,7 @@ path     = shared rest_length rest
 | `kind` | uleb | 0 a file, 1 a folder, 2 a symbolic link; any other value makes the patch invalid |
 | `attributes` | uleb | Bits 0 to 8: POSIX permissions, stated when bit 9 is set; bits 10, 11 and 12: Windows' read-only, hidden and system attributes, stated when bit 13 is set. Below 2^14; a permission bit without bit 9, or a Windows bit without bit 13, makes the patch invalid |
 | `roles` | uleb | Of an old entry: bit 0, its bytes are part of the old files (files only); bit 1, the update removes it; bit 2, it stays but its attributes change to its new entry's. Bits 1 and 2 are never set together; any other bit makes the patch invalid |
-| `size` | uleb | Bytes of a file |
+| `size` | uleb | Bytes of a file, stated for every file, old or new, of any source |
 | `source` | uleb | Of a new entry: 0, the old tree holds it at its place as it is; 1, a file is the next `size` bytes of the new files, a folder or a link is made; 2, a file is a copy of old entry `from`; 3, a file is a copy of new entry `from`, an earlier one. Folders and links are 0 or 1; any other value makes the patch invalid |
 | `from` | uleb | The entry a copy copies: a file of the same size |
 | `time` | sleb | Nanoseconds since 1970-01-01 UTC: the file's modification time |
@@ -416,7 +418,8 @@ more than is left makes it refuse the patch with `kLimits`.
 No path is empty, absolute or has an empty, `.` or `..` component, a backslash or a control character (a byte below
 0x20, or 0x7F), or a first component that starts with `.weld-update-`; a link's target is 1 to 4096 bytes, relative
 (it does not start with `/`, and its second byte is not `:`), holds no backslash or NUL and no empty component but
-after a final `/`, and does not leave the tree when it is followed from the link's folder. A manifest that breaks any
+after a final `/`, and never goes above the tree when it is taken component by component from the link's folder, each
+`..` going up one folder and no link along the way followed. A manifest that breaks any
 of this makes the patch invalid, as does an inner patch whose `old_size` or `new_size` is not the size of the old
 files or the new files. An applier on Windows also refuses paths with `:`, `*`, `?`, `"`, `<`, `>` or `|`, with a
 component that ends in a dot or a space or whose part before its first dot is, in any ASCII case, the name of a
