@@ -61,6 +61,7 @@ Options:
   --times           tree-diff records the modification times of the files it adds or changes, and tree-apply sets them
   --version         print the version
   --help            print this help
+  --                end the options: the arguments after it are names
 )";
 
 struct Arguments {
@@ -201,8 +202,21 @@ int tree_info(const std::expected<weld::TreeInfo, weld::Error> &info)
 int run(std::span<char *> argv)
 {
 	Arguments arguments;
+	bool names_only = false;
 	for (std::size_t i = 1; i < argv.size(); ++i) {
 		const std::string_view argument = argv[i];
+		if (names_only || argument == "-" || !argument.starts_with('-')) {
+			if (arguments.command.empty()) {
+				arguments.command = argument;
+			} else {
+				arguments.paths.emplace_back(argument);
+			}
+			continue;
+		}
+		if (argument == "--") {
+			names_only = true;
+			continue;
+		}
 		if (argument == "--help" || argument == "-h") {
 			std::print("{}", kHelp);
 			return 0;
@@ -285,12 +299,8 @@ int run(std::span<char *> argv)
 			arguments.diff.memory_budget = bytes;
 			arguments.apply.memory_limit = bytes;
 			++i;
-		} else if (argument.starts_with("--")) {
-			return usage(std::format("unknown option {}", argument));
-		} else if (arguments.command.empty()) {
-			arguments.command = argument;
 		} else {
-			arguments.paths.emplace_back(argument);
+			return usage(std::format("unknown option {}", argument));
 		}
 	}
 
