@@ -271,6 +271,11 @@ TEST_F(InPlace, RefusesWithoutTouchingTheFile)
 	EXPECT_EQ(applied.error().code, ErrorCode::kLimits);
 	EXPECT_EQ(read_file(file()), old_data);
 	EXPECT_FALSE(fs::exists(journal()));
+	applied = weld::apply_in_place(file(), patch_path(), {.memory_limit = patch.size()});
+	ASSERT_FALSE(applied);
+	EXPECT_EQ(applied.error().code, ErrorCode::kLimits);
+	EXPECT_EQ(read_file(file()), old_data);
+	EXPECT_FALSE(fs::exists(journal()));
 
 	applied = weld::apply_in_place(file(), file());
 	ASSERT_FALSE(applied);

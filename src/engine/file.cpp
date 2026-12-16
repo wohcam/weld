@@ -1,5 +1,6 @@
 #include "core/error.hpp"
 #include "core/file_system.hpp"
+#include "core/memory.hpp"
 #include "core/parallel.hpp"
 #include "core/types.hpp"
 #include "engine/memory_io.hpp"
@@ -163,7 +164,14 @@ std::expected<bool, Error> apply_side_by_side(InputFile &old_input, InputFile &p
 	if (!info || info->chunks < 2) {
 		return false;
 	}
-	// The patch is read whole rather than mapped: a mapping would fault, unguarded, were the file cut short.
+	// The patch is read whole rather than mapped: a mapping would fault, unguarded, were the file cut short. Its bytes
+	// count against the limit, and the plan must fit in what is left.
+	const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit : default_apply_memory_limit();
+	if (patch_input.size() >= limit) {
+		return false;
+	}
+	ApplyOptions within = options;
+	within.memory_limit = limit - patch_input.size();
 	std::vector<std::byte> patch;
 	try {
 		patch.resize(static_cast<std::size_t>(patch_input.size()));
@@ -200,7 +208,7 @@ std::expected<bool, Error> apply_side_by_side(InputFile &old_input, InputFile &p
 		},
 		.reuse = output.resumed()};
 	std::expected<bool, Error> applied = apply_parallel(mapped ? mapped->bytes() : std::span<const std::byte>{},
-							    guard, patch, target, options, threads);
+							    guard, patch, target, within, threads);
 	{
 		// Ending a large mapping takes a while, so old's ends on a thread of its own while the output's does.
 		std::jthread unmap_old;

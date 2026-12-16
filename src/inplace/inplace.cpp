@@ -1351,11 +1351,20 @@ std::expected<void, Error> apply_in_place(const std::filesystem::path &file, con
 		if (!patch_input) {
 			return std::unexpected(std::move(patch_input.error()));
 		}
+		// The patch is held whole, so its bytes count against the limit before any of them is read.
+		const std::uint64_t limit = options.memory_limit != 0 ? options.memory_limit
+								      : default_apply_memory_limit();
+		if (patch_input->size() >= limit) {
+			return std::unexpected(
+				make_error(ErrorCode::kLimits, 0, "the patch needs more memory than the limit allows"));
+		}
+		ApplyOptions within = options;
+		within.memory_limit = limit - patch_input->size();
 		std::vector<std::byte> patch_bytes(static_cast<std::size_t>(patch_input->size()));
 		if (!patch_input->read(0, patch_bytes)) {
 			return std::unexpected(patch_input->error());
 		}
-		InPlace run(file, journal, patch_bytes, options, in_place, faults);
+		InPlace run(file, journal, patch_bytes, within, in_place, faults);
 		return run.run();
 	} catch (...) {
 		return std::unexpected(caught_error());

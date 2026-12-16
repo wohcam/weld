@@ -76,6 +76,13 @@ void *allocate(std::size_t size) noexcept
 	return block + kPrefix;
 }
 
+// Inlined into the replaced operator delete, GCC takes the size prefix for bytes before the block operator new returned,
+// and the free for one that does not match it.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 void release(void *memory) noexcept
 {
 	if (memory == nullptr) {
@@ -88,6 +95,9 @@ void release(void *memory) noexcept
 	// NOLINTNEXTLINE(cppcoreguidelines-no-malloc): frees what allocate took from malloc.
 	std::free(block);
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 } // namespace
 
@@ -328,6 +338,37 @@ void write_text_file(const std::filesystem::path &path, std::string_view content
 	std::filesystem::create_directories(path.parent_path());
 	std::ofstream out(path, std::ios::binary | std::ios::trunc);
 	out.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+// apply_file holds a patch it rebuilds side by side whole, so it reads one larger than memory_limit leaves for that
+// front to back instead.
+TEST(ApplyMemory, ApplyFileKeepsALargePatchWithinTheLimit)
+{
+	// New shares nothing with old and does not compress, so the patch outgrows what apply needs to read it.
+	const Bytes old_data = weld_test::random_bytes(std::size_t{64} << 10, 41);
+	const Bytes new_data = weld_test::random_bytes(std::size_t{64} << 20, 42);
+	const auto patch = weld::diff(old_data, new_data, {.level = 1});
+	ASSERT_TRUE(patch.has_value());
+	const auto info = weld::inspect(*patch);
+	ASSERT_TRUE(info.has_value());
+	ASSERT_GE(info->chunks, 2U);
+	ASSERT_LT(info->memory, patch->size());
+	const std::uint64_t limit = info->memory + ((patch->size() - info->memory) / 2);
+	const std::filesystem::path folder = std::filesystem::path(testing::TempDir()) / "weld-memory-apply-file";
+	std::filesystem::remove_all(folder);
+	const auto text = [](const Bytes &bytes) {
+		return std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+	};
+	write_text_file(folder / "old.bin", text(old_data));
+	write_text_file(folder / "patch.weld", text(*patch));
+	const std::uint64_t before = live().load();
+	peak() = before;
+	const auto applied = weld::apply_file(folder / "old.bin", folder / "patch.weld", folder / "new.bin",
+					      {.memory_limit = limit, .threads = 4});
+	const std::uint64_t most = peak().load() - before;
+	ASSERT_TRUE(applied.has_value()) << applied.error().detail;
+	EXPECT_LE(most, limit);
+	std::filesystem::remove_all(folder);
 }
 
 TEST(ApplyMemory, PhysicalAndCgroupLimits)
