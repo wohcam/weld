@@ -132,6 +132,19 @@ TEST(Deflate, ZlibStreamsOfEveryLevelComeBackWithNothingRecorded)
 	}
 }
 
+// On these, zlib's level 6 makes the same first tokens as level 5 and departs from it later.
+TEST(Deflate, ALevelThatMatchesOnlyTheFirstTokensIsNotChosen)
+{
+	for (const std::uint32_t seed : {1U, 2U, 3U}) {
+		const Bytes compressed = zlib_deflate(sample(300'000, seed), 5);
+		std::size_t recipe = 0;
+		const std::optional<Bytes> rebuilt = round_trip(compressed, &recipe);
+		ASSERT_TRUE(rebuilt.has_value()) << seed;
+		EXPECT_EQ(rebuilt.value_or(Bytes{}), compressed) << seed;
+		EXPECT_EQ(recipe, 5U) << seed;
+	}
+}
+
 TEST(Deflate, StreamsZlibMakesOtherwiseComeBackExactly)
 {
 	const Bytes data = sample(200'000, 9);
