@@ -137,3 +137,10 @@ again.
   hashes, every codec and an empty new file; an executable of each format and instruction set; executables inside
   another file; a zip archive coded inflated; and a tree patch. A writer check compares the single-file patches
   across compilers and thread counts.
+- Consumer tests of the installed package and of weld as a subproject through `add_subdirectory` and FetchContent,
+  which also compile each public header with every warning on, as errors.
+- Warnings are errors in weld's own presets only (`WELD_WARNINGS_AS_ERRORS`), so a build from source outside them,
+  such as a package manager's, warns instead of failing.
+- A Fedora 44 dev container, `scripts/check.sh` and `scripts/check.ps1`, and CI on GitHub-hosted runners for every
+  push and pull request, each failed job printing the command that reproduces it.
+- User documentation in `docs/`: a tutorial, how-to guides, explanations and reference pages.
