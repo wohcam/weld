@@ -16,6 +16,20 @@ second time for BMI2. When vcpkg's zstd moves to a new release, replace those fi
 release's copies, run `python third_party/zstd/names.py`, and update the version check in
 `src/format/zstd_decoder.cpp`.
 
+## Dev container
+
+`.devcontainer/` describes a Fedora 44 image with the tools of CI's Linux jobs (GCC 16, Clang 22 with clang-tidy,
+CMake 4.5.0, Ninja and ccache) and weld's vcpkg dependencies built ahead into a binary cache. Open the repository in
+VS Code with the Dev Containers extension or in GitHub Codespaces and run any Linux preset, or use it by hand:
+
+```sh
+docker build -t weld-dev -f .devcontainer/Dockerfile .
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/weld" -w /weld weld-dev cmake --workflow --preset gcc-debug
+```
+
+Before a commit, `scripts/check.sh` (in the dev container or on Linux) and `scripts/check.ps1` (on Windows) run the
+presets that catch most problems. A CI job that fails prints the command that reproduces it.
+
 ## Presets
 
 Every preset uses Ninja, so on Windows run them from an x64 Visual Studio 2026 developer shell
