@@ -8,71 +8,6 @@ permissions:
   contents: read
 
 jobs:
-  windows:
-    name: windows ${{ matrix.preset }}
-    runs-on: windows-2025-vs2026
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        preset: [msvc-debug, msvc-release, msvc-asan, clangcl-debug, clangcl-release, clangcl-fuzz]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
-        with:
-          arch: x64
-      # The runner's own LLVM comes first on PATH otherwise; it is older and has no sanitizer runtimes.
-      - name: Visual Studio's clang-cl
-        if: startsWith(matrix.preset, 'clangcl')
-        shell: pwsh
-        run: |
-          $llvm = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin'
-          if (-not (Test-Path "$llvm\clang-cl.exe")) {
-            throw "Visual Studio has no clang-cl in $llvm"
-          }
-          $llvm >> $env:GITHUB_PATH
-          & "$llvm\clang-cl.exe" --version
-      - name: CMake 4.5.0
-        shell: pwsh
-        run: |
-          $name = 'cmake-4.5.0-windows-x86_64'
-          $zip = "$env:RUNNER_TEMP\cmake.zip"
-          Invoke-WebRequest "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.zip" -OutFile $zip
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '301B1728317CCD84E984B02E366A8293735BC5AC618757D3D8F58B578F062411') {
-            throw 'CMake archive checksum mismatch'
-          }
-          Expand-Archive -Force $zip "$env:RUNNER_TEMP\cmake"
-          "$env:RUNNER_TEMP\cmake\$name\bin" >> $env:GITHUB_PATH
-      - name: vcpkg at the manifest baseline
-        shell: pwsh
-        run: |
-          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
-          $root = "$env:RUNNER_TEMP\vcpkg"
-          git clone --quiet https://github.com/microsoft/vcpkg $root
-          git -C $root checkout --quiet $baseline
-          & "$root\bootstrap-vcpkg.bat" -disableMetrics
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\vcpkg-cache" | Out-Null
-          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
-          "VCPKG_DEFAULT_BINARY_CACHE=$env:RUNNER_TEMP\vcpkg-cache" >> $env:GITHUB_ENV
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-${{ matrix.preset }}-${{ hashFiles('vcpkg.json') }}
-          restore-keys: vcpkg-${{ matrix.preset }}-
-      - run: cmake --version
-      - run: cmake --workflow --preset ${{ matrix.preset }}
-      # The Node.js addon links against an import library made from bindings/js/node.def, so only the Node-API
-      # headers come from npm.
-      - name: JavaScript binding
-        if: matrix.preset == 'msvc-release'
-        shell: pwsh
-        run: |
-          npm install --no-save --prefix "$env:RUNNER_TEMP\napi" node-api-headers@1
-          cmake --preset msvc-release -B build/js -DWELD_BUILD_SHARED=ON -DWELD_BUILD_TESTS=OFF `
-            -DWELD_TEST_BINDINGS=ON "-DWELD_NODE_API=$env:RUNNER_TEMP\napi\node_modules\node-api-headers\include"
-          cmake --build build/js --target weld_node
-          ctest --test-dir build/js -R binding_js --output-on-failure
-
   hygiene:
     name: hygiene (format, layout, secrets)
     runs-on: ubuntu-24.04
@@ -83,7 +18,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: wohcam/setup-fedora-toolchain@6c9c386c74cebf0c6fa0f845c1241dc012a7daeb # v1
+      - uses: wohcam/setup-fedora-toolchain@e50d817484497149dfdaf87d60d1ca0d7304e29b # main
         with:
           packages: clang-tools-extra cmake git python3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,6 +60,84 @@ jobs:
           print(f"secret-scan clean ({len([f for f in files if f])} tracked files)")
           PY
 
+  windows:
+    name: windows ${{ matrix.preset }}
+    runs-on: windows-2025
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [msvc-debug, msvc-release, msvc-asan, clangcl-debug, clangcl-release, clangcl-fuzz]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+      - name: Visual Studio 2026
+        shell: pwsh
+        run: |
+          if ([version]$env:VCToolsVersion -lt [version]'14.51') {
+            throw "weld needs MSVC 14.51 (Visual Studio 2026); this runner has $env:VCToolsVersion"
+          }
+      # The runner's own LLVM comes first on PATH otherwise; it is older and has no sanitizer runtimes.
+      - name: Visual Studio's clang-cl
+        if: startsWith(matrix.preset, 'clangcl')
+        shell: pwsh
+        run: |
+          $llvm = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin'
+          if (-not (Test-Path "$llvm\clang-cl.exe")) {
+            throw "Visual Studio has no clang-cl in $llvm"
+          }
+          $llvm >> $env:GITHUB_PATH
+          & "$llvm\clang-cl.exe" --version
+      - name: CMake 4.5.0
+        shell: pwsh
+        run: |
+          $name = 'cmake-4.5.0-windows-x86_64'
+          $zip = "$env:RUNNER_TEMP\cmake.zip"
+          Invoke-WebRequest "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '301B1728317CCD84E984B02E366A8293735BC5AC618757D3D8F58B578F062411') {
+            throw 'CMake archive checksum mismatch'
+          }
+          Expand-Archive -Force $zip "$env:RUNNER_TEMP\cmake"
+          "$env:RUNNER_TEMP\cmake\$name\bin" >> $env:GITHUB_PATH
+      - name: vcpkg at the manifest baseline
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git clone --quiet https://github.com/microsoft/vcpkg "$env:RUNNER_TEMP\vcpkg"
+          git -C "$env:RUNNER_TEMP\vcpkg" checkout --quiet $baseline
+          & "$env:RUNNER_TEMP\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\vcpkg-cache" | Out-Null
+          "VCPKG_ROOT=$env:RUNNER_TEMP\vcpkg" >> $env:GITHUB_ENV
+          "VCPKG_DEFAULT_BINARY_CACHE=$env:RUNNER_TEMP\vcpkg-cache" >> $env:GITHUB_ENV
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-windows-${{ matrix.preset }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-windows-${{ matrix.preset }}-
+      - run: cmake --version
+      # The presets name ccache as the compiler launcher, which this runner does not have.
+      - run: >-
+          cmake --preset ${{ matrix.preset }} -DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER=
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }}
+      # The Node.js addon links against an import library made from bindings/js/node.def, so only the Node-API
+      # headers come from npm.
+      - name: JavaScript binding
+        if: matrix.preset == 'msvc-release'
+        shell: pwsh
+        run: |
+          npm install --no-save --prefix "$env:RUNNER_TEMP\napi" node-api-headers@1
+          cmake --preset msvc-release -B build/js -DWELD_BUILD_SHARED=ON -DWELD_BUILD_TESTS=OFF `
+            -DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER= `
+            -DWELD_TEST_BINDINGS=ON "-DWELD_NODE_API=$env:RUNNER_TEMP\napi\node_modules\node-api-headers\include"
+          cmake --build build/js --target weld_node
+          ctest --test-dir build/js -R binding_js --output-on-failure
+      - name: Command that reproduces a failure
+        if: failure()
+        run: echo '::notice title=Reproduce::cmake --workflow --preset ${{ matrix.preset }} (in a VS 2026 developer shell with ccache on PATH, and VCPKG_ROOT at the manifest baseline)'
+
   linux:
     name: linux ${{ matrix.preset }}
     runs-on: ubuntu-24.04
@@ -134,7 +147,7 @@ jobs:
       # where the kernel randomizes more than it can map around (vm.mmap_rnd_bits 32), which Docker's default seccomp
       # profile refuses.
       options: --cap-add=SYS_PTRACE ${{ matrix.preset == 'clang-tsan' && '--security-opt seccomp=unconfined' || '' }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -143,7 +156,7 @@ jobs:
       matrix:
         preset: [gcc-debug, gcc-release, clang-debug, clang-release, clang-asan, clang-tsan, clang-fuzz, clang-coverage]
     steps:
-      - uses: wohcam/setup-fedora-toolchain@6c9c386c74cebf0c6fa0f845c1241dc012a7daeb # v1
+      - uses: wohcam/setup-fedora-toolchain@e50d817484497149dfdaf87d60d1ca0d7304e29b # main
         with:
           packages: >-
             gcc-c++ libstdc++-static clang clang-tools-extra compiler-rt llvm lld git ninja-build curl zip unzip tar
@@ -178,6 +191,9 @@ jobs:
       - name: Coverage report
         if: matrix.preset == 'clang-coverage'
         run: cat build/clang-coverage/coverage/report.txt
+      - name: Command that reproduces a failure
+        if: failure()
+        run: echo '::notice title=Reproduce::docker build -t weld-dev -f .devcontainer/Dockerfile . && docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp --cap-add=SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD:/weld" -w /weld weld-dev cmake --workflow --preset ${{ matrix.preset }}'
 
   bindings:
     name: linux bindings
@@ -189,7 +205,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: wohcam/setup-fedora-toolchain@6c9c386c74cebf0c6fa0f845c1241dc012a7daeb # v1
+      - uses: wohcam/setup-fedora-toolchain@e50d817484497149dfdaf87d60d1ca0d7304e29b # main
         with:
           packages: >-
             gcc-c++ libstdc++-static git ninja-build curl zip unzip tar pkgconf python3 cargo golang
@@ -208,7 +224,6 @@ jobs:
         run: |
           baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
           root="$RUNNER_TEMP/vcpkg"
-          rm -rf "$root"
           git clone --quiet https://github.com/microsoft/vcpkg "$root"
           git -C "$root" checkout --quiet "$baseline"
           "$root/bootstrap-vcpkg.sh" -disableMetrics
@@ -223,6 +238,18 @@ jobs:
       - run: cmake --preset gcc-release -DWELD_BUILD_SHARED=ON -DWELD_TEST_BINDINGS=ON
       - run: cmake --build build/gcc-release
       - run: ctest --test-dir build/gcc-release -L bindings --output-on-failure
+      - name: Command that reproduces a failure
+        if: failure()
+        run: echo '::notice title=Reproduce::cmake --preset gcc-release -DWELD_BUILD_SHARED=ON -DWELD_TEST_BINDINGS=ON && cmake --build build/gcc-release && ctest --test-dir build/gcc-release -L bindings (with the language toolchains this job installs)'
+
+  devcontainer:
+    name: dev container gcc-debug
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t weld-dev -f .devcontainer/Dockerfile .
+      - run: docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/weld" -w /weld weld-dev cmake --workflow --preset gcc-debug
 
   linux-arm64:
     name: linux arm64 gcc-release
@@ -257,6 +284,9 @@ jobs:
       - run: cmake --preset gcc-release -DVCPKG_TARGET_TRIPLET=arm64-linux -DVCPKG_HOST_TRIPLET=arm64-linux
       - run: cmake --build build/gcc-release
       - run: ctest --test-dir build/gcc-release --output-on-failure
+      - name: Command that reproduces a failure
+        if: failure()
+        run: echo '::notice title=Reproduce::cmake --preset gcc-release -DVCPKG_TARGET_TRIPLET=arm64-linux -DVCPKG_HOST_TRIPLET=arm64-linux && cmake --build build/gcc-release && ctest --test-dir build/gcc-release (fedora:44 on arm64)'
 
   linux-musl:
     name: linux musl gcc-release
@@ -280,7 +310,6 @@ jobs:
         run: |
           baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
           root="$RUNNER_TEMP/vcpkg"
-          rm -rf "$root"
           git clone --quiet https://github.com/microsoft/vcpkg "$root"
           git -C "$root" checkout --quiet "$baseline"
           "$root/bootstrap-vcpkg.sh" -disableMetrics -musl
@@ -350,7 +379,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DVCPKG_TARGET_TRIPLET=arm64-android -DVCPKG_MANIFEST_FEATURES=tests -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-29 -DWELD_BUILD_SHARED=ON
+            -DANDROID_PLATFORM=android-29 -DWELD_BUILD_SHARED=ON -DWELD_WARNINGS_AS_ERRORS=ON
           cmake --build build/android
 
   wasm:
@@ -388,6 +417,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$PWD/cmake/triplets/wasm64-emscripten-toolchain.cmake" \
             -DVCPKG_TARGET_TRIPLET=wasm64-emscripten -DVCPKG_OVERLAY_TRIPLETS=cmake/triplets -DWELD_BUILD_TESTS=OFF \
+            -DWELD_WARNINGS_AS_ERRORS=ON \
             "-DCMAKE_EXE_LINKER_FLAGS=-sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=16GB"
           cmake --build build/wasm --target weld_tool
       - name: Diff, verify and apply under Node
@@ -435,6 +465,9 @@ jobs:
           -DVCPKG_HOST_TRIPLET=arm64-windows-static -DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER=
       - run: cmake --build build/msvc-release
       - run: ctest --test-dir build/msvc-release --output-on-failure
+      - name: Command that reproduces a failure
+        if: failure()
+        run: echo '::notice title=Reproduce::cmake --preset msvc-release -DVCPKG_TARGET_TRIPLET=arm64-windows-static -DVCPKG_HOST_TRIPLET=arm64-windows-static && cmake --build build/msvc-release && ctest --test-dir build/msvc-release (in an arm64 VS 2026 developer shell)'
 
   macos:
     name: macos ${{ matrix.triplet }}
@@ -470,7 +503,8 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DVCPKG_MANIFEST_FEATURES=tests \
-            -DCMAKE_C_COMPILER="$llvm/clang" -DCMAKE_CXX_COMPILER="$llvm/clang++" -DWELD_BUILD_SHARED=ON
+            -DCMAKE_C_COMPILER="$llvm/clang" -DCMAKE_CXX_COMPILER="$llvm/clang++" -DWELD_BUILD_SHARED=ON \
+            -DWELD_WARNINGS_AS_ERRORS=ON
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure
       - name: JavaScript binding
@@ -481,7 +515,8 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DCMAKE_C_COMPILER="$llvm/clang" \
             -DCMAKE_CXX_COMPILER="$llvm/clang++" -DWELD_BUILD_SHARED=ON -DWELD_BUILD_TESTS=OFF \
-            -DWELD_TEST_BINDINGS=ON -DWELD_NODE_API="$RUNNER_TEMP/napi/node_modules/node-api-headers/include"
+            -DWELD_TEST_BINDINGS=ON -DWELD_NODE_API="$RUNNER_TEMP/napi/node_modules/node-api-headers/include" \
+            -DWELD_WARNINGS_AS_ERRORS=ON
           cmake --build build-js --target weld_node
           ctest --test-dir build-js -R binding_js --output-on-failure
 
@@ -513,6 +548,6 @@ jobs:
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_TOOLCHAIN_FILE=/tmp/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-freebsd \
               -DVCPKG_MANIFEST_FEATURES=tests -DCMAKE_C_COMPILER=clang21 -DCMAKE_CXX_COMPILER=clang++21 \
-              -DCMAKE_CXX_FLAGS=-D_LIBCPP_ENABLE_EXPERIMENTAL
+              -DCMAKE_CXX_FLAGS=-D_LIBCPP_ENABLE_EXPERIMENTAL -DWELD_WARNINGS_AS_ERRORS=ON
             cmake --build build
             ctest --test-dir build --output-on-failure
