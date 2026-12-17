@@ -10,11 +10,15 @@
 !/CHANGELOG.md
 !/CMakeLists.txt
 !/CMakePresets.json
+!/CODE_OF_CONDUCT.md
+!/CONTRIBUTING.md
 !/FORMAT.md
 !/LICENSE
 !/README.md
+!/SECURITY.md
 !/bindings/
 !/cmake/
+!/docs/
 !/examples/
 !/include/
 !/scripts/

@@ -1,0 +1,52 @@
+name: Bug report
+description: weld does something wrong, fails where it should not, or crashes
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Thank you for reporting it. A vulnerability, such as a patch that makes weld read out of bounds or exceed its
+        memory limit, goes through the Security tab instead (see SECURITY.md), not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran or called, what you expected, and what happened instead, with the full error.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce it
+      description: >-
+        The exact commands or a short program, and the files: attach the patch and the old and new files if they are
+        small, or a script that makes files that show it.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: info
+    attributes:
+      label: weld info
+      description: The output of `weld info` for the patch, if a patch is involved.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: weld version
+      description: The output of `weld --version`, or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: System and compiler
+      description: For example "Windows 11 x64, MSVC 14.51" or "Fedora 44 arm64, GCC 16.2".
+    validations:
+      required: true
+  - type: dropdown
+    id: interface
+    attributes:
+      label: Interface
+      multiple: true
+      options: [weld command, C++ API, C API, Python, Rust, C#, Go, Java, Node.js, Swift]

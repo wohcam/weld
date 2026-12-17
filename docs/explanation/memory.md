@@ -1,0 +1,46 @@
+# Memory
+
+## Apply
+
+`apply` reading the patch front to back needs what the patch header states, which `weld info` and
+`PatchInfo::memory` report:
+
+- a decoder for each codec the patch uses (zstd's for the patch's window, 8 MiB by default);
+- one group of chunks' section streams (`diff` closes a group at 32 MiB of them);
+- the old bytes one chunk copies (chunks are 2 MiB, or a 64th of the new file rounded up to a power of two when that is
+  more), read in old order through a 1 MiB window so the reads are few and sequential and the old file is hashed in
+  the same pass;
+- a record per copy, 128 bytes per chunk for the index, a 1 MiB output buffer and a 64 KiB patch buffer;
+- what it takes to start the threads that decompress the patch ahead of the copies and write the new file behind them.
+
+An executable-aware patch adds the address map, 16 bytes per rewritten field, old's headers and tables, and one bit per
+byte of old while the fields are found: about 48 MiB for the 80 MB `node.exe`. Nothing else is allocated.
+
+Rebuilding chunks side by side holds the whole patch, every compressed frame's content and a decoder for each, and the
+hashes of old's and new's 1 MiB leaves besides, and only runs when that fits in `memory_limit`; the old file and the new
+one are mapped, or in the spans given. A patch that needs more than `memory_limit` is refused with `kLimits` before
+anything is allocated. By default the limit is a safe share of physical memory, up to three quarters of it.
+
+## Diff
+
+`diff` holds both files. It first finds the runs of 1 KiB or more that both files share and sets them aside, then builds
+a suffix array of what is left of the old file (4 bytes per byte, 8 when that is 2 GiB or more) and searches what is
+left of the new file. So it needs the two files plus the parts that differ, copied, plus the suffix array of the
+differing part of the old file: about 6 bytes per byte of the old file plus twice the new file when nothing is shared,
+and much less for similar files.
+
+While it compresses, it holds the uncompressed patch and the patch instead, each at most about the size of the new
+file, plus a zstd context per worker: up to 32 workers, one per job of 2 MiB (fewer for patches under 8 MiB), each about
+85 MB at level 19 and less for small patches. For executables it also holds old's reference fields (40 bytes each), a
+copy of old with them rewritten, and the smallest patch so far while it codes the next.
+
+With `memory_budget` set, `diff` estimates these needs and runs fewer search threads (about 2 MiB each) and zstd
+workers, down to one each, to stay within the budget; the patch is the same. The budget is a target, not a ceiling:
+below what one thread and one worker need, and where the estimates fall short, `diff` uses more.
+
+`diff_file` with a budget maps the two files without reading them ahead and drops their pages from memory as each pass
+reads them, so they count for little. When the two files are larger together than the budget, it also cuts the new file
+into chunks of a 256th of the budget (2 MiB at least), leaves to the literals what a suffix search that would not fit
+would have searched, codes compressed streams as they are, and codes executables the general way when a copy of the
+old file would not fit; the patch then depends on the budget. Two structured 2 GiB files diff within 72 MiB at
+`--memory 512`. The uncompressed and compressed patch are still held whole.

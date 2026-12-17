@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 100" width="280" height="100" role="img" aria-label="weld">
+  <g fill="#24292f">
+    <rect x="4" y="24" width="30" height="56" rx="4"/>
+    <rect x="46" y="24" width="30" height="56" rx="4"/>
+  </g>
+  <g fill="#e8730c"><circle cx="40" cy="28" r="6"/><circle cx="40" cy="38" r="6"/><circle cx="40" cy="48" r="6"/><circle cx="40" cy="58" r="6"/><circle cx="40" cy="68" r="6"/><circle cx="40" cy="78" r="6"/></g>
+  <g fill="none" stroke="#24292f" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M100 40 L110 78 L120 52 L130 78 L140 40"/>
+    <path d="M158 59 H196 A19 19 0 1 0 190 73"/>
+    <path d="M212 16 V78"/>
+    <circle cx="248" cy="59" r="19"/>
+    <path d="M267 16 V78"/>
+  </g>
+</svg>

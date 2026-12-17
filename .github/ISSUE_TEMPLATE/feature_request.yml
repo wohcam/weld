@@ -1,0 +1,18 @@
+name: Feature request
+description: Something weld should do that it does not
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and where weld falls short. Files or numbers help.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like
+      description: >-
+        How you would like it to work. Patch format version 1 is frozen and the 1.x API only grows, so say whether it
+        would need either to change.
