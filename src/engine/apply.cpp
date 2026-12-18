@@ -1728,13 +1728,31 @@ std::expected<PatchInfo, Error> verify(PatchReader patch, const ApplyOptions &op
 
 namespace {
 
-// Applies a transformed patch, whose header input has read: inflates old's streams, applies the inner patch to that,
-// and deflates new's streams with their recipes. Everything is held in memory.
 std::expected<void, Error> run_decoded(OldReader old_file, const std::span<const std::byte> *memory, ReadGuard guard,
 				       PatchInput &input, const Header &decoded, Writer out,
 				       const ApplyOptions &options, const ApplyThreads &threads,
 				       const BufferSizes &sizes) noexcept;
 
+// The hash of the old file read through old_file in pieces, or nothing when a read fails.
+std::optional<Hash> hash_old_file(OldReader old_file, std::uint64_t size)
+{
+	std::vector<std::byte> piece(static_cast<std::size_t>(std::min<std::uint64_t>(size, kOldPiece)));
+	Hasher hasher;
+	for (std::uint64_t at = 0; at < size;) {
+		const std::span<std::byte> part = std::span(piece).first(
+			static_cast<std::size_t>(std::min<std::uint64_t>(piece.size(), size - at)));
+		if (!old_file.read(old_file.context, at, part)) {
+			return std::nullopt;
+		}
+		hasher.update(part);
+		at += part.size();
+	}
+	return hasher.digest();
+}
+
+// Applies a transformed patch, whose header input has read: inflates old's streams, applies the inner patch to old
+// read with them inflated, and deflates new's streams with their recipes as the inner patch writes them. Only old's
+// streams' plaintext and the streams waiting to be rebuilt are held.
 std::expected<void, Error> apply_transformed(OldReader old_file, const std::span<const std::byte> *memory,
 					     PatchInput &input, const Header &header, Writer out,
 					     const ApplyOptions &options, const ApplyThreads &threads) noexcept
@@ -1755,8 +1773,8 @@ std::expected<void, Error> apply_transformed(OldReader old_file, const std::span
 		if (!recipes) {
 			return std::unexpected(std::move(recipes.error()));
 		}
-		// The inner patch's header says what it needs before old', the windows and new are allocated; it gets what
-		// the transform leaves of the limit, and none left is no room rather than the default.
+		// The inner patch's header says what it needs before old's streams are inflated; it gets what the transform
+		// leaves of the limit, and none left is no room rather than the default.
 		const std::expected<Header, Error> inner = read_inner_header(input, *plan);
 		if (!inner) {
 			return std::unexpected(inner.error());
@@ -1766,81 +1784,74 @@ std::expected<void, Error> apply_transformed(OldReader old_file, const std::span
 			return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
 							  "the patch needs more memory than allowed"));
 		}
-		std::vector<std::byte> old_copy;
-		std::span<const std::byte> old_data;
-		if (memory != nullptr) {
-			old_data = *memory;
-		} else {
-			old_copy.resize(static_cast<std::size_t>(header.old_size));
-			if (!old_file.read(old_file.context, 0, old_copy)) {
+		Workers workers(std::max(1U, std::min(threads.finder, kRebuildThreads)));
+		if (options.verify_old) {
+			const std::optional<Hash> old_hash = memory != nullptr
+								     ? std::optional<Hash>(hash_of(*memory, &workers))
+								     : hash_old_file(old_file, header.old_size);
+			if (!old_hash) {
 				return std::unexpected(
 					make_error(ErrorCode::kIo, input.offset(), "reading the old file failed"));
 			}
-			old_data = old_copy;
-		}
-		Workers workers(std::max(1U, std::min(threads.finder, kRebuildThreads)));
-		if (options.verify_old && !header.matches(header.old_hash, hash_of(old_data, &workers))) {
-			return std::unexpected(make_error(ErrorCode::kOldMismatch, input.offset(),
-							  "the old file's hash does not match"));
-		}
-		std::vector<std::byte> old_plain(static_cast<std::size_t>(plan->old_plain_size));
-		if (!expand(old_data, *plan, old_plain, &workers, options.stop)) {
-			if (options.stop.stop_requested()) {
-				return std::unexpected(make_error(ErrorCode::kCancelled, input.offset(), "cancelled"));
+			if (!header.matches(header.old_hash, *old_hash)) {
+				return std::unexpected(make_error(ErrorCode::kOldMismatch, input.offset(),
+								  "the old file's hash does not match"));
 			}
-			return std::unexpected(
-				make_error(ErrorCode::kOldMismatch, input.offset(),
-					   "a stream of the old file does not inflate as the patch states"));
 		}
-		if (options.verify_old && !inner->matches(inner->old_hash, hash_of(old_plain, &workers))) {
-			return std::unexpected(
-				make_error(ErrorCode::kInvalidPatch, input.offset(),
-					   "the inner patch's old hash is not that of old with its streams inflated"));
+		std::uint64_t plain = 0;
+		for (const OldStream &s : plan->olds) {
+			plain += s.plain;
 		}
-		std::vector<std::byte>{}.swap(old_copy);
-		std::vector<std::byte> windows(static_cast<std::size_t>(window_size(*plan)));
-		std::vector<std::byte> new_data(static_cast<std::size_t>(header.new_size));
-		Spread spread(*plan, windows, new_data);
+		std::vector<std::byte> plains(static_cast<std::size_t>(plain));
+		if (const std::expected<void, ErrorCode> inflated =
+			    inflate_olds(*plan, old_file, memory, plains, &workers, options.stop);
+		    !inflated) {
+			switch (inflated.error()) {
+			case ErrorCode::kCancelled:
+				return std::unexpected(make_error(ErrorCode::kCancelled, input.offset(), "cancelled"));
+			case ErrorCode::kIo:
+				return std::unexpected(
+					make_error(ErrorCode::kIo, input.offset(), "reading the old file failed"));
+			default:
+				return std::unexpected(
+					make_error(ErrorCode::kOldMismatch, input.offset(),
+						   "a stream of the old file does not inflate as the patch states"));
+			}
+		}
+		InflatedOld old_plain(*plan, old_file, plains);
+		Hasher new_hasher;
+		auto hashed = [&](std::span<const std::byte> data) {
+			if (threads.hash_new) {
+				new_hasher.update(data);
+			}
+			return out.write(out.context, data);
+		};
+		Contractor contractor(*plan, *recipes, writer(hashed), &workers, options.stop);
 		auto sink = [&](std::span<const std::byte> data) {
-			return spread.write(data);
+			return contractor.write(data);
 		};
 		ApplyOptions inner_options = options;
-		inner_options.verify_old = false;
 		inner_options.memory_limit = room;
-		SpanOld old_plain_file{old_plain};
-		const std::span<const std::byte> old_plain_span = old_plain;
-		if (std::expected<void, Error> applied = run_decoded(old_reader(old_plain_file), &old_plain_span,
-								     nullptr, input, *inner, writer(sink),
-								     inner_options, threads, {});
-		    !applied) {
+		std::expected<void, Error> applied = run_decoded(old_reader(old_plain), nullptr, nullptr, input, *inner,
+								 writer(sink), inner_options, threads, {});
+		if (applied) {
+			contractor.finish();
+		}
+		if (contractor.failed()) {
+			return std::unexpected(make_error(contractor.error(), input.offset(), contractor.detail()));
+		}
+		if (!applied) {
+			// old's hash matched, or was not checked, so old' not matching the inner patch is the patch's fault.
+			if (applied.error().code == ErrorCode::kOldMismatch) {
+				return std::unexpected(make_error(
+					ErrorCode::kInvalidPatch, applied.error().offset,
+					"the inner patch's old hash is not that of old with its streams inflated"));
+			}
 			return applied;
 		}
-		if (!spread.done()) {
-			return std::unexpected(
-				make_error(ErrorCode::kInvalidPatch, input.offset(),
-					   "the inner patch does not make new with its streams inflated"));
-		}
-		std::vector<std::byte>{}.swap(old_plain);
-		if (const std::expected<void, ErrorCode> contracted =
-			    contract(windows, *plan, *recipes, new_data, &workers, options.stop);
-		    !contracted) {
-			if (contracted.error() == ErrorCode::kCancelled || options.stop.stop_requested()) {
-				return std::unexpected(make_error(ErrorCode::kCancelled, input.offset(), "cancelled"));
-			}
-			if (contracted.error() == ErrorCode::kUnsupported) {
-				return std::unexpected(make_error(ErrorCode::kUnsupported, input.offset(),
-								  "a recipe names an unknown baseline"));
-			}
-			return std::unexpected(make_error(ErrorCode::kInvalidPatch, input.offset(),
-							  "a recipe does not rebuild its stream of the new file"));
-		}
-		if (threads.hash_new && !header.matches(header.new_hash, hash_of(new_data, &workers))) {
+		if (threads.hash_new && !header.matches(header.new_hash, new_hasher.digest())) {
 			return std::unexpected(make_error(ErrorCode::kNewMismatch, input.offset(),
 							  "the new file's hash does not match"));
-		}
-		if (!out.write(out.context, new_data)) {
-			return std::unexpected(
-				make_error(ErrorCode::kIo, input.offset(), "writing the new file failed"));
 		}
 		return {};
 	} catch (...) {

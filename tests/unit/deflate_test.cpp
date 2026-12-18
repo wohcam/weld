@@ -3,6 +3,7 @@
 #include "transform/transform.hpp"
 
 #include <weld/error.hpp>
+#include <weld/io.hpp>
 
 #include <gtest/gtest.h>
 
@@ -206,8 +207,27 @@ TEST(Deflate, LongStreamsRebuildInPiecesInAnyOrder)
 	EXPECT_EQ(rebuilt.value_or(Bytes{}), compressed);
 }
 
+// What a Contractor writes for new' in one piece, or its error.
+std::expected<Bytes, weld::ErrorCode> contract(const weld::detail::TransformPlan &plan,
+					       std::span<const std::byte> recipes, std::span<const std::byte> new_prime)
+{
+	Bytes out;
+	auto write = [&](std::span<const std::byte> data) {
+		out.insert(out.end(), data.begin(), data.end());
+		return true;
+	};
+	weld::detail::Contractor contractor(plan, recipes, weld::detail::writer(write));
+	if (contractor.write(new_prime)) {
+		contractor.finish();
+	}
+	if (contractor.failed()) {
+		return std::unexpected(contractor.error());
+	}
+	return out;
+}
+
 // A recipe's first byte from 10 to 255 names a baseline that later readers may define, so its stream is unsupported
-// rather than invalid; contract() reports the first stream, in order, that it cannot rebuild.
+// rather than invalid; a Contractor reports the first stream, in order, that it cannot rebuild.
 TEST(Deflate, ReservedBaselinesAreUnsupported)
 {
 	const Bytes data = sample(20'000, 5);
@@ -248,22 +268,20 @@ TEST(Deflate, ReservedBaselinesAreUnsupported)
 		      .recipe = recipe->size()}};
 	plan.recipe_size = 2 * recipe->size();
 	plan.new_plain_size = 2 * data.size();
-	Bytes windows = window;
-	windows.insert(windows.end(), window.begin(), window.end());
-	Bytes new_data(2 * compressed.size());
-	const auto contract = [&](unsigned first, unsigned second) {
+	Bytes new_prime = data;
+	new_prime.insert(new_prime.end(), data.begin(), data.end());
+	const auto contract_with = [&](unsigned first, unsigned second) {
 		Bytes recipes = with_first(first);
 		const Bytes next = with_first(second);
 		recipes.insert(recipes.end(), next.begin(), next.end());
-		return weld::detail::contract(windows, plan, recipes, new_data);
+		return contract(plan, recipes, new_prime);
 	};
-	EXPECT_TRUE(contract(6, 6).has_value());
 	Bytes twice = compressed;
 	twice.insert(twice.end(), compressed.begin(), compressed.end());
-	EXPECT_EQ(new_data, twice);
-	EXPECT_EQ(contract(6, 10), std::unexpected(weld::ErrorCode::kUnsupported));
-	EXPECT_EQ(contract(10, 0), std::unexpected(weld::ErrorCode::kUnsupported));
-	EXPECT_EQ(contract(0, 10), std::unexpected(weld::ErrorCode::kInvalidPatch));
+	EXPECT_EQ(contract_with(6, 6), twice);
+	EXPECT_EQ(contract_with(6, 10), std::unexpected(weld::ErrorCode::kUnsupported));
+	EXPECT_EQ(contract_with(10, 0), std::unexpected(weld::ErrorCode::kUnsupported));
+	EXPECT_EQ(contract_with(0, 10), std::unexpected(weld::ErrorCode::kInvalidPatch));
 	const auto check = [&](unsigned first, unsigned second) {
 		Bytes recipes = with_first(first);
 		const Bytes next = with_first(second);
@@ -976,7 +994,7 @@ TEST(Deflate, BlocksOfMoreThanTheMostTokensAreRefused)
 
 // The pieces of a stream share one budget of bytes, so a recipe that makes more than its stream's bytes stops once the
 // budget runs out.
-TEST(Deflate, ContractStopsPiecesThatWriteMoreThanTheStreams)
+TEST(Deflate, AContractorStopsPiecesThatWriteMoreThanTheStreams)
 {
 	const Bytes data = weld_test::random_bytes(400'000, 8);
 	const Bytes compressed = zlib_deflate(data, 1);
@@ -986,14 +1004,9 @@ TEST(Deflate, ContractStopsPiecesThatWriteMoreThanTheStreams)
 	plan.news = {{.offset = 0, .compressed = compressed.size(), .plain = data.size(), .recipe = recipe.size()}};
 	plan.recipe_size = recipe.size();
 	plan.new_plain_size = data.size();
-	const Bytes windows = deflate::padded(data);
-	Bytes new_data(compressed.size());
-	ASSERT_TRUE(weld::detail::contract(windows, plan, recipe, new_data).has_value());
-	EXPECT_EQ(new_data, compressed);
+	EXPECT_EQ(contract(plan, recipe, data), compressed);
 	plan.news.front().compressed = compressed.size() - deflate::kOutputChunk - 1;
-	Bytes shorter(plan.news.front().compressed);
-	EXPECT_EQ(weld::detail::contract(windows, plan, recipe, shorter),
-		  std::unexpected(weld::ErrorCode::kInvalidPatch));
+	EXPECT_EQ(contract(plan, recipe, data), std::unexpected(weld::ErrorCode::kInvalidPatch));
 }
 
 } // namespace

@@ -88,7 +88,7 @@ public:
 	unsigned peek(unsigned width) noexcept
 	{
 		if (held_ < width && data_.size() - next_ >= 4) {
-			std::uint32_t chunk;
+			std::uint32_t chunk = 0;
 			std::memcpy(&chunk, data_.data() + next_, sizeof(chunk));
 			if constexpr (std::endian::native == std::endian::big) {
 				chunk = std::byteswap(chunk);

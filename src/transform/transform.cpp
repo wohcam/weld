@@ -21,14 +21,19 @@ import std;
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <expected>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <thread>
 #include <utility>
 #include <vector>
 #endif
@@ -168,20 +173,19 @@ std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header 
 	if (old_count > header.old_size) {
 		return malformed("old has more streams than bytes");
 	}
-	// What apply holds throughout, old and new and kStreamBytes per stream, may not pass the limit while streams are
-	// read.
-	const std::uint64_t files = header.old_size > kMax - header.new_size ? kMax : header.old_size + header.new_size;
-	std::uint64_t streams = 0;
-	const auto room_for_one_more = [&] {
-		++streams;
-		return files <= limit && streams <= (limit - files) / kStreamBytes;
+	// What apply holds throughout, kStreamBytes per stream and old's streams inflated, may not pass the limit while
+	// streams are read.
+	std::uint64_t held = 0;
+	const auto room_for = [&](std::uint64_t more) {
+		held = held > kMax - more ? kMax : held + more;
+		return held <= limit;
 	};
 	try {
 		std::uint64_t end = 0;
 		std::uint64_t compressed_total = 0;
 		std::uint64_t plain_total = 0;
 		for (std::uint64_t i = 0; i < old_count; ++i) {
-			if (!room_for_one_more()) {
+			if (!room_for(kStreamBytes)) {
 				return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
 								  "the patch needs more memory than allowed"));
 			}
@@ -193,6 +197,10 @@ std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header 
 			if (gap > header.old_size - end || s.compressed == 0 ||
 			    s.compressed > header.old_size - end - gap || s.plain > kMax - plain_total) {
 				return malformed("a stream of old does not lie inside old");
+			}
+			if (!room_for(s.plain)) {
+				return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
+								  "the patch needs more memory than allowed"));
 			}
 			s.offset = end + gap;
 			end = s.offset + s.compressed;
@@ -215,7 +223,7 @@ std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header 
 		compressed_total = 0;
 		plain_total = 0;
 		for (std::uint64_t i = 0; i < new_count; ++i) {
-			if (!room_for_one_more()) {
+			if (!room_for(kStreamBytes)) {
 				return std::unexpected(make_error(ErrorCode::kLimits, input.offset(),
 								  "the patch needs more memory than allowed"));
 			}
@@ -257,18 +265,35 @@ std::expected<TransformPlan, Error> decode_plan(PatchInput &input, const Header 
 std::uint64_t TransformMemory::total(std::uint64_t inner_patch) const noexcept
 {
 	const std::uint64_t during_inner = inner > kMax - inner_patch ? kMax : inner + inner_patch;
-	const std::uint64_t most = std::max(during_inner, rebuild);
+	const std::uint64_t most = std::max(during_inner, setup);
 	return shared > kMax - most ? kMax : shared + most;
 }
 
-std::uint64_t window_size(const TransformPlan &plan) noexcept
+namespace {
+
+std::uint64_t saturating_add(std::uint64_t a, std::uint64_t b) noexcept
 {
-	std::uint64_t total = 0;
-	for (const NewStream &s : plan.news) {
-		const std::uint64_t window = s.plain > kMax - deflate::kPadding ? kMax : s.plain + deflate::kPadding;
-		total = total > kMax - window ? kMax : total + window;
-	}
-	return total;
+	return a > kMax - b ? kMax : a + b;
+}
+
+// What a Contractor holds for a new stream until its pieces ran: its plaintext with deflate::kPadding bytes and its
+// parsed recipe.
+std::uint64_t input_size(const NewStream &s) noexcept
+{
+	return saturating_add(saturating_add(s.plain, deflate::kPadding), s.recipe > kMax / 32 ? kMax : s.recipe * 32);
+}
+
+// What it holds until the stream is written: the rebuilt bytes, in chunks a 1024th larger, and 512 bytes besides.
+std::uint64_t output_size(const NewStream &s) noexcept
+{
+	return saturating_add(saturating_add(s.compressed, s.compressed / 1024), 512);
+}
+
+} // namespace
+
+std::uint64_t pending_size(const NewStream &s) noexcept
+{
+	return saturating_add(input_size(s), output_size(s));
 }
 
 TransformMemory transform_memory(const Header &header, const TransformPlan &plan) noexcept
@@ -280,72 +305,42 @@ TransformMemory transform_memory(const Header &header, const TransformPlan &plan
 		return b != 0 && a > kMax / b ? kMax : a * b;
 	};
 	TransformMemory memory;
-	memory.shared = add(header.old_size, header.new_size);
-	memory.shared = add(memory.shared, window_size(plan));
-	memory.shared = add(memory.shared, add(plan.recipe_size, plan.recipe_frame.size));
-	memory.shared = add(memory.shared, decoder_memory(plan.recipe_frame.codec, plan.window_log));
-	memory.shared = add(memory.shared, times(add(plan.olds.size(), plan.news.size()), kStreamBytes));
-	memory.inner = plan.old_plain_size;
-	// Rebuilding holds the pieces' output (new's streams' bytes, plus 1/1024 for the chunks they are kept in), at most
-	// 32 bytes per byte of recipe parsed and 512 per stream, and per thread: hash chains of 256 KiB, an output chunk
-	// and the copy it is cut to, 4 KiB besides, and 4 bytes per token of a block. A stream's pieces are at most 1 and
-	// its checkpoints, each of at least 8 bytes of recipe.
+	std::uint64_t old_plain = 0;
+	std::uint64_t old_compressed = 0;
+	for (const OldStream &s : plan.olds) {
+		old_plain = add(old_plain, s.plain);
+		old_compressed = add(old_compressed, s.compressed);
+	}
+	memory.shared = add(times(add(plan.olds.size(), plan.news.size()), kStreamBytes), plan.recipe_size);
+	memory.shared = add(memory.shared, old_plain);
+	// The recipes' frame and its decoder; then old's streams' bytes, and a piece of old to check its hash.
+	memory.setup = std::max(add(plan.recipe_frame.size, decoder_memory(plan.recipe_frame.codec, plan.window_log)),
+				add(old_compressed, kOldPiece));
+	// What a Contractor holds of streams and of the bytes between them, and per thread that rebuilds: hash chains of
+	// 256 KiB, an output chunk and the copy it is cut to, 4 KiB besides, and 4 bytes per token of a block. A stream's
+	// pieces are at most 1 and its checkpoints, each of at least 8 bytes of recipe.
+	std::uint64_t most = 0;
+	std::uint64_t all = 0;
 	std::uint64_t compressed = 0;
 	std::uint64_t largest = 0;
 	for (const NewStream &s : plan.news) {
+		const std::uint64_t size = pending_size(s);
+		most = std::max(most, size);
+		all = add(all, size);
 		compressed = add(compressed, s.compressed);
 		largest = std::max(largest, s.plain);
 	}
+	const std::uint64_t between = header.new_size - std::min(compressed, header.new_size);
+	const std::uint64_t pending =
+		add(std::min(std::max(kPendingBytes, most), all), std::min(kBetweenBytes, between));
 	const std::uint64_t threads =
 		plan.news.empty()
 			? 0
 			: std::min<std::uint64_t>(kRebuildThreads, add(plan.news.size(), plan.recipe_size / 8));
 	const std::uint64_t tokens = std::min(deflate::kMaxBlockTokens, add(largest, 1));
 	const std::uint64_t thread = (std::uint64_t{256 + 4} << 10U) + (2 * deflate::kOutputChunk) + (4 * tokens);
-	memory.rebuild = add(compressed, compressed / 1024);
-	memory.rebuild = add(memory.rebuild, times(plan.recipe_size, 32));
-	memory.rebuild = add(memory.rebuild, times(plan.news.size(), 512));
-	memory.rebuild = add(memory.rebuild, times(threads, thread));
+	memory.inner = add(pending, times(threads, thread));
 	return memory;
-}
-
-bool Spread::write(std::span<const std::byte> data) noexcept
-{
-	if (data.size() > plan_.new_plain_size - taken_) {
-		return false;
-	}
-	taken_ += data.size();
-	while (!data.empty()) {
-		std::span<std::byte> to;
-		std::uint64_t *moved = &in_new_;
-		if (stream_ < plan_.news.size()) {
-			const NewStream &s = plan_.news[stream_];
-			if (in_new_ < s.offset) {
-				to = new_data_.subspan(static_cast<std::size_t>(in_new_),
-						       static_cast<std::size_t>(s.offset - in_new_));
-			} else if (in_stream_ < s.plain) {
-				to = windows_.subspan(static_cast<std::size_t>(window_ + in_stream_),
-						      static_cast<std::size_t>(s.plain - in_stream_));
-				moved = &in_stream_;
-			} else {
-				window_ += s.plain + deflate::kPadding;
-				in_stream_ = 0;
-				in_new_ = s.offset + s.compressed;
-				++stream_;
-				continue;
-			}
-		} else {
-			to = new_data_.subspan(static_cast<std::size_t>(in_new_));
-		}
-		const std::size_t count = std::min(to.size(), data.size());
-		if (count == 0) {
-			return false;
-		}
-		std::memcpy(to.data(), data.data(), count);
-		*moved += count;
-		data = data.subspan(count);
-	}
-	return true;
 }
 
 bool expand(std::span<const std::byte> old_data, const TransformPlan &plan, std::span<std::byte> old_plain,
@@ -411,78 +406,478 @@ std::expected<void, ErrorCode> check_recipes(const TransformPlan &plan, std::spa
 	return {};
 }
 
-std::expected<void, ErrorCode> contract(std::span<const std::byte> windows, const TransformPlan &plan,
-					std::span<const std::byte> recipes, std::span<std::byte> new_data,
-					Workers *workers, const std::stop_token &stop)
+std::expected<void, ErrorCode> inflate_olds(const TransformPlan &plan, OldReader old_file,
+					    const std::span<const std::byte> *memory, std::span<std::byte> plains,
+					    Workers *workers, const std::stop_token &stop)
 {
-	if (windows.size() != window_size(plan) || recipes.size() != plan.recipe_size ||
-	    (!plan.news.empty() && plan.news.back().offset + plan.news.back().compressed > new_data.size())) {
-		return std::unexpected(ErrorCode::kInvalidPatch);
-	}
-	// Each stream is rebuilt in pieces, every piece of every stream side by side.
-	std::vector<deflate::Rebuild> rebuilds;
-	rebuilds.reserve(plan.news.size());
-	std::size_t piece_count = 0;
-	std::uint64_t window_at = 0;
-	std::uint64_t recipe_at = 0;
-	std::uint64_t compressed = 0;
-	for (const NewStream &s : plan.news) {
-		rebuilds.emplace_back(windows.subspan(static_cast<std::size_t>(window_at),
-						      static_cast<std::size_t>(s.plain + deflate::kPadding)),
-				      recipes.subspan(static_cast<std::size_t>(recipe_at),
-						      static_cast<std::size_t>(s.recipe)));
-		if (!rebuilds.back().valid()) {
-			return std::unexpected(rebuilds.back().reserved() ? ErrorCode::kUnsupported
-									  : ErrorCode::kInvalidPatch);
+	std::vector<std::byte> compressed;
+	std::vector<std::uint64_t> compressed_at;
+	if (memory == nullptr) {
+		std::uint64_t total = 0;
+		for (const OldStream &s : plan.olds) {
+			compressed_at.push_back(total);
+			total += s.compressed;
 		}
-		piece_count += rebuilds.back().pieces();
-		window_at += s.plain + deflate::kPadding;
-		recipe_at += s.recipe;
-		compressed += s.compressed;
-	}
-	std::vector<std::pair<std::size_t, std::size_t>> pieces;
-	pieces.reserve(piece_count);
-	for (std::size_t i = 0; i < rebuilds.size(); ++i) {
-		for (std::size_t piece = 0; piece < rebuilds[i].pieces(); ++piece) {
-			pieces.emplace_back(i, piece);
+		compressed.resize(static_cast<std::size_t>(total));
+		for (std::size_t i = 0; i < plan.olds.size(); ++i) {
+			if (stop.stop_requested()) {
+				return std::unexpected(ErrorCode::kCancelled);
+			}
+			const OldStream &s = plan.olds[i];
+			if (!old_file.read(old_file.context, s.offset,
+					   std::span(compressed)
+						   .subspan(static_cast<std::size_t>(compressed_at[i]),
+							    static_cast<std::size_t>(s.compressed)))) {
+				return std::unexpected(ErrorCode::kIo);
+			}
 		}
 	}
-	const bool side_by_side = workers != nullptr && workers->count() > 1 && pieces.size() > 1;
-	const std::size_t threads = side_by_side ? std::min<std::size_t>(workers->count(), pieces.size()) : 1;
-	// What the pieces write: new's streams, and a chunk per thread that its piece has not filled yet.
-	std::atomic<std::uint64_t> budget{compressed + (threads * deflate::kOutputChunk)};
-	const auto run = [&](std::size_t k) {
-		if (!stop.stop_requested()) {
-			rebuilds[pieces[k].first].run(pieces[k].second, &budget);
+	std::vector<std::uint64_t> plain_at;
+	std::uint64_t at = 0;
+	for (const OldStream &s : plan.olds) {
+		plain_at.push_back(at);
+		at += s.plain;
+	}
+	std::vector<char> ok(plan.olds.size(), 0);
+	const auto job = [&](std::size_t i) {
+		if (stop.stop_requested()) {
+			return;
 		}
+		const OldStream &s = plan.olds[i];
+		const std::span<const std::byte> bytes =
+			memory != nullptr ? memory->subspan(static_cast<std::size_t>(s.offset),
+							    static_cast<std::size_t>(s.compressed))
+					  : std::span<const std::byte>(compressed)
+						    .subspan(static_cast<std::size_t>(compressed_at[i]),
+							     static_cast<std::size_t>(s.compressed));
+		ok[i] = deflate::inflate(bytes, plains.subspan(static_cast<std::size_t>(plain_at[i]),
+							       static_cast<std::size_t>(s.plain)))
+				? 1
+				: 0;
 	};
-	if (side_by_side) {
-		workers->run(pieces.size(), run);
+	if (workers != nullptr && workers->count() > 1 && plan.olds.size() > 1) {
+		workers->run(plan.olds.size(), job);
 	} else {
-		for (std::size_t k = 0; k < pieces.size(); ++k) {
-			run(k);
+		for (std::size_t i = 0; i < plan.olds.size(); ++i) {
+			job(i);
 		}
 	}
-	// A piece that did not run leaves its stream unfinished.
 	if (stop.stop_requested()) {
 		return std::unexpected(ErrorCode::kCancelled);
 	}
-	for (std::size_t i = 0; i < plan.news.size(); ++i) {
-		const NewStream &s = plan.news[i];
-		auto out = new_data.subspan(static_cast<std::size_t>(s.offset), static_cast<std::size_t>(s.compressed));
-		auto write = [&](std::span<const std::byte> bytes) {
-			if (bytes.size() > out.size()) {
-				return false;
-			}
-			std::ranges::copy(bytes, out.begin());
-			out = out.subspan(bytes.size());
-			return true;
-		};
-		if (!rebuilds[i].join(writer(write), s.compressed)) {
-			return std::unexpected(ErrorCode::kInvalidPatch);
-		}
+	if (!std::ranges::all_of(ok, [](char v) { return v != 0; })) {
+		return std::unexpected(ErrorCode::kOldMismatch);
 	}
 	return {};
+}
+
+InflatedOld::InflatedOld(const TransformPlan &plan, OldReader old_file, std::span<const std::byte> plains)
+	: plan_(plan), old_file_(old_file), plains_(plains)
+{
+	const std::vector<Place> at = places<OldStream>(plan.olds);
+	starts_.reserve(at.size());
+	plain_at_.reserve(at.size());
+	std::uint64_t plain = 0;
+	for (std::size_t i = 0; i < at.size(); ++i) {
+		starts_.push_back(at[i].to);
+		plain_at_.push_back(plain);
+		plain += plan.olds[i].plain;
+	}
+}
+
+bool InflatedOld::read(std::uint64_t offset, std::span<std::byte> buffer) const noexcept
+{
+	if (offset > size() || buffer.size() > size() - offset) {
+		return false;
+	}
+	while (!buffer.empty()) {
+		// The streams up to i start at or before offset.
+		const auto i = static_cast<std::size_t>(std::ranges::upper_bound(starts_, offset) - starts_.begin());
+		std::uint64_t count = 0;
+		if (i > 0 && offset - starts_[i - 1] < plan_.olds[i - 1].plain) {
+			const std::uint64_t in = offset - starts_[i - 1];
+			count = std::min<std::uint64_t>(buffer.size(), plan_.olds[i - 1].plain - in);
+			std::memcpy(buffer.data(), plains_.data() + plain_at_[i - 1] + in,
+				    static_cast<std::size_t>(count));
+		} else {
+			const std::uint64_t from = i == 0 ? offset
+							  : plan_.olds[i - 1].offset + plan_.olds[i - 1].compressed +
+								    (offset - starts_[i - 1] - plan_.olds[i - 1].plain);
+			const std::uint64_t until = i < starts_.size() ? starts_[i] : size();
+			count = std::min<std::uint64_t>(buffer.size(), until - offset);
+			if (!old_file_.read(old_file_.context, from, buffer.first(static_cast<std::size_t>(count)))) {
+				return false;
+			}
+		}
+		offset += count;
+		buffer = buffer.subspan(static_cast<std::size_t>(count));
+	}
+	return true;
+}
+
+// A stream not yet written, with its plaintext and its rebuild, or bytes of new between streams.
+struct Contractor::Entry {
+	// A stream of the plan, or bytes between streams when none.
+	std::optional<std::size_t> stream;
+	std::vector<std::byte> window;
+	std::unique_ptr<deflate::Rebuild> rebuild;
+	// Pieces not run yet, and whether all ran and the window and the recipe are gone, under mutex.
+	std::size_t left = 0;
+	bool rebuilt = false;
+	// Where bytes between streams lie in between.
+	std::uint64_t at = 0;
+	std::uint64_t size = 0;
+};
+
+// The streams not yet written and the bytes of new between them, in order, and the threads that run the streams'
+// pieces.
+struct Contractor::Pending {
+	std::deque<Entry> entries;
+	// What the streams among entries hold, input_size and output_size until they are rebuilt and output_size until they
+	// are written, under mutex.
+	std::uint64_t streams = 0;
+	bool open = false;
+	// A ring the bytes between streams are held in, entries using them in order from head.
+	std::unique_ptr<std::byte[]> between;
+	std::uint64_t limit = 0;
+	std::uint64_t head = 0;
+	std::uint64_t used = 0;
+
+	std::mutex mutex;
+	std::condition_variable work;
+	std::condition_variable done;
+	std::deque<std::pair<Entry *, std::size_t>> queue;
+	bool closing = false;
+	// What the pieces may still write: each stream's bytes once it is handed to them, and a chunk per thread that its
+	// piece has not filled yet.
+	std::atomic<std::uint64_t> budget{0};
+	std::atomic<bool> out_of_memory{false};
+	std::jthread rebuilders;
+};
+
+Contractor::Contractor(const TransformPlan &plan, std::span<const std::byte> recipes, Writer out, Workers *workers,
+		       std::stop_token stop, std::uint64_t pending, std::uint64_t between)
+	: plan_(plan),
+	  recipes_(recipes),
+	  out_(out),
+	  workers_(workers),
+	  stop_(std::move(stop)),
+	  budget_(pending),
+	  pending_(std::make_unique<Pending>())
+{
+	const std::vector<Place> at = places<NewStream>(plan.news);
+	starts_.reserve(at.size());
+	recipe_at_.reserve(at.size());
+	std::uint64_t recipe = 0;
+	std::uint64_t plain = 0;
+	for (std::size_t i = 0; i < at.size(); ++i) {
+		starts_.push_back(at[i].to);
+		recipe_at_.push_back(recipe);
+		recipe += plan.news[i].recipe;
+		plain += plan.news[i].plain;
+	}
+	Pending &p = *pending_;
+	p.limit = std::min(between, plan.new_plain_size - plain);
+	const unsigned threads = workers_ != nullptr ? workers_->count() : 1;
+	p.budget = threads * deflate::kOutputChunk;
+	if (threads > 1) {
+		p.rebuilders = std::jthread([this, threads] {
+			Pending &q = *pending_;
+			const auto rebuild = [&](std::size_t) {
+				for (;;) {
+					std::pair<Entry *, std::size_t> job;
+					{
+						std::unique_lock lock(q.mutex);
+						q.work.wait(lock, [&] { return !q.queue.empty() || q.closing; });
+						if (q.queue.empty()) {
+							return;
+						}
+						job = q.queue.front();
+						q.queue.pop_front();
+					}
+					if (!stop_.stop_requested()) {
+						try {
+							job.first->rebuild->run(job.second, &q.budget);
+						} catch (...) {
+							q.out_of_memory = true;
+						}
+					}
+					bool last = false;
+					{
+						const std::scoped_lock lock(q.mutex);
+						last = --job.first->left == 0;
+					}
+					if (last) {
+						rebuilt(*job.first);
+					}
+				}
+			};
+			workers_->run(threads, rebuild);
+		});
+	}
+}
+
+Contractor::~Contractor()
+{
+	Pending &p = *pending_;
+	if (p.rebuilders.joinable()) {
+		{
+			const std::scoped_lock lock(p.mutex);
+			p.closing = true;
+			p.queue.clear();
+		}
+		p.work.notify_all();
+		p.rebuilders.join();
+	}
+}
+
+bool Contractor::fail(ErrorCode code, const char *detail) noexcept
+{
+	if (detail_ == nullptr) {
+		error_ = code;
+		detail_ = detail;
+	}
+	return false;
+}
+
+void Contractor::rebuilt(Entry &entry) noexcept
+{
+	Pending &p = *pending_;
+	entry.rebuild->release_recipe();
+	std::vector<std::byte>{}.swap(entry.window);
+	{
+		const std::scoped_lock lock(p.mutex);
+		entry.rebuilt = true;
+		// NOLINTNEXTLINE(bugprone-unchecked-optional-access): only the entry of a stream is rebuilt.
+		p.streams -= input_size(plan_.news[*entry.stream]);
+	}
+	p.done.notify_all();
+}
+
+bool Contractor::emit(std::span<const std::byte> data) noexcept
+{
+	if (!data.empty() && !out_.write(out_.context, data)) {
+		return fail(ErrorCode::kIo, "writing the new file failed");
+	}
+	return true;
+}
+
+bool Contractor::write(std::span<const std::byte> data) noexcept
+{
+	if (failed()) {
+		return false;
+	}
+	if (data.size() > plan_.new_plain_size - taken_) {
+		return fail(ErrorCode::kInvalidPatch, "the inner patch makes more than new with its streams inflated");
+	}
+	try {
+		Pending &p = *pending_;
+		for (;;) {
+			if (stream_ < starts_.size() && taken_ >= starts_[stream_]) {
+				const NewStream &s = plan_.news[stream_];
+				if (!p.open) {
+					if (!room(pending_size(s))) {
+						return false;
+					}
+					Entry &entry = p.entries.emplace_back();
+					entry.stream = stream_;
+					entry.window.resize(static_cast<std::size_t>(s.plain + deflate::kPadding));
+					p.open = true;
+				}
+				const auto count = static_cast<std::size_t>(
+					std::min<std::uint64_t>(data.size(), s.plain - in_stream_));
+				if (count != 0) {
+					std::memcpy(p.entries.back().window.data() + in_stream_, data.data(), count);
+				}
+				in_stream_ += count;
+				taken_ += count;
+				data = data.subspan(count);
+				if (in_stream_ < s.plain) {
+					return true;
+				}
+				p.open = false;
+				in_stream_ = 0;
+				++stream_;
+				if (!submit()) {
+					return false;
+				}
+				continue;
+			}
+			if (data.empty()) {
+				return true;
+			}
+			const std::uint64_t until = stream_ < starts_.size() ? starts_[stream_] : plan_.new_plain_size;
+			const auto count =
+				static_cast<std::size_t>(std::min<std::uint64_t>(data.size(), until - taken_));
+			if (!between(data.first(count))) {
+				return false;
+			}
+			taken_ += count;
+			data = data.subspan(count);
+		}
+	} catch (...) {
+		return fail(ErrorCode::kOutOfMemory, "out of memory");
+	}
+}
+
+bool Contractor::submit()
+{
+	Pending &p = *pending_;
+	Entry &entry = p.entries.back();
+	const NewStream &s = plan_.news[*entry.stream];
+	entry.rebuild = std::make_unique<deflate::Rebuild>(
+		entry.window, recipes_.subspan(static_cast<std::size_t>(recipe_at_[*entry.stream]),
+					       static_cast<std::size_t>(s.recipe)));
+	if (!entry.rebuild->valid()) {
+		return entry.rebuild->reserved()
+			       ? fail(ErrorCode::kUnsupported, "a recipe names an unknown baseline")
+			       : fail(ErrorCode::kInvalidPatch, "a recipe does not rebuild its stream of the new file");
+	}
+	p.budget += s.compressed;
+	const std::size_t pieces = entry.rebuild->pieces();
+	if (p.rebuilders.joinable()) {
+		{
+			const std::scoped_lock lock(p.mutex);
+			entry.left = pieces;
+			for (std::size_t piece = 0; piece < pieces; ++piece) {
+				p.queue.emplace_back(&entry, piece);
+			}
+		}
+		p.work.notify_all();
+	} else {
+		for (std::size_t piece = 0; piece < pieces && !stop_.stop_requested(); ++piece) {
+			entry.rebuild->run(piece, &p.budget);
+		}
+		rebuilt(entry);
+	}
+	return drain(false);
+}
+
+bool Contractor::room(std::uint64_t size)
+{
+	Pending &p = *pending_;
+	for (;;) {
+		{
+			std::unique_lock lock(p.mutex);
+			const auto ready = [&] {
+				return p.streams == 0 || p.streams + size <= budget_ ||
+				       (!p.entries.empty() && (!p.entries.front().stream || p.entries.front().rebuilt));
+			};
+			p.done.wait(lock, ready);
+			if (p.streams == 0 || p.streams + size <= budget_) {
+				p.streams += size;
+				return true;
+			}
+		}
+		if (!drain(false)) {
+			return false;
+		}
+	}
+}
+
+bool Contractor::between(std::span<const std::byte> data)
+{
+	Pending &p = *pending_;
+	if (!drain(false)) {
+		return false;
+	}
+	while (!data.empty()) {
+		if (p.entries.empty()) {
+			return emit(data);
+		}
+		if (p.used == p.limit) {
+			if (!drain(true)) {
+				return false;
+			}
+			continue;
+		}
+		if (p.between == nullptr) {
+			p.between = std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(p.limit));
+		}
+		const std::uint64_t tail = (p.head + p.used) % p.limit;
+		const std::uint64_t count = std::min({std::uint64_t{data.size()}, p.limit - p.used, p.limit - tail});
+		std::memcpy(p.between.get() + tail, data.data(), static_cast<std::size_t>(count));
+		Entry &last = p.entries.back();
+		if (!last.stream && last.at + last.size == tail) {
+			last.size += count;
+		} else {
+			Entry &entry = p.entries.emplace_back();
+			entry.at = tail;
+			entry.size = count;
+		}
+		p.used += count;
+		data = data.subspan(static_cast<std::size_t>(count));
+	}
+	return true;
+}
+
+bool Contractor::drain(bool wait)
+{
+	Pending &p = *pending_;
+	const Writer sink{.context = this, .write = [](void *context, std::span<const std::byte> data) noexcept {
+				  return static_cast<Contractor *>(context)->emit(data);
+			  }};
+	while (!p.entries.empty()) {
+		Entry &entry = p.entries.front();
+		if (!entry.stream) {
+			if (!emit({p.between.get() + entry.at, static_cast<std::size_t>(entry.size)})) {
+				return false;
+			}
+			p.head = (p.head + entry.size) % p.limit;
+			p.used -= entry.size;
+		} else {
+			if (entry.rebuild == nullptr) {
+				return true;
+			}
+			{
+				std::unique_lock lock(p.mutex);
+				if (!entry.rebuilt && !wait) {
+					return true;
+				}
+				p.done.wait(lock, [&] { return entry.rebuilt; });
+			}
+			if (stop_.stop_requested()) {
+				return fail(ErrorCode::kCancelled, "cancelled");
+			}
+			const NewStream &s = plan_.news[*entry.stream];
+			if (!entry.rebuild->join(sink, s.compressed)) {
+				if (failed()) {
+					return false;
+				}
+				return p.out_of_memory ? fail(ErrorCode::kOutOfMemory, "out of memory")
+						       : fail(ErrorCode::kInvalidPatch,
+							      "a recipe does not rebuild its stream of the new file");
+			}
+			const std::scoped_lock lock(p.mutex);
+			p.streams -= output_size(s);
+		}
+		wait = false;
+		p.entries.pop_front();
+	}
+	return true;
+}
+
+bool Contractor::finish() noexcept
+{
+	if (!write({})) {
+		return false;
+	}
+	if (taken_ != plan_.new_plain_size || stream_ != starts_.size()) {
+		return fail(ErrorCode::kInvalidPatch, "the inner patch does not make new with its streams inflated");
+	}
+	if (stop_.stop_requested()) {
+		return fail(ErrorCode::kCancelled, "cancelled");
+	}
+	try {
+		while (!pending_->entries.empty()) {
+			if (!drain(true)) {
+				return false;
+			}
+		}
+		return true;
+	} catch (...) {
+		return fail(ErrorCode::kOutOfMemory, "out of memory");
+	}
 }
 
 std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Workers *workers)
@@ -561,10 +956,9 @@ std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::span
 		if (stop.stop_requested()) {
 			return;
 		}
-		if (const std::optional<deflate::Stream> stream =
-			    deflate::parse(data.subspan(static_cast<std::size_t>(starts[i])), max_plain)) {
-			parsed[i] = {.offset = starts[i], .size = stream->size, .plain = stream->plain.size()};
-		}
+		parsed[i].offset = starts[i];
+		parsed[i].size =
+			deflate::measure(data.subspan(static_cast<std::size_t>(starts[i])), max_plain, parsed[i].plain);
 	};
 	if (workers != nullptr && workers->count() > 1 && starts.size() > 1) {
 		workers->run(starts.size(), parse_one);

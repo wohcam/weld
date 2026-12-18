@@ -284,8 +284,8 @@ Bytes gzip_members(const std::vector<Bytes> &texts)
 	return out;
 }
 
-// A transformed patch holds old, new and their streams' plaintext, the inner patch's needs while it runs, and then
-// what rebuilding new's streams in pieces on threads holds; the most held at once stays within the figure.
+// A transformed patch holds old's streams inflated, the inner patch's needs while it runs, and new's streams that wait
+// to be rebuilt in pieces on threads with the bytes after them; the most held at once stays within the figure.
 TEST(ApplyMemory, TransformedAllocationsPeakWithinTheFigure)
 {
 	std::vector<Bytes> texts;
@@ -331,6 +331,41 @@ TEST(ApplyMemory, TransformedAllocationsPeakWithinTheFigure)
 				<< (in_memory ? "in memory " : "") << threads.finder;
 		}
 	}
+}
+
+// Of a large file with a small stream, a transformed patch holds the stream rather than the files.
+TEST(ApplyMemory, ATransformedPatchHoldsTheStreamsRatherThanTheFiles)
+{
+	const Bytes noise = weld_test::random_bytes(std::size_t{16} << 20, 51);
+	const Bytes text = weld_test::random_bytes(200'000, 52, 12);
+	Bytes old_data = noise;
+	const Bytes old_member = gzip_members({text});
+	old_data.insert(old_data.end(), old_member.begin(), old_member.end());
+	Bytes new_data = weld_test::mutate(noise, 53, 3);
+	const Bytes new_member = gzip_members({weld_test::mutate(text, 54, 5)});
+	new_data.insert(new_data.end(), new_member.begin(), new_member.end());
+	const auto patch = weld::diff(old_data, new_data, {.level = 3, .window_log = 20});
+	ASSERT_TRUE(patch.has_value());
+	const auto info = weld::inspect(*patch);
+	ASSERT_TRUE(info.has_value());
+	ASSERT_EQ(info->compressed_streams, 1U);
+	EXPECT_LT(info->memory, old_data.size() + new_data.size());
+	weld::detail::SpanOld old_file{old_data};
+	weld::detail::SpanSource source{*patch};
+	Bytes rebuilt;
+	auto sink = [&](std::span<const std::byte> data) {
+		rebuilt.insert(rebuilt.end(), data.begin(), data.end());
+		return true;
+	};
+	rebuilt.reserve(new_data.size());
+	const std::uint64_t before = live().load();
+	peak() = before;
+	const auto result = weld::detail::apply_buffered(weld::detail::old_reader(old_file),
+							 weld::detail::patch_reader(source), weld::detail::writer(sink),
+							 {}, {}, {.map_from = std::numeric_limits<std::size_t>::max()});
+	ASSERT_TRUE(result.has_value()) << result.error().detail;
+	EXPECT_EQ(rebuilt, new_data);
+	EXPECT_LE(peak().load() - before, info->memory);
 }
 
 void write_text_file(const std::filesystem::path &path, std::string_view content)

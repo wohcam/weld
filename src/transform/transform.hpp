@@ -13,6 +13,7 @@ import std;
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <memory>
 #include <span>
 #include <stop_token>
 #include <vector>
@@ -61,72 +62,127 @@ struct TransformPlan {
 // Appends the plan, up to the recipe frame's bytes.
 void encode_plan(const TransformPlan &plan, std::vector<std::byte> &out);
 // Reads the plan after a transformed patch's header and checks that its streams lie inside old and new in order. Each
-// stream is checked as it is read, and the plan is refused with kLimits before it holds more streams than limit allows
-// besides old and new.
+// stream is checked as it is read, and the plan is refused with kLimits before it holds more streams and old streams'
+// plaintext than limit allows.
 std::expected<TransformPlan, Error>
 decode_plan(PatchInput &input, const Header &header,
 	    std::uint64_t limit = std::numeric_limits<std::uint64_t>::max()) noexcept;
 
 // The most threads that rebuild new's streams at once.
 inline constexpr unsigned kRebuildThreads = 32;
+// The most a Contractor holds for the streams it has yet to write, unless one stream takes more, and for the bytes of
+// new between them. Streams waiting behind a long one keep the threads busy, so the first is larger.
+inline constexpr std::uint64_t kPendingBytes = std::uint64_t{256} << 20;
+inline constexpr std::uint64_t kBetweenBytes = std::uint64_t{64} << 20;
+// The pieces apply reads old in to check its hash.
+inline constexpr std::size_t kOldPiece = std::size_t{1} << 20;
 
-// What apply holds for a transformed patch besides the inner patch's own needs: shared throughout, inner on top while
-// the inner patch runs, and rebuild on top once it ended, while new's streams are rebuilt.
+// What apply holds for a transformed patch besides the inner patch's own needs: shared throughout, setup on top while
+// it reads the recipes and inflates old's streams, and inner on top while the inner patch runs and new's streams are
+// rebuilt.
 struct TransformMemory {
 	std::uint64_t shared = 0;
+	std::uint64_t setup = 0;
 	std::uint64_t inner = 0;
-	std::uint64_t rebuild = 0;
 
 	// The most held at once with an inner patch that needs inner_patch.
 	std::uint64_t total(std::uint64_t inner_patch) const noexcept;
 };
 TransformMemory transform_memory(const Header &header, const TransformPlan &plan) noexcept;
 
-// Bytes of each new stream's plaintext followed by deflate::kPadding zero bytes.
-std::uint64_t window_size(const TransformPlan &plan) noexcept;
-
-// Takes new' as the inner patch writes it, putting each new stream's plaintext into windows, in order and each
-// followed by deflate::kPadding bytes it leaves alone, and what lies between the streams into new_data where new
-// holds it.
-class Spread {
-public:
-	Spread(const TransformPlan &plan, std::span<std::byte> windows, std::span<std::byte> new_data) noexcept
-		: plan_(plan), windows_(windows), new_data_(new_data)
-	{
-	}
-	// The next bytes of new'; false past its end.
-	bool write(std::span<const std::byte> data) noexcept;
-	// Whether all of new' came.
-	bool done() const noexcept { return taken_ == plan_.new_plain_size; }
-
-private:
-	const TransformPlan &plan_;
-	std::span<std::byte> windows_;
-	std::span<std::byte> new_data_;
-	std::uint64_t taken_ = 0;
-	// The stream next or being written, its window's start and bytes written, and where new's next byte goes.
-	std::size_t stream_ = 0;
-	std::uint64_t window_ = 0;
-	std::uint64_t in_stream_ = 0;
-	std::uint64_t in_new_ = 0;
-};
+// What a Contractor holds for a new stream until it is written: its plaintext with deflate::kPadding bytes, the bytes
+// rebuilt from it and its parsed recipe.
+std::uint64_t pending_size(const NewStream &s) noexcept;
 
 // Writes old with each old stream inflated in place into old_plain; false when a stream does not inflate to exactly
 // its plain size from exactly its compressed bytes, or when stop is requested.
 bool expand(std::span<const std::byte> old_data, const TransformPlan &plan, std::span<std::byte> old_plain,
 	    Workers *workers = nullptr, const std::stop_token &stop = {});
 
+// Inflates each old stream into plains, one after another: from memory when it holds old, else read through
+// old_file. Fails with kIo when a read fails, kOldMismatch when a stream does not inflate to exactly its plain size
+// from exactly its compressed bytes, and kCancelled when stop is requested.
+std::expected<void, ErrorCode> inflate_olds(const TransformPlan &plan, OldReader old_file,
+					    const std::span<const std::byte> *memory, std::span<std::byte> plains,
+					    Workers *workers = nullptr, const std::stop_token &stop = {});
+
+// old' as an inner patch reads it: the bytes between old's streams read through old_file, and each stream's
+// plaintext from plains, where inflate_olds put it.
+class InflatedOld {
+public:
+	InflatedOld(const TransformPlan &plan, OldReader old_file, std::span<const std::byte> plains);
+	std::uint64_t size() const noexcept { return plan_.old_plain_size; }
+	bool read(std::uint64_t offset, std::span<std::byte> buffer) const noexcept;
+
+private:
+	const TransformPlan &plan_;
+	OldReader old_file_;
+	std::span<const std::byte> plains_;
+	// Where each stream starts in old' and its plaintext in plains.
+	std::vector<std::uint64_t> starts_;
+	std::vector<std::uint64_t> plain_at_;
+};
+
 // Reads each new stream's recipe, in order: fails with kUnsupported at the first that names a baseline this reader does
 // not know, or with kInvalidPatch at a malformed one before it.
 std::expected<void, ErrorCode> check_recipes(const TransformPlan &plan, std::span<const std::byte> recipes);
 
-// Deflates each new stream's plaintext in windows, as a Spread leaves them, by its recipe into its place in new_data.
-// Fails with kUnsupported at the first stream whose recipe names a baseline this reader does not know, else with
-// kInvalidPatch when a recipe does not make exactly the stream's compressed size, or with kCancelled when stop is
-// requested.
-std::expected<void, ErrorCode> contract(std::span<const std::byte> windows, const TransformPlan &plan,
-					std::span<const std::byte> recipes, std::span<std::byte> new_data,
-					Workers *workers = nullptr, const std::stop_token &stop = {});
+// Takes new' as an inner patch writes it and writes new to out in order: the bytes between new's streams, and each
+// new stream once its recipe has rebuilt it from its plaintext. The streams' pieces are rebuilt on the workers while
+// new' keeps coming. A stream counts its pending_size until its pieces ran and the bytes it rebuilt until it is
+// written; the streams not yet written stay within pending bytes, or one stream's pending_size when that is more, and
+// the bytes between streams held meanwhile within between bytes.
+class Contractor {
+public:
+	Contractor(const TransformPlan &plan, std::span<const std::byte> recipes, Writer out,
+		   Workers *workers = nullptr, std::stop_token stop = {}, std::uint64_t pending = kPendingBytes,
+		   std::uint64_t between = kBetweenBytes);
+	Contractor(const Contractor &) = delete;
+	Contractor &operator=(const Contractor &) = delete;
+	~Contractor();
+
+	// The next bytes of new'; false at an error.
+	bool write(std::span<const std::byte> data) noexcept;
+	// Writes what is held; false at an error, which is kInvalidPatch when new' did not all come.
+	bool finish() noexcept;
+	// After a failure: kUnsupported for a recipe that names a baseline this reader does not know, kInvalidPatch for
+	// one that does not rebuild its stream exactly or for new' that does not fit the plan, kIo when out fails,
+	// kCancelled when stop is requested, or kOutOfMemory.
+	bool failed() const noexcept { return detail_ != nullptr; }
+	ErrorCode error() const noexcept { return error_; }
+	const char *detail() const noexcept { return detail_; }
+
+private:
+	struct Entry;
+	struct Pending;
+
+	bool fail(ErrorCode code, const char *detail) noexcept;
+	bool emit(std::span<const std::byte> data) noexcept;
+	bool between(std::span<const std::byte> data);
+	bool submit();
+	// Lets go of a stream's window and recipe once its pieces ran.
+	void rebuilt(Entry &entry) noexcept;
+	// Waits until the streams not yet written leave size bytes, writing what it can meanwhile, and takes them.
+	bool room(std::uint64_t size);
+	// Writes the streams at the front that are rebuilt and the bytes after them; with wait, waits for the first.
+	bool drain(bool wait);
+
+	const TransformPlan &plan_;
+	std::span<const std::byte> recipes_;
+	Writer out_;
+	Workers *workers_;
+	std::stop_token stop_;
+	std::uint64_t budget_;
+	// Where each stream starts in new' and its recipe in recipes.
+	std::vector<std::uint64_t> starts_;
+	std::vector<std::uint64_t> recipe_at_;
+	std::unique_ptr<Pending> pending_;
+	std::uint64_t taken_ = 0;
+	std::size_t stream_ = 0;
+	std::uint64_t in_stream_ = 0;
+	ErrorCode error_ = ErrorCode::kInternal;
+	const char *detail_ = nullptr;
+};
 
 // A raw DEFLATE stream that a zip member or a gzip member holds: where it starts, its bytes, and the bytes it inflates
 // to.

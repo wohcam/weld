@@ -90,7 +90,9 @@ again.
 - Patches of zip and gzip archives (APKs, JARs, NuGet packages, wheels, `.tar.gz`) code the changed DEFLATE streams
   inflated, against the old file with its streams inflated, and rebuild each stream bit for bit from a recipe: the
   level of zlib's deflate that made it and where the stream departs from it, nothing for a stream zlib made. weld
-  uses its own DEFLATE decoder and re-encoder and rebuilds long streams in pieces side by side.
+  uses its own DEFLATE decoder and re-encoder and rebuilds long streams in pieces side by side. Apply holds the old
+  file's streams inflated and writes the new file as it rebuilds its streams, holding up to 256 MiB of them unless one
+  is larger and 64 MiB of the bytes between them, rather than holding both files.
   Executables inside the streams get their own executable-aware coding.
 - `diff` tries this patch when the changed streams' bytes add up to at least a 64th of the general patch, and keeps it
   only when it is smaller. `DiffOptions::transform_streams` and `weld diff --no-streams` turn it off, and

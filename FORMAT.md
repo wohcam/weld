@@ -224,12 +224,12 @@ stream replaced by what it inflates to, which must be exactly `plain_size` bytes
 bytes, with the bits that pad a stored block's header to a byte all 0; an old stream that does not inflate so means
 the old file is not the one the patch was made from. new' is new with each new stream replaced by what it inflates to; the inner patch rebuilds new' from old'. new
 is new' with each new stream's plaintext, `plain_size` bytes at its place in new', replaced by the stream its recipe
-rebuilds from it, which must be exactly `compressed_size` bytes; new must then hash to `new_hash`. An applier holds
-old, new, the new streams' plaintext and the recipes, old' and what the inner patch needs while that runs, then what
-rebuilding the new streams takes. It reads the transform, checking each stream's share as it reads it, then the
-recipes and the inner patch's header, and refuses a patch whose sizes exceed its memory limit before it allocates old,
-old', the windows of the new streams' plaintext and new; the inner patch gets what is left of the limit, and none
-left is no room for it;
+rebuilds from it, which must be exactly `compressed_size` bytes; new must then hash to `new_hash`. weld's applier
+holds the recipes and old's streams inflated, reads the rest of old' from old, and writes new as the inner patch makes
+new', holding the new streams it has yet to rebuild and the bytes of new after them. It reads the transform, checking
+each stream's share as it reads it, then the recipes and the inner patch's header, and refuses a patch whose sizes
+exceed its memory limit before it inflates old's streams; the inner patch gets what is left of the limit, and none left
+is no room for it;
 `inspect` reports the most it holds at once (see [Memory](#memory)), the inner patch's chunks and executables, and the
 count of new streams.
 
@@ -322,18 +322,23 @@ bytes per overlay field, 8 bytes per unit of `table_entries` and 128 bytes per l
 holds one bit per byte of old and a 1 MiB window it reads old through, in the source buffers it does
 not use yet, and adds only what does not fit in them: `ceil(old_size / 8)` plus 1 MiB, less
 `chunk_size` and 1 MiB, when that is more than 0. A sum or product above
-2^64 - 1 counts as 2^64 - 1. For a transformed patch, weld counts as held throughout `old_size`,
-`new_size`, each new stream's `plain_size` plus 524 bytes (its plaintext, with room for the reads
-zlib's matcher makes past its end), `recipes_frame_size`, the sum of the `recipe_size` values, the
-decoder of `recipes_codec` for the transform's `window_log` as above (nothing for codec 0), and 64
-bytes per old and new stream. While the inner patch runs it also holds old' (old's size with its
-streams' `compressed_size` replaced by their `plain_size`) and the inner patch's total, the inner
-patch getting the limit less old' and the above. After that, while it rebuilds the new streams, it
-holds instead the sum of their `compressed_size` plus 1/1024 of it, 32 bytes per byte of the
-recipes, 512 bytes per new stream, and per thread that rebuilds 388 KiB plus 4 bytes for each
-token a block can hold (65535, or the largest new stream's `plain_size` plus 1 when less), for at
-most 32 threads and at most the count of new streams plus an eighth of the recipes' bytes. It
-reports what it holds throughout plus the larger of the two as the patch's memory need, and refuses
+2^64 - 1 counts as 2^64 - 1. For a transformed patch, weld counts as held throughout the sum of the
+`recipe_size` values, 64 bytes per old and new stream and the sum of the old streams' `plain_size`.
+Before the inner patch it also holds the larger of `recipes_frame_size` plus the decoder of
+`recipes_codec` for the transform's `window_log` as above (nothing for codec 0), and the sum of the
+old streams' `compressed_size` plus 1 MiB. While the inner patch runs it holds instead the inner
+patch's total, the new streams it has yet to write with the bytes of new between them, and the
+threads that rebuild. A new stream counts its `plain_size` plus 524 bytes (its plaintext, with room
+for the reads zlib's matcher makes past its end), 32 bytes per byte of its recipe, its
+`compressed_size` plus 1/1024 of it and 512 bytes until it is rebuilt, and the last two until it is
+written. weld keeps the streams not yet written within 256 MiB, or one stream's count when that is
+more, and the bytes of new it holds between them within 64 MiB, and counts the smaller of the first
+and the counts of every new stream, plus the smaller of 64 MiB and the bytes of new outside the new
+streams. Each thread that rebuilds counts 388 KiB plus 4 bytes for each token a block can hold
+(65535, or the largest new stream's `plain_size` plus 1 when less), for at most 32 threads and at
+most the count of new streams plus an eighth of the recipes' bytes; the inner patch gets the limit
+less what is held throughout and these. It reports what it holds throughout plus the larger of the two as the patch's
+memory need, and refuses
 a patch that needs more than `ApplyOptions::memory_limit` (or a safe share of physical memory when
 `memory_limit` is 0).
 

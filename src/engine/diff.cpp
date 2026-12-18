@@ -1296,7 +1296,18 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 		if (!recipe) {
 			return;
 		}
-		const std::optional<std::vector<std::byte>> rebuilt = deflate::rebuild(stream->plain, *recipe);
+		// Long streams at slow levels have independently verifiable checkpoints.
+		// Only a single candidate owns the worker pool here.
+		const auto window = deflate::padded(stream->plain);
+		deflate::Rebuild job(window, *recipe);
+		if (candidates.size() == 1 && options.memory_budget == 0) {
+			workers.run(job.pieces(), [&](std::size_t piece) { job.run(piece); });
+		} else {
+			for (std::size_t piece = 0; piece < job.pieces(); ++piece) {
+				job.run(piece);
+			}
+		}
+		const auto rebuilt = job.join();
 		const std::span<const std::byte> bytes =
 			new_data.subspan(static_cast<std::size_t>(f.offset), static_cast<std::size_t>(f.size));
 		if (rebuilt && std::ranges::equal(*rebuilt, bytes)) {

@@ -16,6 +16,11 @@
 An executable-aware patch adds the address map, 16 bytes per rewritten field, old's headers and tables, and one bit per
 byte of old while the fields are found: about 48 MiB for the 80 MB `node.exe`. Nothing else is allocated.
 
+A patch that rebuilds compressed streams adds the recipes and the old file's streams inflated; the rest of the old file
+is read as the inner patch copies it. The new file is written as it is made, each stream once it is rebuilt from its
+plaintext, so apply holds only the streams it has yet to write: up to 256 MiB of them, or one stream with its recipe
+when that is more, and up to 64 MiB of the bytes between them, besides what each thread that rebuilds needs.
+
 Rebuilding chunks side by side holds the whole patch, every compressed frame's content and a decoder for each, and the
 hashes of old's and new's 1 MiB leaves besides, and only runs when that fits in `memory_limit`; the old file and the new
 one are mapped, or in the spans given. A patch that needs more than `memory_limit` is refused with `kLimits` before

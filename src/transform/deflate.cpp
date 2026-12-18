@@ -107,7 +107,7 @@ public:
 		// Look into the zero padding as deflate does. Clamp only after choosing the winning source.
 		// Test both two-byte pairs before extending a candidate. memcpy supports unaligned input.
 		const auto load = [&](std::uint32_t i) {
-			std::uint16_t value;
+			std::uint16_t value = 0;
 			std::memcpy(&value, window_.data() + i, sizeof(value));
 			return value;
 		};

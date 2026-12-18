@@ -523,14 +523,14 @@ TEST(Transform, TheInnerHeaderIsReadBeforeAnythingIsAllocated)
 	ASSERT_TRUE(plan.has_value());
 	const weld::detail::TransformMemory held = weld::detail::transform_memory(
 		header.value_or(weld::detail::Header{}), plan.value_or(weld::detail::TransformPlan{}));
-	ASSERT_GE(held.inner, held.rebuild);
+	ASSERT_GE(held.inner, held.setup);
 	const std::uint64_t none_left = held.shared + held.inner;
 	EXPECT_EQ(weld::apply(old_data, *patch, {.memory_limit = none_left}).error().code, weld::ErrorCode::kLimits);
 	EXPECT_EQ(weld::verify(*patch, {.memory_limit = none_left}).error().code, weld::ErrorCode::kLimits);
 }
 
 // A plan's streams are checked as they are read: no more of them than old or new has bytes, and none past what the
-// limit leaves after old and new.
+// limit holds of 64 bytes a stream and old's streams inflated.
 TEST(Transform, StreamCountsAreCheckedAsTheyAreRead)
 {
 	const Pair pair = zip_pair();
@@ -545,17 +545,150 @@ TEST(Transform, StreamCountsAreCheckedAsTheyAreRead)
 			header ? weld::detail::decode_plan(input, *header, limit) : std::unexpected(header.error());
 		return plan ? std::optional<weld::ErrorCode>{} : std::optional(plan.error().code);
 	};
-	const std::uint64_t files = pair.old_data.size() + pair.new_data.size();
 	const weld::detail::TransformPlan plan = plan_of(*patch);
 	const std::uint64_t streams = plan.olds.size() + plan.news.size();
-	EXPECT_EQ(decode(*patch, files + (64 * streams)), std::nullopt);
-	EXPECT_EQ(decode(*patch, files + (64 * streams) - 1), weld::ErrorCode::kLimits);
-	EXPECT_EQ(decode(*patch, files - 1), weld::ErrorCode::kLimits);
+	std::uint64_t plain = 0;
+	for (const weld::detail::OldStream &s : plan.olds) {
+		plain += s.plain;
+	}
+	ASSERT_GT(plain, 0U);
+	EXPECT_EQ(decode(*patch, plain + (64 * streams)), std::nullopt);
+	EXPECT_EQ(decode(*patch, plain + (64 * streams) - 1), weld::ErrorCode::kLimits);
+	EXPECT_EQ(decode(*patch, plain - 1), weld::ErrorCode::kLimits);
 	const Bytes many = with_plan(*patch, [&](weld::detail::TransformPlan &p) {
 		p.olds.assign(pair.old_data.size() + 1,
 			      weld::detail::OldStream{.offset = 0, .compressed = 1, .plain = 1});
 	});
 	EXPECT_EQ(decode(many, std::numeric_limits<std::uint64_t>::max()), weld::ErrorCode::kInvalidPatch);
+}
+
+// Three streams of new among other bytes, the second empty: the plan, the recipes, new with the streams inflated as an
+// inner patch writes it, and new.
+struct Streams {
+	weld::detail::TransformPlan plan;
+	Bytes recipes;
+	Bytes new_prime;
+	Bytes new_data;
+};
+
+Streams three_streams()
+{
+	Streams out;
+	const std::array<Bytes, 3> texts{text(20'000, 31), Bytes{}, text(50'000, 32)};
+	const std::array<Bytes, 4> between{weld_test::random_bytes(100, 33), weld_test::random_bytes(3000, 34),
+					   weld_test::random_bytes(10, 35), weld_test::random_bytes(500, 36)};
+	for (std::size_t i = 0; i < between.size(); ++i) {
+		out.new_data.insert(out.new_data.end(), between[i].begin(), between[i].end());
+		out.new_prime.insert(out.new_prime.end(), between[i].begin(), between[i].end());
+		if (i == texts.size()) {
+			break;
+		}
+		const Bytes compressed = raw_deflate(texts[i], 6);
+		const std::optional<weld::detail::deflate::Stream> stream =
+			weld::detail::deflate::parse(compressed, std::uint64_t{1} << 30);
+		EXPECT_TRUE(stream.has_value());
+		const Bytes recipe = stream ? weld::detail::deflate::make_recipe(*stream, 6).value_or(Bytes{})
+					    : Bytes{};
+		EXPECT_FALSE(recipe.empty());
+		out.plan.news.push_back({.offset = out.new_data.size(),
+					 .compressed = compressed.size(),
+					 .plain = texts[i].size(),
+					 .recipe = recipe.size()});
+		out.new_data.insert(out.new_data.end(), compressed.begin(), compressed.end());
+		out.new_prime.insert(out.new_prime.end(), texts[i].begin(), texts[i].end());
+		out.recipes.insert(out.recipes.end(), recipe.begin(), recipe.end());
+	}
+	out.plan.recipe_size = out.recipes.size();
+	out.plan.new_plain_size = out.new_prime.size();
+	return out;
+}
+
+// However new' comes in pieces and however few bytes a batch may hold, a Contractor writes new in order.
+TEST(Transform, AContractorWritesNewInOrderWhateverItsBatchesAndPieces)
+{
+	const Streams streams = three_streams();
+	const std::span<const std::byte> prime = streams.new_prime;
+	weld::detail::Workers four(4);
+	for (const std::uint64_t pending : {std::uint64_t{0}, std::uint64_t{150'000}, weld::detail::kPendingBytes}) {
+		for (const std::size_t piece : {std::size_t{1}, std::size_t{777}, prime.size()}) {
+			for (weld::detail::Workers *workers : {static_cast<weld::detail::Workers *>(nullptr), &four}) {
+				Bytes out;
+				auto write = [&](std::span<const std::byte> data) {
+					out.insert(out.end(), data.begin(), data.end());
+					return true;
+				};
+				weld::detail::Contractor contractor(streams.plan, streams.recipes,
+								    weld::detail::writer(write), workers, {}, pending,
+								    std::min(pending, weld::detail::kBetweenBytes));
+				bool written = true;
+				for (std::size_t at = 0; written && at < prime.size(); at += piece) {
+					written =
+						contractor.write(prime.subspan(at, std::min(piece, prime.size() - at)));
+				}
+				EXPECT_TRUE(written && contractor.finish()) << pending << " " << piece;
+				EXPECT_EQ(out, streams.new_data) << pending << " " << piece;
+			}
+		}
+	}
+}
+
+TEST(Transform, AContractorRefusesNewPrimeThatDoesNotFitThePlanAndReportsAFailedWrite)
+{
+	const Streams streams = three_streams();
+	const std::span<const std::byte> prime = streams.new_prime;
+	auto discard = [](std::span<const std::byte>) {
+		return true;
+	};
+	weld::detail::Contractor shorter(streams.plan, streams.recipes, weld::detail::writer(discard));
+	EXPECT_TRUE(shorter.write(prime.first(prime.size() - 1)));
+	EXPECT_FALSE(shorter.finish());
+	EXPECT_EQ(shorter.error(), weld::ErrorCode::kInvalidPatch);
+
+	Bytes longer = streams.new_prime;
+	longer.push_back(std::byte{0});
+	weld::detail::Contractor more(streams.plan, streams.recipes, weld::detail::writer(discard));
+	EXPECT_FALSE(more.write(longer));
+	EXPECT_EQ(more.error(), weld::ErrorCode::kInvalidPatch);
+
+	auto refuse = [](std::span<const std::byte>) {
+		return false;
+	};
+	weld::detail::Contractor failing(streams.plan, streams.recipes, weld::detail::writer(refuse));
+	EXPECT_FALSE(failing.write(prime) && failing.finish());
+	EXPECT_EQ(failing.error(), weld::ErrorCode::kIo);
+}
+
+// InflatedOld reads old with its streams inflated as expand() writes it, from old in memory or through a reader.
+TEST(Transform, InflatedOldReadsOldWithItsStreamsInflated)
+{
+	const Pair pair = zip_pair();
+	const std::expected<Bytes, weld::Error> patch = weld::diff(pair.old_data, pair.new_data, {});
+	ASSERT_TRUE(patch.has_value());
+	const weld::detail::TransformPlan plan = plan_of(*patch);
+	ASSERT_FALSE(plan.olds.empty());
+	Bytes expected(plan.old_plain_size);
+	ASSERT_TRUE(weld::detail::expand(pair.old_data, plan, expected));
+	std::uint64_t plain = 0;
+	for (const weld::detail::OldStream &s : plan.olds) {
+		plain += s.plain;
+	}
+	weld::detail::SpanOld old_file{pair.old_data};
+	const std::span<const std::byte> memory = pair.old_data;
+	for (const std::span<const std::byte> *given :
+	     {static_cast<const std::span<const std::byte> *>(nullptr), &memory}) {
+		Bytes plains(plain);
+		ASSERT_TRUE(
+			weld::detail::inflate_olds(plan, weld::detail::old_reader(old_file), given, plains).has_value());
+		const weld::detail::InflatedOld old_plain(plan, weld::detail::old_reader(old_file), plains);
+		ASSERT_EQ(old_plain.size(), expected.size());
+		for (std::size_t at = 0; at < expected.size(); at += 997) {
+			Bytes part(std::min<std::size_t>(3000, expected.size() - at));
+			ASSERT_TRUE(old_plain.read(at, part)) << at;
+			EXPECT_TRUE(std::ranges::equal(part, std::span(expected).subspan(at, part.size()))) << at;
+		}
+		Bytes past(11);
+		EXPECT_FALSE(old_plain.read(expected.size() - 10, past));
+	}
 }
 
 // The inner patch's old_hash is that of old', which apply checks when it checks old.

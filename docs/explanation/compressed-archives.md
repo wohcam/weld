@@ -9,8 +9,8 @@ it and where the stream departs from it. That is nothing for a stream zlib made 
 and more for other deflaters, whose streams still come back exact. Executables inside the members get
 [executable-aware coding](executables.md) of their own.
 
-`apply` holds the files inflated in memory and deflates the changed streams again, long ones in pieces side by side,
-which costs some tenths of a second on an APK. `diff` keeps this patch only when it is smaller, and the balanced and
+`apply` holds the old file's streams inflated rather than the files, and deflates the changed streams again as it
+writes the new file, long ones in pieces side by side, which costs some tenths of a second on an APK. `diff` keeps this patch only when it is smaller, and the balanced and
 max profiles try it when the changed streams' bytes add up to at least a 64th of the general patch, the most coding
 them inflated could save being about their size; `weld diff --no-streams` or `DiffOptions::transform_streams = false`
 turns it off, and the fast profile, or a `diff_file` whose files are larger together than its memory budget, codes
