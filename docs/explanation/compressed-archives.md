@@ -11,9 +11,10 @@ and more for other deflaters, whose streams still come back exact. Executables i
 
 `apply` holds the files inflated in memory and deflates the changed streams again, long ones in pieces side by side,
 which costs some tenths of a second on an APK. `diff` keeps this patch only when it is smaller, and the balanced and
-max profiles try it; `weld diff --no-streams` or `DiffOptions::transform_streams = false` turns it off, and the fast
-profile, or a `diff_file` whose files are larger together than its memory budget, codes compressed streams as they
-are.
+max profiles try it when the changed streams' bytes add up to at least a 64th of the general patch, the most coding
+them inflated could save being about their size; `weld diff --no-streams` or `DiffOptions::transform_streams = false`
+turns it off, and the fast profile, or a `diff_file` whose files are larger together than its memory budget, codes
+compressed streams as they are.
 
 On 17 public updates of F-Droid apps, NuGet packages, Maven JARs and `.tar.gz` sources the patch was 4 to 190 times
 smaller than with the members left as they are, and smaller than hdiffz's by as much. These figures were measured with

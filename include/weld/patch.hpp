@@ -147,7 +147,8 @@ WELD_EXPORT struct DiffOptions {
 	// files that hold no such executables are the same either way.
 	bool executable_aware = true;
 	// For new files that hold the DEFLATE streams of zip or gzip members, the balanced and max profiles also code those
-	// streams inflated, each with a recipe that rebuilds its bytes, and keep the smaller patch.
+	// streams inflated, each with a recipe that rebuilds its bytes, and keep the smaller patch, when the streams that
+	// changed add up to at least a 64th of the general patch.
 	bool transform_streams = true;
 	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};

@@ -1168,11 +1168,16 @@ std::optional<std::vector<std::byte>> inflated(std::span<const std::byte> file, 
 
 // Between files that hold the DEFLATE streams of zip or gzip members, codes the streams of new whose bytes old does
 // not hold inflated, each with the recipe that deflates it again, against old with its other streams inflated. No
-// patch when new has no such stream that a recipe rebuilds.
+// patch when new has no such stream that a recipe rebuilds, or when such streams hold too few bytes to make the
+// general patch of general_size bytes smaller by much.
 std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(std::span<const std::byte> old_data,
 									      std::span<const std::byte> new_data,
-									      const DiffOptions &options, bool joined)
+									      const DiffOptions &options, bool joined,
+									      std::uint64_t general_size)
 {
+	// Coding a stream inflated saves at most about its bytes, and a transformed patch costs its applier inflating
+	// old's streams and rebuilding new's: not worth it for a 64th of the general patch.
+	constexpr std::uint64_t kLeastShare = 64;
 	constexpr std::uint64_t kMaxPlain = std::uint64_t{1} << 30;
 	// Starting the threads costs more than scanning a smaller file for streams on this one.
 	constexpr std::uint64_t kScanAlone = std::uint64_t{16} << 20;
@@ -1219,7 +1224,11 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 			candidates.push_back(i);
 		}
 	}
-	if (candidates.empty()) {
+	std::uint64_t candidate_bytes = 0;
+	for (const std::size_t i : candidates) {
+		candidate_bytes += news[i].size;
+	}
+	if (candidate_bytes == 0 || candidate_bytes < general_size / kLeastShare) {
 		return std::nullopt;
 	}
 	std::vector<std::optional<std::vector<std::byte>>> recipes(candidates.size());
@@ -1361,7 +1370,7 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 			return plain;
 		}
 		std::optional<std::expected<std::vector<std::byte>, Error>> transformed =
-			transformed_patch(old_data, new_data, chosen, layout.joined);
+			transformed_patch(old_data, new_data, chosen, layout.joined, plain->size());
 		if (!transformed || !*transformed) {
 			if (transformed && transformed->error().code == ErrorCode::kCancelled) {
 				return std::move(*transformed);

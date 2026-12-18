@@ -216,6 +216,31 @@ TEST(Transform, GzipMembersAreRebuiltToo)
 	EXPECT_EQ(*rebuilt, new_data);
 }
 
+// A gzip member after random bytes, whose general patch is those bytes, with a byte of the member's text changed.
+Pair noise_then_gzip(std::size_t noise)
+{
+	const Bytes data = text(20'000, 6);
+	Bytes edited = data;
+	edited[10'000] = std::byte{'#'};
+	Pair pair{weld_test::random_bytes(noise, 7), weld_test::random_bytes(noise, 8)};
+	const Bytes old_member = gzip_of(data, 9);
+	const Bytes new_member = gzip_of(edited, 9);
+	pair.old_data.insert(pair.old_data.end(), old_member.begin(), old_member.end());
+	pair.new_data.insert(pair.new_data.end(), new_member.begin(), new_member.end());
+	return pair;
+}
+
+TEST(Transform, NotTriedWhenTheChangedStreamsAreUnderA64thOfTheGeneralPatch)
+{
+	for (const auto &[noise, streams] : {std::pair<std::size_t, std::uint64_t>{20'000, 1}, {2'000'000, 0}}) {
+		const Pair pair = noise_then_gzip(noise);
+		const std::expected<Bytes, weld::Error> patch = weld::diff(pair.old_data, pair.new_data, {});
+		ASSERT_TRUE(patch.has_value()) << noise;
+		EXPECT_EQ(weld::inspect(*patch)->compressed_streams, streams) << noise;
+		EXPECT_EQ(weld::apply(pair.old_data, *patch), pair.new_data) << noise;
+	}
+}
+
 TEST(Transform, FoundStreamsStateTheirBytesAndWhatTheyInflateTo)
 {
 	const Bytes notes = text(150'000, 1);

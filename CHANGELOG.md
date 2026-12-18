@@ -91,8 +91,9 @@ again.
   level of zlib's deflate that made it and where the stream departs from it, nothing for a stream zlib made. weld
   uses its own DEFLATE decoder and re-encoder and rebuilds long streams in pieces side by side.
   Executables inside the streams get their own executable-aware coding.
-- `diff` keeps this patch only when it is smaller. `DiffOptions::transform_streams` and `weld diff --no-streams` turn
-  it off, and `PatchInfo::compressed_streams` and `weld info` report the streams apply rebuilds.
+- `diff` tries this patch when the changed streams' bytes add up to at least a 64th of the general patch, and keeps it
+  only when it is smaller. `DiffOptions::transform_streams` and `weld diff --no-streams` turn it off, and
+  `PatchInfo::compressed_streams` and `weld info` report the streams apply rebuilds.
 
 ### Folders
 
