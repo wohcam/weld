@@ -72,6 +72,25 @@ struct PatchHashes {
 std::vector<ChunkHash> hash_chunks(std::span<const std::byte> new_data, std::uint64_t chunk_size,
 				   Workers *workers = nullptr, Release release = nullptr);
 
+// The patch hashes of old and new as independent jobs, each a leaf of a file or a chunk of new, so that they can run
+// beside other work. Distinct jobs may run at once.
+class HashJobs {
+public:
+	HashJobs(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::uint64_t chunk_size);
+	std::size_t count() const noexcept { return old_leaves_.size() + new_leaves_.size() + chunks_.size(); }
+	void run(std::size_t job) noexcept;
+	// The hashes once every job ran.
+	PatchHashes finish();
+
+private:
+	std::span<const std::byte> old_;
+	std::span<const std::byte> new_;
+	std::size_t chunk_size_;
+	std::vector<Hash> old_leaves_;
+	std::vector<Hash> new_leaves_;
+	std::vector<ChunkHash> chunks_;
+};
+
 // New bytes of a copy and the old bytes they are coded against, of the same length.
 struct DifferencePair {
 	std::span<const std::byte> new_bytes;
@@ -104,10 +123,10 @@ struct ExeEncoding {
 
 // Builds the chunks' contents from the copies the matcher found, without compressing them yet. Chunks are chunk_size
 // new bytes, or new's size when that is smaller. release, when given, gets each chunk's stretch of new and of old once
-// the chunk is built on workers.
+// the chunk is built on workers. hashes, when given, runs on the same workers as the chunks.
 PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers = nullptr,
-			    Release release = nullptr);
+			    Release release = nullptr, HashJobs *hashes = nullptr);
 
 // Groups the chunks into groups of about options.group_content bytes of sections, compresses each group's section
 // streams and any executable map in frames of their own, kept as they are where that is no larger, and writes the final

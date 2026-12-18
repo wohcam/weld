@@ -30,7 +30,8 @@ Either way the new file is the same.
 
 The balanced profile, the default:
 
-1. sets aside the runs of 1 KiB or more that both files share;
+1. sets aside the runs of 1 KiB or more that both files share, and of each run of 4 MiB or more of equal 1 KiB blocks
+   in the old file, such as zeroed free space in a disk image, all but its first and last block;
 2. builds a suffix array of what is left of the old file, by induced sorting on every core;
 3. searches what is left of the new file with a cover search that tries the continuation of the last copy first and,
    outside executables, prices literals by what zstd can match among them;

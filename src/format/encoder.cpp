@@ -247,15 +247,18 @@ private:
 		runs_.clear();
 		others_.clear();
 		split_zero_runs(pairs_, runs_, others_);
-		const std::array<const std::vector<std::byte> *, kSections> parts{&control_, &runs_, &others_,
-										  &literals_};
+		const std::array<std::vector<std::byte> *, kSections> parts{&control_, &runs_, &others_, &literals_};
 		Sections sizes{};
+		max_control_ = std::max<std::uint64_t>(max_control_, control_.size());
 		for (std::size_t s = 0; s < kSections; ++s) {
-			sections_[s].insert(sections_[s].end(), parts[s]->begin(), parts[s]->end());
 			sizes[s] = parts[s]->size();
+			if (sections_[s].empty()) {
+				sections_[s].swap(*parts[s]);
+			} else {
+				sections_[s].insert(sections_[s].end(), parts[s]->begin(), parts[s]->end());
+			}
 		}
 		chunk_sizes_.push_back(sizes);
-		max_control_ = std::max<std::uint64_t>(max_control_, control_.size());
 		control_.clear();
 		pairs_.clear();
 		literals_.clear();
@@ -466,9 +469,56 @@ std::vector<ChunkHash> hash_chunks(std::span<const std::byte> new_data, std::uin
 	return hashes;
 }
 
-PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers, Release release)
+HashJobs::HashJobs(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::uint64_t chunk_size)
+	: old_(old_data),
+	  new_(new_data),
+	  chunk_size_(static_cast<std::size_t>(chunk_size)),
+	  old_leaves_(std::max<std::size_t>(1, (old_data.size() + kLeafSize - 1) / kLeafSize)),
+	  new_leaves_(std::max<std::size_t>(1, (new_data.size() + kLeafSize - 1) / kLeafSize)),
+	  chunks_(chunk_size == 0 || new_data.size() <= chunk_size ? 0
+								   : (new_data.size() + chunk_size_ - 1) / chunk_size_)
 {
+}
+
+void HashJobs::run(std::size_t job) noexcept
+{
+	const auto leaf = [](std::span<const std::byte> data, std::size_t i) {
+		const std::size_t at = i * kLeafSize;
+		return leaf_digest(i, data.subspan(at, std::min(kLeafSize, data.size() - at)));
+	};
+	if (job < old_leaves_.size()) {
+		old_leaves_[job] = leaf(old_, job);
+		return;
+	}
+	job -= old_leaves_.size();
+	if (job < new_leaves_.size()) {
+		new_leaves_[job] = leaf(new_, job);
+		return;
+	}
+	job -= new_leaves_.size();
+	const std::size_t at = job * chunk_size_;
+	chunks_[job] = chunk_hash(job, new_.subspan(at, std::min(chunk_size_, new_.size() - at)));
+}
+
+PatchHashes HashJobs::finish()
+{
+	const auto root = [](std::span<const Hash> leaves, std::uint64_t size) {
+		HashTree tree;
+		for (const Hash &digest : leaves) {
+			tree.push(digest);
+		}
+		return tree.root(size);
+	};
+	return {.old_hash = root(old_leaves_, old_.size()),
+		.new_hash = root(new_leaves_, new_.size()),
+		.chunks = std::move(chunks_)};
+}
+
+PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+			    std::span<const Copy> copies, std::uint64_t chunk_size, Workers *workers, Release release,
+			    HashJobs *hashes)
+{
+	const std::size_t extra = hashes != nullptr ? hashes->count() : 0;
 	chunk_size = std::min<std::uint64_t>(chunk_size, new_data.size());
 	PreparedPatch out;
 	out.chunk_size = chunk_size;
@@ -494,7 +544,12 @@ PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const
 			first_copy[c] = idx;
 		}
 		std::vector<std::optional<BodyBuilder>> builders(num_chunks);
-		workers->run(num_chunks, [&](std::size_t c) {
+		// The builders take longer than the hash jobs, so they go first.
+		workers->run(num_chunks + extra, [&](std::size_t c) {
+			if (c >= num_chunks) {
+				hashes->run(c - num_chunks);
+				return;
+			}
 			const std::uint64_t begin = static_cast<std::uint64_t>(c) * chunk_size;
 			const std::uint64_t end = std::min<std::uint64_t>(new_data.size(), begin + chunk_size);
 			BodyBuilder &builder = builders[c].emplace(old_data, new_data, chunk_size);
@@ -542,6 +597,15 @@ PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const
 			builder.reset();
 		}
 		return out;
+	}
+	if (extra != 0) {
+		if (workers != nullptr) {
+			workers->run(extra, [&](std::size_t job) { hashes->run(job); });
+		} else {
+			for (std::size_t job = 0; job < extra; ++job) {
+				hashes->run(job);
+			}
+		}
 	}
 	BodyBuilder builder(old_data, new_data, chunk_size);
 	std::uint64_t at = 0;

@@ -23,11 +23,12 @@ anything is allocated. By default the limit is a safe share of physical memory, 
 
 ## Diff
 
-`diff` holds both files. It first finds the runs of 1 KiB or more that both files share and sets them aside, then builds
-a suffix array of what is left of the old file (4 bytes per byte, 8 when that is 2 GiB or more) and searches what is
-left of the new file. So it needs the two files plus the parts that differ, copied, plus the suffix array of the
-differing part of the old file: about 6 bytes per byte of the old file plus twice the new file when nothing is shared,
-and much less for similar files.
+`diff` holds both files. It first finds the runs of 1 KiB or more that both files share and sets them aside, with all
+but the first and last block of each run of 4 MiB or more of equal 1 KiB blocks in the old file, then builds a suffix
+array of what is left of the old file (4 bytes per byte, 8 when that is 2 GiB or more) and searches what is left of the
+new file. So it needs the two files plus the parts that differ, copied, plus the suffix array of the differing part of
+the old file: about 6 bytes per byte of the old file plus twice the new file when nothing is shared, and much less for
+similar files.
 
 While it compresses, it holds the uncompressed patch and the patch instead, each at most about the size of the new
 file, plus a zstd context per worker: up to 32 workers, one per job of 2 MiB (fewer for patches under 8 MiB), each about

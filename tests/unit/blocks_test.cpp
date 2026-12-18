@@ -209,6 +209,74 @@ TEST(Pack, NothingToPackKeepsTheInputs)
 	EXPECT_EQ(copies, (std::vector<Copy>{{5, 7, 20}}));
 }
 
+// Old with a run of 4096 zero blocks, the shortest run the search leaves out, and a run of 4095 equal random blocks,
+// each aligned, among other bytes.
+Bytes old_with_runs()
+{
+	constexpr std::size_t kBlock = weld::detail::kBlockSize;
+	Bytes old_data = random_bytes(2 * kBlock, 43);
+	old_data.resize(4098 * kBlock);
+	const Bytes between = random_bytes(3 * kBlock, 44);
+	old_data.insert(old_data.end(), between.begin(), between.end());
+	const Bytes block = random_bytes(kBlock, 45);
+	for (int i = 0; i < 4095; ++i) {
+		old_data.insert(old_data.end(), block.begin(), block.end());
+	}
+	const Bytes tail = random_bytes(kBlock + 500, 46);
+	old_data.insert(old_data.end(), tail.begin(), tail.end());
+	return old_data;
+}
+
+TEST(Pack, LeavesOutTheInsideOfLongRunsOfEqualBlocks)
+{
+	constexpr std::size_t kBlock = weld::detail::kBlockSize;
+	const Bytes old_data = old_with_runs();
+	const Bytes new_data = random_bytes(5000, 47);
+	weld::detail::Workers one(1);
+	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, {}, one);
+	EXPECT_EQ(packed.new_view.data(), new_data.data());
+	EXPECT_TRUE(packed.new_segments.empty());
+	const std::vector<weld::detail::Segment> expected{{0, 0, 3 * kBlock},
+							  {3 * kBlock, 4097 * kBlock,
+							   old_data.size() - (4097 * kBlock)}};
+	ASSERT_EQ(packed.old_segments.size(), expected.size());
+	for (std::size_t i = 0; i < expected.size(); ++i) {
+		EXPECT_EQ(packed.old_segments[i].packed, expected[i].packed);
+		EXPECT_EQ(packed.old_segments[i].real, expected[i].real);
+		EXPECT_EQ(packed.old_segments[i].length, expected[i].length);
+		EXPECT_TRUE(std::ranges::equal(packed.old_view.subspan(expected[i].packed, expected[i].length),
+					       std::span(old_data).subspan(expected[i].real, expected[i].length)));
+	}
+	EXPECT_EQ(packed.old_view.size(), old_data.size() - (4094 * kBlock));
+
+	// A packed copy over the zero run's first and last block maps back to both.
+	const std::vector<Copy> copies =
+		weld::detail::unpack({{0, (2 * kBlock) + 100, kBlock}}, packed, {}, old_data, Bytes(5000));
+	EXPECT_EQ(copies,
+		  (std::vector<Copy>{{0, (2 * kBlock) + 100, kBlock - 100}, {kBlock - 100, 4097 * kBlock, 100}}));
+}
+
+TEST(Pack, SameRunsForAnyThreadCount)
+{
+	// A long run of zeros crosses the groups of blocks the workers take; a short one stays.
+	Bytes old_data = random_bytes(12'000'000, 48);
+	std::fill(old_data.begin() + 1'000'000, old_data.begin() + 6'500'000, std::byte{0});
+	std::fill(old_data.begin() + 7'000'000, old_data.begin() + 7'005'000, std::byte{0});
+	Bytes new_data = old_data;
+	const Bytes changed = random_bytes(6'500'000, 49);
+	std::ranges::copy(changed, new_data.begin() + 1'000'000);
+	weld::detail::Workers one(1);
+	weld::detail::Workers seven(7);
+	const std::vector<Copy> blocks = weld::detail::match_blocks(old_data, new_data, one);
+	const weld::detail::Packed serial = weld::detail::pack(old_data, new_data, blocks, one);
+	const weld::detail::Packed parallel = weld::detail::pack(old_data, new_data, blocks, seven);
+	EXPECT_TRUE(std::ranges::equal(serial.old_view, parallel.old_view));
+	EXPECT_TRUE(std::ranges::equal(serial.new_view, parallel.new_view));
+	// Of the 6.5 MB new does not copy, old keeps the random bytes, the short run and about two blocks of the long one.
+	EXPECT_GT(serial.old_view.size(), 1'000'000U);
+	EXPECT_LT(serial.old_view.size(), 1'000'000U + (8 * weld::detail::kBlockSize));
+}
+
 TEST(Pack, LinksCollinearCopiesAcrossACheapGap)
 {
 	Bytes old_data = random_bytes(4000, 11);

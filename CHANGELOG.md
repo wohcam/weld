@@ -29,10 +29,11 @@ again.
 
 - `weld::diff` on spans and `weld::diff_file` on files, which writes through a temporary file and refuses to replace
   an existing output unless asked. `diff` applies its own patch and compares the result before it returns.
-- The balanced profile, the default, sets aside the runs both files share, builds a suffix array of the rest of the
-  old file by induced sorting on every core, searches the rest of the new file with a cover search
-  that tries the continuation of the last copy first and, outside executables, prices literals by what zstd can
-  match among them, and compresses at level 19 in jobs on up to 32 workers.
+- The balanced profile, the default, sets aside the runs both files share and the inside of the old file's runs of
+  4 MiB or more of equal 1 KiB blocks, builds a suffix array of the rest of the old file by induced sorting on every
+  core, searches the rest of the new file with a cover search that tries the continuation of the last copy first and,
+  outside executables, prices literals by what zstd can match among them, and compresses at level 19 in jobs on up to
+  32 workers.
 - The fast profile (`DiffOptions::profile`, `weld diff --fast`) finds copies through a hash index of the old file,
   compresses at level 3, and stores stretches of the new file that look random and match nothing uncompressed: it
   diffs the 80 MB `node.exe` in about 0.3 s on four cores. The max profile (`--max`) codes executables against the

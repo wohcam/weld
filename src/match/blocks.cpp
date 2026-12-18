@@ -28,6 +28,8 @@ constexpr std::uint32_t kNone = ~std::uint32_t{0};
 constexpr std::uint8_t kCollinearMinCount = 16;
 constexpr std::uint64_t kMinOldFragment = 16;
 constexpr std::size_t kPackPiece = std::size_t{256} << 10;
+// 4 MiB: executables align their segments to 2 MiB at most.
+constexpr std::uint64_t kLongRun = 4096;
 
 std::uint64_t byte_at(std::span<const std::byte> data, std::size_t at) noexcept
 {
@@ -331,6 +333,54 @@ void copy_piece(std::span<const std::byte> data, std::span<const Segment> segmen
 	}
 }
 
+// The aligned blocks of old inside runs of at least kLongRun equal blocks, all but the first and last of each run, as
+// ranges in order. A search finds anything they hold at the ends of their run, but a shorter run, such as the padding
+// between an executable's segments, often lies inside a copy that would break where it is left out.
+std::vector<std::pair<std::uint64_t, std::uint64_t>> repeated_blocks(std::span<const std::byte> old_data,
+								     Workers &workers)
+{
+	const std::size_t count = old_data.size() / kBlockSize;
+	if (count < 3) {
+		return {};
+	}
+	const auto same = [&](std::size_t a) {
+		return std::memcmp(&old_data[a * kBlockSize], &old_data[(a + 1) * kBlockSize], kBlockSize) == 0;
+	};
+	const std::size_t groups = (count + kHashGroup - 1) / kHashGroup;
+	std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> found(groups);
+	workers.run(groups, [&](std::size_t group) {
+		const std::size_t first = std::max<std::size_t>(1, group * kHashGroup);
+		const std::size_t last = std::min(count - 1, (group + 1) * kHashGroup);
+		bool after_equal = first < last && same(first - 1);
+		for (std::size_t block = first; block < last; ++block) {
+			const bool before_equal = after_equal;
+			after_equal = same(block);
+			if (before_equal && after_equal) {
+				const std::uint64_t begin = std::uint64_t{block} * kBlockSize;
+				if (!found[group].empty() && found[group].back().second == begin) {
+					found[group].back().second += kBlockSize;
+				} else {
+					found[group].emplace_back(begin, begin + kBlockSize);
+				}
+			}
+		}
+	});
+	std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+	for (const auto &part : found) {
+		for (const auto &range : part) {
+			if (!ranges.empty() && ranges.back().second == range.first) {
+				ranges.back().second = range.second;
+			} else {
+				ranges.push_back(range);
+			}
+		}
+	}
+	std::erase_if(ranges, [](const std::pair<std::uint64_t, std::uint64_t> &range) {
+		return range.second - range.first < (kLongRun - 2) * kBlockSize;
+	});
+	return ranges;
+}
+
 } // namespace
 
 std::vector<Copy> match_blocks(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
@@ -374,14 +424,14 @@ Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_
 		return old_size * (old_size <= std::uint64_t{std::numeric_limits<std::int32_t>::max()} ? 4U : 8U);
 	};
 	Packed packed;
-	if (blocks.empty()) {
+	std::vector<std::pair<std::uint64_t, std::uint64_t>> old_ranges = repeated_blocks(old_data, workers);
+	if (blocks.empty() && old_ranges.empty()) {
 		if (index_bytes(old_data.size()) <= most) {
 			packed.old_view = old_data;
 			packed.new_view = new_data;
 		}
 		return packed;
 	}
-	std::vector<std::pair<std::uint64_t, std::uint64_t>> old_ranges;
 	std::vector<std::pair<std::uint64_t, std::uint64_t>> new_ranges;
 	for (const Copy &block : blocks) {
 		old_ranges.emplace_back(block.old_pos, block.old_pos + block.length);
@@ -398,7 +448,9 @@ Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_
 	}
 	old_ranges.resize(kept + 1);
 	packed.old_segments = gaps(old_data.size(), old_ranges, kMinOldFragment);
-	packed.new_segments = gaps(new_data.size(), new_ranges, 1);
+	if (!blocks.empty()) {
+		packed.new_segments = gaps(new_data.size(), new_ranges, 1);
+	}
 	const auto old_size = static_cast<std::size_t>(packed_size(packed.old_segments));
 	const auto new_size = static_cast<std::size_t>(packed_size(packed.new_segments));
 	if (old_size + new_size + index_bytes(old_size) > most) {
@@ -416,7 +468,7 @@ Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_
 		}
 	});
 	packed.old_view = {packed.old_bytes.get(), old_size};
-	packed.new_view = {packed.new_bytes.get(), new_size};
+	packed.new_view = blocks.empty() ? new_data : std::span<const std::byte>{packed.new_bytes.get(), new_size};
 	return packed;
 }
 

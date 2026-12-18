@@ -84,21 +84,38 @@ unsigned threads_within(std::uint64_t budget, std::uint64_t held, std::uint64_t 
 	return static_cast<unsigned>(std::clamp<std::uint64_t>(fit, 1, threads));
 }
 
+std::vector<Copy> collect(std::span<std::vector<Copy>> found)
+{
+	if (found.size() == 1) {
+		return std::move(found.front());
+	}
+	std::size_t count = 0;
+	for (const auto &part : found) {
+		count += part.size();
+	}
+	std::vector<Copy> copies;
+	copies.reserve(count);
+	for (const std::vector<Copy> &part : found) {
+		copies.insert(copies.end(), part.begin(), part.end());
+	}
+	return copies;
+}
+
 template<class Index>
 std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Workers &workers, const DiffOptions &options,
 				LiteralPricing pricing)
 {
-	std::vector<Index> sa(packed.old_view.size());
+	// The initial classification writes every seed. Both scatters clear the intervening slots.
+	auto storage = std::make_unique_for_overwrite<Index[]>(packed.old_view.size());
+	const std::span<Index> sa(storage.get(), packed.old_view.size());
 	{
 		if (packed.old_view.size() >= kParallelIndex) {
 			// Pending writes, counts, group boundaries, and the aligned lane's bookkeeping.
 			constexpr std::uint64_t kSaThreadMemory =
 				(((2 * kSuffixBatch) + (6 * std::uint64_t{256})) * sizeof(Index)) + 128;
-			constexpr std::size_t kSaBytesPerThread = std::size_t{2} << 20;
-			const auto sa_cap = static_cast<unsigned>(std::min<std::size_t>(
-				workers.count(), std::max<std::size_t>(1, packed.old_view.size() / kSaBytesPerThread)));
-			const unsigned sa_threads = threads_within(
-				options.memory_budget, held + (sa.size() * sizeof(Index)), kSaThreadMemory, sa_cap);
+			const unsigned sa_threads = threads_within(options.memory_budget,
+								   held + (sa.size() * sizeof(Index)), kSaThreadMemory,
+								   workers.count());
 			build_suffix_array<Index>(packed.old_view, sa, workers, sa_threads);
 		} else {
 			build_suffix_array<Index>(packed.old_view, sa);
@@ -131,11 +148,7 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 				    }
 			    });
 	}
-	std::vector<Copy> copies;
-	for (const std::vector<Copy> &part : found) {
-		copies.insert(copies.end(), part.begin(), part.end());
-	}
-	return copies;
+	return collect(found);
 }
 
 std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
@@ -305,7 +318,6 @@ std::vector<Copy> search_hashed(std::span<const std::byte> old_data, std::span<c
 	{
 		std::atomic<std::size_t> next{0};
 		workers.run(std::min<std::size_t>(blocks, workers.count()), [&](std::size_t) {
-			MatchScratch scratch(std::min(kSearchBlock, new_data.size()));
 			for (std::size_t block = next++; block < blocks && !options.stop.stop_requested();
 			     block = next++) {
 				const std::size_t end = std::min(new_data.size(), (block + 1) * kSearchBlock);
@@ -319,22 +331,24 @@ std::vector<Copy> search_hashed(std::span<const std::byte> old_data, std::span<c
 						stop = std::min(end, stop + kNoiseBlock);
 					}
 					if (stop > at) {
-						std::vector<Copy> part = match<Index>(
-							old_data, *index, new_data.subspan(at, stop - at), &scratch);
+						std::vector<Copy> part =
+							match<Index>(old_data, *index, new_data.subspan(at, stop - at));
 						for (Copy &copy : part) {
 							copy.new_pos += at;
 						}
-						found[block].insert(found[block].end(), part.begin(), part.end());
+						if (found[block].empty()) {
+							found[block] = std::move(part);
+						} else {
+							found[block].insert(found[block].end(), part.begin(),
+									    part.end());
+						}
 					}
 					at = std::min(end, stop + kNoiseBlock);
 				}
 			}
 		});
 	}
-	std::vector<Copy> copies;
-	for (const std::vector<Copy> &part : found) {
-		copies.insert(copies.end(), part.begin(), part.end());
-	}
+	std::vector<Copy> copies = collect(found);
 	link_collinear(copies, old_data, new_data);
 	report(options.progress, Phase::kSearch, new_data.size(), new_data.size());
 	return copies;
@@ -690,14 +704,10 @@ std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byt
 		return std::unexpected(cancelled());
 	}
 	report(options.progress, Phase::kEncode, 0, new_data.size());
-	PreparedPatch prepared = prepare_patch(old_data, new_data, copies, chunk_size, &workers);
+	HashJobs hash_jobs(old_data, new_data, chunk_size);
+	PreparedPatch prepared = prepare_patch(old_data, new_data, copies, chunk_size, &workers, nullptr, &hash_jobs);
 	release(copies);
-	PatchHashes hashes;
-	{
-		hashes.old_hash = hash_of(old_data, &workers);
-		hashes.new_hash = hash_of(new_data, &workers);
-		hashes.chunks = hash_chunks(new_data, chunk_size, &workers);
-	}
+	const PatchHashes hashes = hash_jobs.finish();
 	std::expected<std::vector<std::byte>, Error> patch =
 		finish_patch(std::move(prepared), old_data.size(), new_data.size(), hashes,
 			     {.level = options.level,
