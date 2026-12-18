@@ -1,3 +1,4 @@
+#include "core/parallel.hpp"
 #include "engine/memory_io.hpp"
 #include "format/format.hpp"
 #include "test_data.hpp"
@@ -215,6 +216,69 @@ TEST(Transform, GzipMembersAreRebuiltToo)
 	EXPECT_EQ(*rebuilt, new_data);
 }
 
+TEST(Transform, FoundStreamsStateTheirBytesAndWhatTheyInflateTo)
+{
+	const Bytes notes = text(150'000, 1);
+	const Bytes same = text(20'000, 2);
+	const Bytes archive = zip_of({{"notes.txt", notes}, {"same.bin", same}}, 6);
+	const std::vector<weld::detail::FoundStream> found =
+		weld::detail::find_streams(archive, std::uint64_t{1} << 30);
+	ASSERT_EQ(found.size(), 2U);
+	EXPECT_LE(found[0].offset + found[0].size, found[1].offset);
+	for (std::size_t i = 0; i < found.size(); ++i) {
+		const std::optional<weld::detail::deflate::Stream> stream =
+			weld::detail::deflate::parse(std::span(archive).subspan(found[i].offset), found[i].plain);
+		ASSERT_TRUE(stream.has_value());
+		if (!stream) {
+			return;
+		}
+		EXPECT_EQ(stream->size, found[i].size) << i;
+		EXPECT_EQ(stream->plain, i == 0 ? notes : same) << i;
+	}
+}
+
+TEST(Transform, HeadersAreFoundAtEveryOffsetAndAcrossScanPieces)
+{
+	// Filler without 0x50 or 0x1F holds no header. Three pieces of 1 MiB end where the block scan leaves a tail.
+	Bytes data(3 << 20);
+	std::uint32_t state = 7;
+	for (std::byte &b : data) {
+		state = (state * 1103515245U) + 12345U;
+		b = static_cast<std::byte>(0x20 + ((state >> 16) % 0x30));
+	}
+	std::vector<std::uint64_t> expected;
+	const auto gzip = [&](std::size_t at) {
+		const std::array<std::uint8_t, 10> header{0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3};
+		std::ranges::transform(header, data.begin() + static_cast<std::ptrdiff_t>(at),
+				       [](std::uint8_t v) { return static_cast<std::byte>(v); });
+		expected.push_back(at + header.size());
+	};
+	const auto zip = [&](std::size_t at) {
+		Bytes header(30);
+		std::ranges::transform(std::array<std::uint8_t, 4>{0x50, 0x4B, 3, 4}, header.begin(),
+				       [](std::uint8_t v) { return static_cast<std::byte>(v); });
+		header[8] = std::byte{8};
+		header[26] = std::byte{2};
+		std::ranges::copy(header, data.begin() + static_cast<std::ptrdiff_t>(at));
+		expected.push_back(at + header.size() + 2);
+	};
+	for (std::size_t at = 100; at < 100 + (16 * 21); at += 21) {
+		gzip(at);
+	}
+	for (std::size_t at = 1000; at < 1000 + (16 * 37); at += 37) {
+		zip(at);
+	}
+	for (const std::size_t end : {std::size_t{1} << 20, std::size_t{2} << 20}) {
+		gzip(end - 40);
+		zip(end - 15);
+		gzip(end - 1);
+	}
+	std::ranges::sort(expected);
+	EXPECT_EQ(weld::detail::stream_starts(data), expected);
+	weld::detail::Workers workers(4);
+	EXPECT_EQ(weld::detail::stream_starts(data, &workers), expected);
+}
+
 TEST(Transform, StopsWhenAskedWhileStreamsAreInflatedOrRebuilt)
 {
 	const Pair pair = zip_pair();
@@ -352,9 +416,15 @@ TEST(Transform, RecipesAreReadBeforeTheInnerPatch)
 	std::vector<std::size_t> starts;
 	const weld::detail::TransformPlan plan = plan_of(*patch);
 	for (const weld::detail::NewStream &s : plan.news) {
-		const auto stream = std::ranges::find(found, s.offset, &weld::detail::FoundStream::offset);
-		ASSERT_NE(stream, found.end());
-		const Bytes recipe = weld::detail::deflate::best_recipe(stream->stream).value_or(Bytes{});
+		const auto at = std::ranges::find(found, s.offset, &weld::detail::FoundStream::offset);
+		ASSERT_NE(at, found.end());
+		const std::optional<weld::detail::deflate::Stream> stream =
+			weld::detail::deflate::parse(std::span(pair.new_data).subspan(at->offset), at->plain);
+		ASSERT_TRUE(stream.has_value());
+		if (!stream) {
+			return;
+		}
+		const Bytes recipe = weld::detail::deflate::best_recipe(*stream).value_or(Bytes{});
 		ASSERT_EQ(recipe.size(), s.recipe);
 		starts.push_back(recipes.size());
 		recipes.insert(recipes.end(), recipe.begin(), recipe.end());

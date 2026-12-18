@@ -33,7 +33,9 @@ similar files.
 While it compresses, it holds the uncompressed patch and the patch instead, each at most about the size of the new
 file, plus a zstd context per worker: up to 32 workers, one per job of 2 MiB (fewer for patches under 8 MiB), each about
 85 MB at level 19 and less for small patches. For executables it also holds old's reference fields (40 bytes each), a
-copy of old with them rewritten, and the smallest patch so far while it codes the next.
+copy of old with them rewritten, and the smallest patch so far while it codes the next. For compressed archives it
+then holds the general patch and copies of both files with their changed streams inflated, which it diffs the same
+way, reading one stream at a time on each thread to find its recipe.
 
 With `memory_budget` set, `diff` estimates these needs and runs fewer search threads (about 2 MiB each) and zstd
 workers, down to one each, to stay within the budget; the patch is the same. The budget is a target, not a ceiling:

@@ -1,3 +1,7 @@
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 #include "transform/transform.hpp"
 
 #include "core/error.hpp"
@@ -16,6 +20,7 @@ import std;
 #else
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -491,9 +496,28 @@ std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Worker
 	const auto scan = [&](std::size_t p) {
 		const std::uint64_t begin = p * data.size() / pieces;
 		const std::uint64_t end = (p + 1) * data.size() / pieces;
+		auto first_byte = static_cast<std::size_t>(begin);
+#if defined(__x86_64__) || defined(_M_X64)
+		// A header starts with PK or with 1F 8B: look for both pairs at 16 offsets at once.
+		for (; first_byte + 17 <= end; first_byte += 16) {
+			const auto here = _mm_loadu_si128(reinterpret_cast<const __m128i *>(&data[first_byte]));
+			const auto next = _mm_loadu_si128(reinterpret_cast<const __m128i *>(&data[first_byte + 1]));
+			const auto zip = _mm_and_si128(_mm_cmpeq_epi8(here, _mm_set1_epi8(0x50)),
+						       _mm_cmpeq_epi8(next, _mm_set1_epi8(0x4B)));
+			const auto gzip = _mm_and_si128(_mm_cmpeq_epi8(here, _mm_set1_epi8(0x1F)),
+							_mm_cmpeq_epi8(next, _mm_set1_epi8(static_cast<char>(0x8B))));
+			for (auto mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(zip, gzip))); mask != 0;
+			     mask &= mask - 1) {
+				if (const std::optional<std::uint64_t> start = stream_start(
+					    data, first_byte + static_cast<unsigned>(std::countr_zero(mask)))) {
+					found[p].push_back(*start);
+				}
+			}
+		}
+#endif
 		// Each member header starts with one of these bytes.
 		for (const int first : {0x50, 0x1F}) {
-			const auto *at = data.data() + static_cast<std::size_t>(begin);
+			const auto *at = data.data() + first_byte;
 			const auto *stop = data.data() + static_cast<std::size_t>(end);
 			while (at < stop) {
 				const void *hit = std::memchr(at, first, static_cast<std::size_t>(stop - at));
@@ -525,11 +549,21 @@ std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Worker
 std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain, Workers *workers,
 				      const std::stop_token &stop)
 {
-	const std::vector<std::uint64_t> starts = stream_starts(data, workers);
-	std::vector<std::optional<deflate::Stream>> parsed(starts.size());
+	return find_streams(data, stream_starts(data, workers), max_plain, workers, stop);
+}
+
+std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::span<const std::uint64_t> starts,
+				      std::uint64_t max_plain, Workers *workers, const std::stop_token &stop)
+{
+	// A stream's size is 0 when it was not parsed.
+	std::vector<FoundStream> parsed(starts.size());
 	const auto parse_one = [&](std::size_t i) {
-		if (!stop.stop_requested()) {
-			parsed[i] = deflate::parse(data.subspan(static_cast<std::size_t>(starts[i])), max_plain);
+		if (stop.stop_requested()) {
+			return;
+		}
+		if (const std::optional<deflate::Stream> stream =
+			    deflate::parse(data.subspan(static_cast<std::size_t>(starts[i])), max_plain)) {
+			parsed[i] = {.offset = starts[i], .size = stream->size, .plain = stream->plain.size()};
 		}
 	};
 	if (workers != nullptr && workers->count() > 1 && starts.size() > 1) {
@@ -541,13 +575,12 @@ std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint
 	}
 	std::vector<FoundStream> out;
 	std::uint64_t end = 0;
-	for (std::size_t i = 0; i < starts.size(); ++i) {
-		std::optional<deflate::Stream> &stream = parsed[i];
-		if (!stream || starts[i] < end) {
+	for (const FoundStream &found : parsed) {
+		if (found.size == 0 || found.offset < end) {
 			continue;
 		}
-		end = starts[i] + stream->size;
-		out.push_back({.offset = starts[i], .stream = std::move(*stream)});
+		end = found.offset + found.size;
+		out.push_back(found);
 	}
 	return out;
 }

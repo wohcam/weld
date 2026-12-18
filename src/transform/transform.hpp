@@ -128,18 +128,25 @@ std::expected<void, ErrorCode> contract(std::span<const std::byte> windows, cons
 					std::span<const std::byte> recipes, std::span<std::byte> new_data,
 					Workers *workers = nullptr, const std::stop_token &stop = {});
 
-// A raw DEFLATE stream that a zip member or a gzip member holds, taken apart.
+// A raw DEFLATE stream that a zip member or a gzip member holds: where it starts, its bytes, and the bytes it inflates
+// to.
 struct FoundStream {
 	std::uint64_t offset = 0;
-	deflate::Stream stream;
+	std::uint64_t size = 0;
+	std::uint64_t plain = 0;
 };
 
 // Where the DEFLATE stream of each zip or gzip member header inside data would start, in order.
 std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Workers *workers = nullptr);
 
 // The streams of the zip and gzip members inside data, in order, none inside another, each of at most max_plain
-// bytes. Once stop is requested, it inflates no more streams and the list is incomplete.
+// bytes. Each stream is let go once it is parsed. Once stop is requested, it inflates no more streams and the list is
+// incomplete.
 std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain,
 				      Workers *workers = nullptr, const std::stop_token &stop = {});
+
+// As above, using the result of stream_starts for this file.
+std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::span<const std::uint64_t> starts,
+				      std::uint64_t max_plain, Workers *workers, const std::stop_token &stop);
 
 } // namespace weld::detail

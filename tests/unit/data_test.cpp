@@ -108,8 +108,13 @@ TEST(DataPairs, FrozenRecipesHoldFixesAndCheckpoints)
 	RecipeShape total;
 	for (const weld::detail::FoundStream &found : streams) {
 		namespace deflate = weld::detail::deflate;
-		const std::vector<std::byte> recipe =
-			deflate::best_recipe(found.stream).value_or(std::vector<std::byte>{});
+		const std::optional<deflate::Stream> stream =
+			deflate::parse(std::span(new_data).subspan(found.offset), found.plain);
+		ASSERT_TRUE(stream.has_value());
+		if (!stream) {
+			return;
+		}
+		const std::vector<std::byte> recipe = deflate::best_recipe(*stream).value_or(std::vector<std::byte>{});
 		ASSERT_FALSE(recipe.empty());
 		const RecipeShape shape = shape_of(recipe);
 		total.token_fixes += shape.token_fixes;

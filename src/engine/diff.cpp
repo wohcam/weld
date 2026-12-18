@@ -1148,6 +1148,24 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	return finalize(std::move(*best));
 }
 
+// file with each of the streams, in order, inflated in its place; nothing when one does not inflate to its plain size
+// or stop is requested.
+std::optional<std::vector<std::byte>> inflated(std::span<const std::byte> file, std::vector<OldStream> streams,
+					       Workers &workers, const std::stop_token &stop)
+{
+	TransformPlan plan;
+	plan.old_plain_size = file.size();
+	for (const OldStream &s : streams) {
+		plan.old_plain_size = plan.old_plain_size - s.compressed + s.plain;
+	}
+	plan.olds = std::move(streams);
+	std::vector<std::byte> out(static_cast<std::size_t>(plan.old_plain_size));
+	if (!expand(file, plan, out, &workers, stop)) {
+		return std::nullopt;
+	}
+	return out;
+}
+
 // Between files that hold the DEFLATE streams of zip or gzip members, codes the streams of new whose bytes old does
 // not hold inflated, each with the recipe that deflates it again, against old with its other streams inflated. No
 // patch when new has no such stream that a recipe rebuilds.
@@ -1162,14 +1180,15 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 	if (new_data.size() > kScanAlone) {
 		pool.emplace(thread_count(options.threads));
 	}
-	if (stream_starts(new_data, pool ? &*pool : nullptr).empty()) {
+	const auto starts = stream_starts(new_data, pool ? &*pool : nullptr);
+	if (starts.empty()) {
 		return std::nullopt;
 	}
 	if (!pool) {
 		pool.emplace(thread_count(options.threads));
 	}
 	Workers &workers = *pool;
-	std::vector<FoundStream> news = find_streams(new_data, kMaxPlain, &workers, options.stop);
+	std::vector<FoundStream> news = find_streams(new_data, starts, kMaxPlain, &workers, options.stop);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
@@ -1183,7 +1202,7 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 	using Key = std::pair<std::uint64_t, ChunkHash>;
 	const auto key = [](std::span<const std::byte> file, const FoundStream &f) {
 		const std::span<const std::byte> bytes =
-			file.subspan(static_cast<std::size_t>(f.offset), static_cast<std::size_t>(f.stream.size));
+			file.subspan(static_cast<std::size_t>(f.offset), static_cast<std::size_t>(f.size));
 		return Key{bytes.size(), chunk_hash(0, bytes)};
 	};
 	std::map<Key, std::size_t> old_keys;
@@ -1209,13 +1228,18 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 			return;
 		}
 		const FoundStream &f = news[candidates[k]];
-		std::optional<std::vector<std::byte>> recipe = deflate::best_recipe(f.stream);
+		const std::optional<deflate::Stream> stream =
+			deflate::parse(new_data.subspan(static_cast<std::size_t>(f.offset)), kMaxPlain);
+		if (!stream) {
+			return;
+		}
+		std::optional<std::vector<std::byte>> recipe = deflate::best_recipe(*stream);
 		if (!recipe) {
 			return;
 		}
-		const std::optional<std::vector<std::byte>> rebuilt = deflate::rebuild(f.stream.plain, *recipe);
+		const std::optional<std::vector<std::byte>> rebuilt = deflate::rebuild(stream->plain, *recipe);
 		const std::span<const std::byte> bytes =
-			new_data.subspan(static_cast<std::size_t>(f.offset), static_cast<std::size_t>(f.stream.size));
+			new_data.subspan(static_cast<std::size_t>(f.offset), static_cast<std::size_t>(f.size));
 		if (rebuilt && std::ranges::equal(*rebuilt, bytes)) {
 			recipes[k] = std::move(recipe);
 		}
@@ -1233,51 +1257,43 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 	TransformPlan plan;
 	plan.window_log = static_cast<std::uint64_t>(options.window_log);
 	std::vector<std::byte> recipe_bytes;
-	std::vector<std::byte> new_plain;
-	std::uint64_t at = 0;
+	std::vector<OldStream> rebuilt;
 	for (std::size_t k = 0; k < candidates.size(); ++k) {
 		const std::optional<std::vector<std::byte>> &recipe = recipes[k];
 		if (!recipe) {
 			continue;
 		}
 		const FoundStream &f = news[candidates[k]];
-		plan.news.push_back({.offset = f.offset,
-				     .compressed = f.stream.size,
-				     .plain = f.stream.plain.size(),
-				     .recipe = recipe->size()});
+		plan.news.push_back(
+			{.offset = f.offset, .compressed = f.size, .plain = f.plain, .recipe = recipe->size()});
+		rebuilt.push_back({.offset = f.offset, .compressed = f.size, .plain = f.plain});
 		recipe_bytes.insert(recipe_bytes.end(), recipe->begin(), recipe->end());
-		new_plain.insert(new_plain.end(), new_data.begin() + static_cast<std::ptrdiff_t>(at),
-				 new_data.begin() + static_cast<std::ptrdiff_t>(f.offset));
-		new_plain.insert(new_plain.end(), f.stream.plain.begin(), f.stream.plain.end());
-		at = f.offset + f.stream.size;
 	}
 	if (plan.news.empty()) {
 		return std::nullopt;
 	}
-	new_plain.insert(new_plain.end(), new_data.begin() + static_cast<std::ptrdiff_t>(at), new_data.end());
-	std::vector<std::byte> old_plain;
-	at = 0;
 	for (std::size_t i = 0; i < olds.size(); ++i) {
-		if (kept[i] != 0) {
-			continue;
+		if (kept[i] == 0) {
+			plan.olds.push_back(
+				{.offset = olds[i].offset, .compressed = olds[i].size, .plain = olds[i].plain});
 		}
-		const FoundStream &f = olds[i];
-		plan.olds.push_back({.offset = f.offset, .compressed = f.stream.size, .plain = f.stream.plain.size()});
-		old_plain.insert(old_plain.end(), old_data.begin() + static_cast<std::ptrdiff_t>(at),
-				 old_data.begin() + static_cast<std::ptrdiff_t>(f.offset));
-		old_plain.insert(old_plain.end(), f.stream.plain.begin(), f.stream.plain.end());
-		at = f.offset + f.stream.size;
 	}
-	old_plain.insert(old_plain.end(), old_data.begin() + static_cast<std::ptrdiff_t>(at), old_data.end());
-	std::vector<FoundStream>{}.swap(olds);
-	std::vector<FoundStream>{}.swap(news);
+	const std::optional<std::vector<std::byte>> new_plain =
+		inflated(new_data, std::move(rebuilt), workers, options.stop);
+	const std::optional<std::vector<std::byte>> old_plain = inflated(old_data, plan.olds, workers, options.stop);
+	if (!new_plain || !old_plain) {
+		if (options.stop.stop_requested()) {
+			return std::unexpected(cancelled());
+		}
+		return std::nullopt;
+	}
 
 	DiffOptions inner_options = options;
 	inner_options.transform_streams = false;
 	DiffLayout inner_layout;
 	inner_layout.joined = joined;
 	std::expected<std::vector<std::byte>, Error> inner =
-		best_patch(old_plain, new_plain, inner_options, inner_layout);
+		best_patch(*old_plain, *new_plain, inner_options, inner_layout);
 	if (!inner) {
 		return inner;
 	}
