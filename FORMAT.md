@@ -348,8 +348,9 @@ is under 4096 bytes that way. When old and new are executables of one format and
 is at least a thousandth of new, it also writes two executable-aware patches and keeps the smallest
 of the three, the earlier on a tie. Otherwise it looks inside old and new for executables of the
 formats the rules read, each as long as its headers say, pairs each of new with the one of old of its
-format that the general patch copies the most bytes from (one of new per one of old), and writes the
-executable-aware patches with an element per pair whose map is not empty. When new holds the DEFLATE streams of zip
+format that the general patch copies the most bytes from (one of new per one of old), and, when the
+reference fields of the paired executables of old hold at least a 256th of the general patch's
+sections, writes the executable-aware patches with an element per pair whose map is not empty. When new holds the DEFLATE streams of zip
 or gzip members, the general patch is at least a thousandth of new, the streams of new whose bytes old does not hold
 as a stream add up to at least a 64th of the general patch and no memory budget smaller than old and new together
 bounds `diff_file`, it also

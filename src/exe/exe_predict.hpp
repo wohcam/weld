@@ -83,6 +83,10 @@ struct OverlayField {
 	friend bool operator==(const OverlayField &, const OverlayField &) = default;
 };
 
+// Predict from the ordered references and finder state already used to vote on the map.
+bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<const Reference> refs,
+	     const ReferenceState &state, TableBudget &budget, std::vector<OverlayField> &overlay, Workers &workers);
+
 // Rewrites each reference field of old to the value it takes when its target and its own address move as the map
 // says, and puts the fields whose bytes change in overlay, which starts empty, in location order. A field whose new
 // value does not fit its width keeps its bytes. The differ and the applier compute old' with this one function.

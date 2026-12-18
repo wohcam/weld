@@ -33,7 +33,8 @@ patch size: the new file's hash is always checked.
 Executables inside other files, such as the members of a tar, of a zip that stores them, or of any concatenation, get
 the same: `diff` finds them by their headers, pairs each executable of the new file with the one of the old file it
 copies most from, and gives each pair an address map of its own, so a bundle costs about what its executables would
-alone.
+alone. It leaves them to the general coding when their address fields could not save a 64th of the patch, as for the
+few executables of a disk image whose patch is mostly new compressed data.
 
 `diff` keeps the smaller of the two patches, and does not try when the general patch is under 0.1% of the new file.
 Patches of other files are the same either way. `DiffOptions::executable_aware = false` and `weld diff --no-exe` select

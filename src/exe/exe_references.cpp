@@ -24,6 +24,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #endif
 
@@ -3549,7 +3550,8 @@ bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> 
 	return true;
 }
 
-std::vector<Reference> find_references(const Image &image, std::span<const std::byte> file, Workers *workers)
+std::vector<Reference> find_references(const Image &image, std::span<const std::byte> file, Workers *workers,
+				       ReferenceState *state)
 {
 	std::vector<Reference> refs;
 	std::mutex mutex;
@@ -3560,7 +3562,14 @@ std::vector<Reference> find_references(const Image &image, std::span<const std::
 		const std::scoped_lock lock(mutex);
 		refs.insert(refs.end(), batch.begin(), batch.end());
 	};
-	for_each_reference(image, view, taken, budget, ReferenceSink(add), workers);
+	const bool complete = for_each_reference(image, view, taken, budget, ReferenceSink(add), workers);
+	if (state != nullptr) {
+		state->complete = complete;
+		state->budget = budget;
+		if (image.base_relocations.size != 0) {
+			state->taken = std::move(taken);
+		}
+	}
 	sort_on(workers, std::span(refs), &Reference::location);
 	return refs;
 }

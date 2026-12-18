@@ -143,8 +143,9 @@ WELD_EXPORT struct DiffOptions {
 	std::uint64_t memory_budget = 0;
 	// For executables of one format that weld reads, the balanced profile also codes new against old with its
 	// reference fields moved as new's moved, and keeps the smaller patch; for other files, it does so for the
-	// executables it finds inside old and new, such as those of an archive that stores them uncompressed. Patches of
-	// files that hold no such executables are the same either way.
+	// executables it finds inside old and new, such as those of an archive that stores them uncompressed, unless
+	// their address fields are too few to save a 64th of the general patch. Patches of files that hold no such
+	// executables are the same either way.
 	bool executable_aware = true;
 	// For new files that hold the DEFLATE streams of zip or gzip members, the balanced and max profiles also code those
 	// streams inflated, each with a recipe that rebuilds its bytes, and keep the smaller patch, when the streams that

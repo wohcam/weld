@@ -799,6 +799,49 @@ std::size_t lower_bound_index(std::span<const OverlayField> overlay, std::uint64
 
 } // namespace
 
+bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<const Reference> refs,
+	     const ReferenceState &state, TableBudget &budget, std::vector<OverlayField> &overlay, Workers &workers)
+{
+	const MapIndex index(map);
+	// Preserve the finder's order by concatenating contiguous ranges. Narrow fields
+	// can share a word, so apply the sorted overlay only after the ranges are joined.
+	const auto pieces = std::min<std::size_t>(workers.count(), 1 + (refs.size() / 4096));
+	std::vector<std::vector<OverlayField>> parts(pieces);
+	workers.run(pieces, [&](std::size_t i) {
+		const auto end = (refs.size() * (i + 1)) / pieces;
+		for (auto at = (refs.size() * i) / pieces; at < end; at += kReferenceBatch) {
+			rewrite_batch(old_image, map, index, refs.subspan(at, std::min(kReferenceBatch, end - at)),
+				      [&](std::span<const OverlayField> changed) {
+					      parts[i].insert(parts[i].end(), changed.begin(), changed.end());
+				      });
+		}
+	});
+	budget = state.budget;
+	std::vector<OverlayField> relocations;
+	if (!rebuild_relocations(old_image, old, map, state.taken, budget, [&](const OverlayField &field) {
+		    relocations.push_back(field);
+		    return true;
+	    })) {
+		return false;
+	}
+	auto count = relocations.size();
+	for (const auto &part : parts) {
+		count += part.size();
+	}
+	overlay.reserve(count);
+	auto next = relocations.begin();
+	for (const auto &part : parts) {
+		for (const auto &field : part) {
+			while (next != relocations.end() && next->place < field.place) {
+				overlay.push_back(*next++);
+			}
+			overlay.push_back(field);
+		}
+	}
+	overlay.insert(overlay.end(), next, relocations.end());
+	return true;
+}
+
 bool predict(const Image &old_image, ExeFile &old, std::span<const Block> map, std::span<std::byte> taken,
 	     TableBudget &budget, std::uint64_t max_fields, std::vector<OverlayField> &overlay, Workers *workers,
 	     std::span<std::byte> spare)

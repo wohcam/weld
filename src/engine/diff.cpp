@@ -412,7 +412,8 @@ struct Pairing {
 // others read old as one executable, the only pairing's.
 std::expected<Predicted, Error> build_predicted(std::span<const Pairing> pairs,
 						std::span<const std::vector<Block>> maps,
-						std::span<const std::byte> old_data, bool listed, Workers &workers)
+						std::span<const std::byte> old_data, bool listed, Workers &workers,
+						const ReferenceState *state = nullptr)
 {
 	std::vector<OverlayField> overlay;
 	std::vector<std::byte> map_bytes;
@@ -424,11 +425,18 @@ std::expected<Predicted, Error> build_predicted(std::span<const Pairing> pairs,
 				static_cast<std::size_t>(pair.old_offset), static_cast<std::size_t>(pair.old_length));
 			ExeFile old_file(bytes);
 			TableBudget budget;
-			std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(bytes.size())));
 			std::vector<OverlayField> part;
-			if (!predict(pair.old_image, old_file, maps[e], taken, budget,
-				     std::numeric_limits<std::uint64_t>::max(), part, &workers)) {
-				return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+			if (state != nullptr && state->complete) {
+				if (!predict(pair.old_image, old_file, maps[e], pair.refs, *state, budget, part,
+					     workers)) {
+					return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+				}
+			} else {
+				std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(bytes.size())));
+				if (!predict(pair.old_image, old_file, maps[e], taken, budget,
+					     std::numeric_limits<std::uint64_t>::max(), part, &workers)) {
+					return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
+				}
 			}
 			const std::size_t map_start = map_bytes.size();
 			encode_map(maps[e], map_bytes);
@@ -859,13 +867,15 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 				 .parse_units = old_parse_budget.used(),
 				 .refs = {}});
 	}
+	ReferenceState state;
+	auto *reuse = same_format && options.memory_budget == 0 ? &state : nullptr;
 	std::uint64_t refs_held = 0;
 	{
 		for (Pairing &pair : pairs) {
 			pair.refs = find_references(pair.old_image,
 						    old_data.subspan(static_cast<std::size_t>(pair.old_offset),
 								     static_cast<std::size_t>(pair.old_length)),
-						    &workers);
+						    &workers, reuse);
 			refs_held += pair.refs.capacity() * sizeof(Reference);
 		}
 	}
@@ -873,8 +883,30 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		for (Pairing &pair : pairs) {
 			release(pair.refs);
 		}
+		release(state.taken);
 		refs_held = 0;
 	};
+	if (listed) {
+		// An executable-aware patch differs from the general one only where old's reference fields change, so it
+		// saves at most about their bytes. Under a 256th of the general patch's sections, a 64th even if those
+		// compress fourfold, executables inside the files are left to the general patch.
+		constexpr std::uint64_t kLeastFieldShare = 256;
+		std::uint64_t field_bytes = 0;
+		for (const Pairing &pair : pairs) {
+			for (const Reference &ref : pair.refs) {
+				field_bytes += ref.width;
+			}
+		}
+		if (field_bytes * kLeastFieldShare < c0_raw) {
+			release(copies);
+			release_refs();
+			if (best) {
+				return finalize(std::move(*best));
+			}
+			std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
+			return c0 ? finalize(std::move(*c0)) : c0;
+		}
+	}
 
 	struct PendingCandidate {
 		PreparedPatch prepared;
@@ -906,7 +938,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			}
 		}
 		release(copies);
-		if (candidate + 1 == candidates) {
+		if (candidate + 1 == candidates && reuse == nullptr) {
 			release_refs();
 		}
 		if (have_prev_maps && maps == prev_maps) {
@@ -940,7 +972,10 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			used_maps = kept_maps;
 		}
 		std::expected<Predicted, Error> predicted =
-			build_predicted(used_pairs, used_maps, old_data, listed, workers);
+			build_predicted(used_pairs, used_maps, old_data, listed, workers, reuse);
+		if (candidate + 1 == candidates && reuse != nullptr) {
+			release_refs();
+		}
 		if (!predicted) {
 			return std::unexpected(std::move(predicted.error()));
 		}
@@ -1042,8 +1077,16 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
-		const std::uint64_t base_held = inputs_held + (best ? best->capacity() : 0);
-		if (pending.size() == 2 && workers.count() > 1) {
+		std::size_t paired = 0;
+		unsigned w0 = 1;
+		unsigned w1 = 1;
+		if (pending.size() > 2 && options.codec == Codec::kLzma2 && options.memory_budget == 0 &&
+		    workers.count() > 1) {
+			// Each LZMA2 frame needs its own dictionary. Release at least half the bodies first,
+			// then run pairs of single-threaded encoders, keeping only the winner of each round.
+			paired = (pending.size() / 4) * 2;
+		} else if (pending.size() == 2 && workers.count() > 1) {
+			const std::uint64_t base_held = inputs_held + (best ? best->capacity() : 0);
 			const EncodeOptions probe{.level = options.level,
 						  .window_log = options.window_log,
 						  .codec = options.codec,
@@ -1058,8 +1101,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			// job count is not a multiple of its share with a last round of few jobs. When a quarter more workers
 			// than threads would run every job of both bodies at once, that costs less than the idle last round.
 			const unsigned total_t = workers.count();
-			unsigned w0 = j0;
-			unsigned w1 = j1;
+			w0 = j0;
+			w1 = j1;
 			if (w0 + w1 > total_t + (total_t / 4)) {
 				w0 = std::clamp<unsigned>(
 					static_cast<unsigned>((std::uint64_t{total_t} * j0) / (j0 + j1)), 1U,
@@ -1070,12 +1113,12 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 				base_held + prepared_capacity(pending[0].prepared) + pending[0].map_bytes.capacity() +
 				prepared_capacity(pending[1].prepared) + pending[1].map_bytes.capacity() +
 				ZSTD_compressBound(body0) + ZSTD_compressBound(body1);
-			bool parallel = true;
+			paired = 2;
 			if (options.memory_budget != 0) {
 				while (both_held + zstd_memory(body0, probe, w0) + zstd_memory(body1, probe, w1) >
 				       options.memory_budget) {
 					if (w0 == 1 && w1 == 1) {
-						parallel = false;
+						paired = 0;
 						break;
 					}
 					if (w0 >= w1 && w0 > 1) {
@@ -1085,39 +1128,15 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 					}
 				}
 			}
-			if (parallel) {
-				const std::array<unsigned, 2> slot_workers = {w0, w1};
-				std::array<std::expected<std::vector<std::byte>, Error>, 2> results = {
-					std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "")),
-					std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""))};
-				workers.run(2, [&](std::size_t i) {
-					const ExeEncoding exe{.group = pending[i].group,
-							      .map = pending[i].map_bytes,
-							      .old_hash = hashes.old_hash};
-					results[i] = finish_patch(std::move(pending[i].prepared), old_data.size(),
-								  new_data.size(), hashes,
-								  {.level = options.level,
-								   .window_log = options.window_log,
-								   .codec = options.codec,
-								   .threads = slot_workers[i],
-								   .memory_budget = 0,
-								   .held = 0,
-								   .chunk_size = chunk_size,
-								   .group_content = layout.group_content},
-								  &exe);
-				});
-				for (std::size_t i = 0; i < 2; ++i) {
-					if (!results[i]) {
-						return results[i];
-					}
-					if (!best || results[i]->size() < best->size()) {
-						best = std::move(*results[i]);
-					}
-				}
-				pending.clear();
+			// Below a single zstd job, extra workers can code independent sections
+			// without changing the number of jobs in any frame.
+			if (options.memory_budget == 0 && std::max(body0, body1) <= (1U << 20)) {
+				w0 = total_t / 2;
+				w1 = total_t - w0;
 			}
 		}
-		for (std::size_t i = 0; i < pending.size(); ++i) {
+		const auto singles = pending.size() - paired;
+		for (std::size_t i = 0; i < singles; ++i) {
 			std::uint64_t rest_held = 0;
 			for (std::size_t j = i + 1; j < pending.size(); ++j) {
 				rest_held += prepared_capacity(pending[j].prepared) + pending[j].map_bytes.capacity();
@@ -1141,6 +1160,37 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			}
 			if (!best || patch->size() < best->size()) {
 				best = std::move(*patch);
+			}
+		}
+		for (auto first = singles; first < pending.size(); first += 2) {
+			auto pair = std::span(pending).subspan(first, 2);
+			const std::array<unsigned, 2> slot_workers = {w0, w1};
+			std::array<std::expected<std::vector<std::byte>, Error>, 2> results = {
+				std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "")),
+				std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""))};
+			workers.run(2, [&](std::size_t i) {
+				const ExeEncoding exe{.group = pair[i].group,
+						      .map = pair[i].map_bytes,
+						      .old_hash = hashes.old_hash};
+				results[i] = finish_patch(std::move(pair[i].prepared), old_data.size(), new_data.size(),
+							  hashes,
+							  {.level = options.level,
+							   .window_log = options.window_log,
+							   .codec = options.codec,
+							   .threads = slot_workers[i],
+							   .memory_budget = 0,
+							   .held = 0,
+							   .chunk_size = chunk_size,
+							   .group_content = layout.group_content},
+							  &exe);
+			});
+			for (std::size_t i = 0; i < 2; ++i) {
+				if (!results[i]) {
+					return results[i];
+				}
+				if (!best || results[i]->size() < best->size()) {
+					best = std::move(*results[i]);
+				}
 			}
 		}
 	}

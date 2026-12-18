@@ -1,6 +1,8 @@
 #include "core/parallel.hpp"
 #include "engine/memory_io.hpp"
 #include "exe/elements.hpp"
+#include "exe/exe_image.hpp"
+#include "exe/exe_references.hpp"
 #include "test_data.hpp"
 
 #include <weld/weld.hpp>
@@ -17,6 +19,7 @@
 #include <iterator>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -164,6 +167,38 @@ TEST(Elements, BundlesOfEditedExecutablesRoundTripWithAPatchPerExecutable)
 	ASSERT_TRUE(weld::detail::apply_buffered(weld::detail::old_reader(old_file), weld::detail::patch_reader(source),
 						 weld::detail::writer(write), {}, {}, weld::detail::kSmallBuffers));
 	EXPECT_EQ(rebuilt, new_bundle.data);
+}
+
+// An executable after random bytes, which the general patch holds as literals.
+std::pair<Bytes, Bytes> executable_after_noise(std::size_t noise)
+{
+	std::pair<Bytes, Bytes> pair{weld_test::random_bytes(noise, 21), weld_test::random_bytes(noise, 22)};
+	const Bytes old_file = read_case("pe-base.exe");
+	const Bytes new_file = read_case("pe-edited.exe");
+	pair.first.insert(pair.first.end(), old_file.begin(), old_file.end());
+	pair.second.insert(pair.second.end(), new_file.begin(), new_file.end());
+	return pair;
+}
+
+TEST(Elements, ExecutablesWhoseFieldsAreUnderA256thOfTheGeneralPatchAreCodedTheGeneralWay)
+{
+	const Bytes old_file = read_case("pe-base.exe");
+	const auto image = weld::detail::parse_image(old_file);
+	ASSERT_TRUE(image.has_value());
+	std::uint64_t field_bytes = 0;
+	for (const weld::detail::Reference &ref : weld::detail::find_references(*image, old_file)) {
+		field_bytes += ref.width;
+	}
+	ASSERT_GT(field_bytes, 0U);
+	for (const auto &[noise, aware] :
+	     {std::pair<std::size_t, bool>{1000, true}, {(field_bytes * 256) + 4096, false}}) {
+		const auto [old_data, new_data] = executable_after_noise(noise);
+		const std::expected<std::vector<std::byte>, weld::Error> patch =
+			weld::diff(old_data, new_data, {.threads = 2});
+		ASSERT_TRUE(patch.has_value()) << noise;
+		EXPECT_EQ(weld::inspect(*patch)->executable_aware, aware) << noise;
+		EXPECT_EQ(weld::apply(old_data, *patch), new_data) << noise;
+	}
 }
 
 TEST(Elements, AnOldFileWithoutTheListedExecutablesIsRefused)

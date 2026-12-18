@@ -78,7 +78,8 @@ again.
   DEX file, and the tokens, heap offsets and RVAs of .NET metadata and IL.
 - Executables inside other files, such as the members of a tar, of a zip that stores them or of any concatenation,
   are found by their headers, paired with the executable of the old file that the general patch copies the most
-  from, and coded each with an address map of its own.
+  from, and coded each with an address map of its own, unless their address fields are too few to save a 64th of the
+  patch.
 - `diff` keeps the smallest of the general and executable-aware patches, and does not try when the general patch is
   under a thousandth of the new file. `DiffOptions::executable_aware` and `weld diff --no-exe` turn it off.
   `PatchInfo` and `weld info` report old's format and instruction set, the executables, the map's blocks and the

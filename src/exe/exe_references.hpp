@@ -191,7 +191,16 @@ private:
 bool for_each_reference(const Image &image, ExeFile &file, std::span<std::byte> taken, TableBudget &budget,
 			const ReferenceSink &found, Workers *workers = nullptr);
 
+// State needed to predict other maps without scanning the same image again.
+// Only base relocations consult the occupancy bitmap after discovery.
+struct ReferenceState {
+	TableBudget budget;
+	std::vector<std::byte> taken;
+	bool complete = false;
+};
+
 // The references of an image in location order.
-std::vector<Reference> find_references(const Image &image, std::span<const std::byte> file, Workers *workers = nullptr);
+std::vector<Reference> find_references(const Image &image, std::span<const std::byte> file, Workers *workers = nullptr,
+				       ReferenceState *state = nullptr);
 
 } // namespace weld::detail
