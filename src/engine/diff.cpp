@@ -645,6 +645,125 @@ std::vector<Pairing> pair_elements(std::span<const std::byte> old_data, std::spa
 	return pairs;
 }
 
+// Stretches of a file laid end to end, for a search that sees nothing else of it.
+class Stretches {
+public:
+	explicit Stretches(std::span<const std::byte> file) : file_(file) {}
+
+	// Stretches come in order and do not overlap.
+	void add(std::uint64_t begin, std::uint64_t end)
+	{
+		starts_.push_back(bytes_.size());
+		begins_.push_back(begin);
+		const auto part = file_.subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin));
+		bytes_.insert(bytes_.end(), part.begin(), part.end());
+	}
+	std::span<const std::byte> bytes() const noexcept { return bytes_; }
+	// Where a byte lies in the file, and how many of the bytes from it on lie in the same stretch.
+	std::pair<std::uint64_t, std::uint64_t> place(std::uint64_t at) const noexcept
+	{
+		const auto i = static_cast<std::size_t>(std::ranges::upper_bound(starts_, at) - starts_.begin()) - 1;
+		const std::uint64_t end = i + 1 < starts_.size() ? starts_[i + 1] : bytes_.size();
+		return {begins_[i] + (at - starts_[i]), end - at};
+	}
+
+private:
+	std::span<const std::byte> file_;
+	std::vector<std::byte> bytes_;
+	std::vector<std::uint64_t> starts_;
+	std::vector<std::uint64_t> begins_;
+};
+
+// Sorts ranges and joins those that touch.
+void join(std::vector<std::pair<std::uint64_t, std::uint64_t>> &ranges)
+{
+	std::ranges::sort(ranges);
+	std::size_t kept = 0;
+	for (const auto range : ranges) {
+		if (kept != 0 && range.first <= ranges[kept - 1].second) {
+			ranges[kept - 1].second = std::max(ranges[kept - 1].second, range.second);
+		} else {
+			ranges[kept++] = range;
+		}
+	}
+	ranges.resize(kept);
+}
+
+// The copies again with old as predicted, which differs from old only inside the pairs' executables. The search covers
+// just those of new and whatever else reads old's, in old's and wherever else the copies already read for them. The
+// rest of new keeps its copies.
+std::vector<Copy> search_pairs(std::span<const Pairing> pairs, std::span<const std::byte> old_prime,
+			       std::span<const std::byte> new_data, std::span<const Copy> copies, Workers &workers,
+			       const DiffOptions &options, std::uint64_t held, bool bounded)
+{
+	const auto around = [](std::uint64_t begin, std::uint64_t end, std::uint64_t size) {
+		// Copies end where bytes differ, and a longer one may go on past that.
+		constexpr std::uint64_t kAround = 1024;
+		return std::pair(begin - std::min(kAround, begin), std::min(size, end + kAround));
+	};
+	std::vector<std::pair<std::uint64_t, std::uint64_t>> new_ranges;
+	std::vector<std::pair<std::uint64_t, std::uint64_t>> old_ranges;
+	for (const Pairing &pair : pairs) {
+		new_ranges.emplace_back(pair.new_offset, pair.new_offset + pair.new_length);
+		old_ranges.emplace_back(pair.old_offset, pair.old_offset + pair.old_length);
+	}
+	join(old_ranges);
+	for (const Copy &copy : copies) {
+		const auto range = std::ranges::upper_bound(old_ranges, copy.old_pos, {},
+							    &std::pair<std::uint64_t, std::uint64_t>::second);
+		if (range != old_ranges.end() && range->first < copy.old_pos + copy.length) {
+			new_ranges.push_back(around(copy.new_pos, copy.new_pos + copy.length, new_data.size()));
+		}
+	}
+	join(new_ranges);
+	std::vector<Copy> out;
+	auto range = new_ranges.begin();
+	for (const Copy &copy : copies) {
+		const std::uint64_t end = copy.new_pos + copy.length;
+		while (range != new_ranges.end() && range->second <= copy.new_pos) {
+			++range;
+		}
+		std::uint64_t at = copy.new_pos;
+		const auto old_at = [&](std::uint64_t pos) {
+			return copy.old_pos + (pos - copy.new_pos);
+		};
+		for (auto next = range; at < end; ++next) {
+			const std::uint64_t begin = next == new_ranges.end() ? end : std::clamp(next->first, at, end);
+			if (begin > at) {
+				out.push_back({.new_pos = at, .old_pos = old_at(at), .length = begin - at});
+			}
+			at = next == new_ranges.end() ? end : std::clamp(next->second, begin, end);
+			if (at > begin) {
+				old_ranges.push_back(around(old_at(begin), old_at(at), old_prime.size()));
+			}
+		}
+	}
+	join(old_ranges);
+	Stretches olds(old_prime);
+	Stretches news(new_data);
+	for (const auto &[begin, end] : old_ranges) {
+		olds.add(begin, end);
+	}
+	for (const auto &[begin, end] : new_ranges) {
+		news.add(begin, end);
+	}
+	for (Copy copy :
+	     find_copies(olds.bytes(), news.bytes(), workers, options, 1U, held, LiteralPricing::kIndex, bounded)) {
+		while (copy.length != 0) {
+			const auto [new_pos, new_left] = news.place(copy.new_pos);
+			const auto [old_pos, old_left] = olds.place(copy.old_pos);
+			const std::uint64_t length = std::min({copy.length, new_left, old_left});
+			out.push_back({.new_pos = new_pos, .old_pos = old_pos, .length = length});
+			copy.new_pos += length;
+			copy.old_pos += length;
+			copy.length -= length;
+		}
+	}
+	std::ranges::sort(out, {}, &Copy::new_pos);
+	link_collinear(out, old_prime, new_data);
+	return out;
+}
+
 std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const std::byte> old_data,
 							      std::span<const std::byte> new_data,
 							      std::span<const Block> map, const DiffOptions &options,
@@ -963,7 +1082,9 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 				}
 			}
 		}
-		release(copies);
+		if (!listed) {
+			release(copies);
+		}
 		if (candidate + 1 == candidates && reuse == nullptr) {
 			release_refs();
 		}
@@ -1019,10 +1140,13 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		}
 		const std::uint64_t retained =
 			(best ? best->capacity() : 0) + refs_held + prepared_capacity(c0_prep) + pending_held;
-		copies = find_copies(predicted->old_prime_span(), new_data, workers, options,
-				     defer_workers ? requested_workers : 1U,
-				     inputs_held + predicted->old_prime_size + retained,
-				     same_format ? LiteralPricing::kPlain : LiteralPricing::kIndex, layout.bounded);
+		copies = listed ? search_pairs(used_pairs, predicted->old_prime_span(), new_data, copies, workers,
+					       options, inputs_held + predicted->old_prime_size + retained,
+					       layout.bounded)
+				: find_copies(predicted->old_prime_span(), new_data, workers, options,
+					      defer_workers ? requested_workers : 1U,
+					      inputs_held + predicted->old_prime_size + retained,
+					      LiteralPricing::kPlain, layout.bounded);
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
