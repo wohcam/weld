@@ -31,7 +31,7 @@
 namespace weld::detail {
 namespace {
 
-constexpr std::uint32_t kMaxWorkers = 8;
+constexpr std::uint32_t kMaxWorkers = 16;
 constexpr std::size_t kParallelSize = 65536;
 constexpr std::size_t kMinBatch = 16384;
 constexpr std::size_t kAlphabet = 256;
