@@ -36,7 +36,9 @@ copies most from, and gives each pair an address map of its own, so a bundle cos
 alone. It leaves them to the general coding when their address fields could not save a 64th of the patch, as for the
 few executables of a disk image whose patch is mostly new compressed data.
 
-`diff` keeps the smaller of the two patches, and does not try when the general patch is under 0.1% of the new file.
+`diff` keeps the smaller of the two patches, telling large ones apart by their size before compression, and does not try
+when the general patch is under 0.1% of the new file. Where executables are at least half of a file of 16 MiB or more,
+it makes no general patch: a quick search, as the fast profile's, finds copies enough for the first address map.
 Patches of other files are the same either way. `DiffOptions::executable_aware = false` and `weld diff --no-exe` select
 the general coding only. The max profile goes on coding executables against old as predicted until the prediction
 settles, for a smaller patch in more time.
@@ -51,7 +53,6 @@ On the 14 executable pairs of the release corpus, the median default patch was 0
 patch. For the 11 pairs that selected executable coding, `weld apply`, process start included, took a median 1.40
 times as long as with the general patch on a 20-thread Windows laptop (worst pair 1.73) and 1.25 times in a Linux
 container on the same laptop (worst pair 1.75); apply first finds old's reference fields on up to 32 threads.
-Generating both codings takes a median 1.7 to 1.9 times as long as the general diff alone (1.2 to 2.5 times per pair).
 An executable-aware patch's apply also needs more memory: see [Memory](memory.md).
 
 These figures were measured with [weld-benchmark](https://github.com/wohcam/weld-benchmark) during development, on

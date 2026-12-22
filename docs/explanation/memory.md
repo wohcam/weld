@@ -48,8 +48,9 @@ workers, down to one each, to stay within the budget; the patch is the same. The
 below what one thread and one worker need, and where the estimates fall short, `diff` uses more.
 
 `diff_file` with a budget maps the two files without reading them ahead and drops their pages from memory as each pass
-reads them, so they count for little. When the two files are larger together than the budget, it also cuts the new file
-into chunks of a 256th of the budget (2 MiB at least), leaves to the literals what a suffix search that would not fit
-would have searched, does without those filters when they would not fit, codes compressed streams as they are, and codes
-executables the general way when a copy of the old file would not fit; the patch then depends on the budget. Two structured 2 GiB files diff within 72 MiB at
-`--memory 512`. The uncompressed and compressed patch are still held whole.
+reads them, so they count for little. When the two files are larger together than the budget, it also cuts the new
+file into chunks of a 256th of the budget (2 MiB at least), leaves to the literals what a suffix search that would not
+fit would have searched, does without those filters when they would not fit, codes compressed streams as they are, and
+codes executables the general way when a copy of the old file would not fit; the patch then depends on the budget. Two
+structured 2 GiB files diff within 72 MiB at `--memory 512`. The uncompressed and compressed patch are still held
+whole.

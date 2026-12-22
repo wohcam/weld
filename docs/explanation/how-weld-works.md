@@ -32,7 +32,8 @@ The balanced profile, the default:
 
 1. sets aside the runs of 1 KiB or more that both files share, and of each run of 4 MiB or more of equal 1 KiB blocks
    in the old file, such as zeroed free space in a disk image, all but its first and last block, and the old file's
-   random-looking bytes that the new file holds no string of, such as another version's compressed members;
+   random-looking bytes that the new file holds no string of, such as another version's compressed members, and what
+   the rest of the old file repeats when that is a quarter of it or more;
 2. builds a suffix array of what is left of the old file, by induced sorting on every core;
 3. searches what is left of the new file with a cover search that tries the continuation of the last copy first and,
    outside executables, prices literals by what zstd can match among them;
@@ -46,7 +47,7 @@ does not depend on the thread count, the system or the compiler.
 Two kinds of files get more than that:
 
 - [executables](executables.md) are also coded against the old file with its addresses moved as the new file's moved,
-  and `diff` keeps whichever patch is smaller;
+  and `diff` keeps whichever patch is smaller, or makes only that one where they are most of a large file;
 - [compressed archives](compressed-archives.md) have their changed compressed members coded inflated, where a quick
   look at those members says that this makes the patch smaller.
 
