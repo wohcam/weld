@@ -519,8 +519,10 @@ bool InflatedOld::read(std::uint64_t offset, std::span<std::byte> buffer) const 
 struct Contractor::Entry {
 	// A stream of the plan, or bytes between streams when none.
 	std::optional<std::size_t> stream;
-	std::vector<std::byte> window;
+	std::unique_ptr<std::byte[]> window;
 	std::unique_ptr<deflate::Rebuild> rebuild;
+	// The first piece not handed over yet.
+	std::size_t next = 0;
 	// Pieces not run yet, and whether all ran and the window and the recipe are gone, under mutex.
 	std::size_t left = 0;
 	bool rebuilt = false;
@@ -644,7 +646,7 @@ void Contractor::rebuilt(Entry &entry) noexcept
 {
 	Pending &p = *pending_;
 	entry.rebuild->release_recipe();
-	std::vector<std::byte>{}.swap(entry.window);
+	entry.window.reset();
 	{
 		const std::scoped_lock lock(p.mutex);
 		entry.rebuilt = true;
@@ -675,23 +677,18 @@ bool Contractor::write(std::span<const std::byte> data) noexcept
 		for (;;) {
 			if (stream_ < starts_.size() && taken_ >= starts_[stream_]) {
 				const NewStream &s = plan_.news[stream_];
-				if (!p.open) {
-					if (!room(pending_size(s))) {
-						return false;
-					}
-					Entry &entry = p.entries.emplace_back();
-					entry.stream = stream_;
-					entry.window.resize(static_cast<std::size_t>(s.plain + deflate::kPadding));
-					p.open = true;
+				if (!p.open && !open(stream_)) {
+					return false;
 				}
 				const auto count = static_cast<std::size_t>(
 					std::min<std::uint64_t>(data.size(), s.plain - in_stream_));
 				if (count != 0) {
-					std::memcpy(p.entries.back().window.data() + in_stream_, data.data(), count);
+					std::memcpy(p.entries.back().window.get() + in_stream_, data.data(), count);
 				}
 				in_stream_ += count;
 				taken_ += count;
 				data = data.subspan(count);
+				offer();
 				if (in_stream_ < s.plain) {
 					return true;
 				}
@@ -720,32 +717,61 @@ bool Contractor::write(std::span<const std::byte> data) noexcept
 	}
 }
 
-bool Contractor::submit()
+bool Contractor::open(std::size_t stream)
 {
 	Pending &p = *pending_;
-	Entry &entry = p.entries.back();
-	const NewStream &s = plan_.news[*entry.stream];
+	const NewStream &s = plan_.news[stream];
+	if (!room(pending_size(s))) {
+		return false;
+	}
+	Entry &entry = p.entries.emplace_back();
+	entry.stream = stream;
+	const auto size = static_cast<std::size_t>(s.plain);
+	entry.window = std::make_unique_for_overwrite<std::byte[]>(size + deflate::kPadding);
+	std::memset(entry.window.get() + size, 0, deflate::kPadding);
+	p.open = true;
 	entry.rebuild = std::make_unique<deflate::Rebuild>(
-		entry.window, recipes_.subspan(static_cast<std::size_t>(recipe_at_[*entry.stream]),
-					       static_cast<std::size_t>(s.recipe)));
+		std::span<const std::byte>(entry.window.get(), size + deflate::kPadding),
+		recipes_.subspan(static_cast<std::size_t>(recipe_at_[stream]), static_cast<std::size_t>(s.recipe)));
 	if (!entry.rebuild->valid()) {
 		return entry.rebuild->reserved()
 			       ? fail(ErrorCode::kUnsupported, "a recipe names an unknown baseline")
 			       : fail(ErrorCode::kInvalidPatch, "a recipe does not rebuild its stream of the new file");
 	}
 	p.budget += s.compressed;
-	const std::size_t pieces = entry.rebuild->pieces();
-	if (p.rebuilders.joinable()) {
-		{
-			const std::scoped_lock lock(p.mutex);
-			entry.left = pieces;
-			for (std::size_t piece = 0; piece < pieces; ++piece) {
-				p.queue.emplace_back(&entry, piece);
-			}
+	entry.left = entry.rebuild->pieces();
+	return true;
+}
+
+void Contractor::offer()
+{
+	Pending &p = *pending_;
+	Entry &entry = p.entries.back();
+	if (!p.rebuilders.joinable()) {
+		return;
+	}
+	std::size_t end = entry.next;
+	while (end < entry.rebuild->pieces() && entry.rebuild->needs(end) <= in_stream_) {
+		++end;
+	}
+	if (end == entry.next) {
+		return;
+	}
+	{
+		const std::scoped_lock lock(p.mutex);
+		for (; entry.next < end; ++entry.next) {
+			p.queue.emplace_back(&entry, entry.next);
 		}
-		p.work.notify_all();
-	} else {
-		for (std::size_t piece = 0; piece < pieces && !stop_.stop_requested(); ++piece) {
+	}
+	p.work.notify_all();
+}
+
+bool Contractor::submit()
+{
+	Pending &p = *pending_;
+	if (!p.rebuilders.joinable()) {
+		Entry &entry = p.entries.back();
+		for (std::size_t piece = 0; piece < entry.rebuild->pieces() && !stop_.stop_requested(); ++piece) {
 			entry.rebuild->run(piece, &p.budget);
 		}
 		rebuilt(entry);
@@ -826,7 +852,7 @@ bool Contractor::drain(bool wait)
 			p.head = (p.head + entry.size) % p.limit;
 			p.used -= entry.size;
 		} else {
-			if (entry.rebuild == nullptr) {
+			if (p.open && &entry == &p.entries.back()) {
 				return true;
 			}
 			{

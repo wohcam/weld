@@ -100,7 +100,8 @@ RecipeKind check_recipe(std::span<const std::byte> recipe, std::uint64_t plain_s
 // at a slow level marks where rebuilding can start afresh.
 class Rebuild {
 public:
-	// window is the plaintext followed by kPadding zero bytes; it must outlive the rebuild.
+	// window is the plaintext followed by kPadding zero bytes; it must outlive the rebuild. The plaintext may still be
+	// missing.
 	Rebuild(std::span<const std::byte> window, std::span<const std::byte> recipe);
 	Rebuild(const Rebuild &) = delete;
 	Rebuild &operator=(const Rebuild &) = delete;
@@ -113,6 +114,9 @@ public:
 	// Whether the recipe's first byte is from 10 to 255: a baseline that later readers may define.
 	bool reserved() const noexcept;
 	std::size_t pieces() const noexcept;
+	// How much of the plaintext, from its start, must be there before piece i runs. Never less than for the piece
+	// before it.
+	std::size_t needs(std::size_t i) const noexcept;
 	// Rebuilds piece i of a valid rebuild. Distinct pieces may run at once. With a budget, the piece takes the bytes it
 	// writes from it, kOutputChunk at a time, gives back what it did not use, and fails when the budget runs out.
 	void run(std::size_t i, std::atomic<std::uint64_t> *budget = nullptr);

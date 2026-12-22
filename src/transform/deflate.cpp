@@ -471,6 +471,7 @@ struct Recording {
 	}
 	static bool reached() noexcept { return false; }
 	bool ended() const noexcept { return token == end; }
+	static bool missed(const Checkpoint & /*point*/) noexcept { return false; }
 };
 
 template<class Value>
@@ -543,6 +544,11 @@ struct Replay {
 	}
 	bool reached() const noexcept { return matched; }
 	static bool ended() noexcept { return false; }
+	// A piece that missed the state it should end in must not look at plaintext that may not be there yet.
+	bool missed(const Checkpoint &point) const noexcept
+	{
+		return stop != nullptr && point.position > stop->position;
+	}
 };
 
 template<class Operation> class Predictor {
@@ -748,6 +754,9 @@ private:
 			}
 			if (operation_.ended()) {
 				return true;
+			}
+			if (operation_.missed(point_)) {
+				return false;
 			}
 			if (!ready()) {
 				break;
@@ -1102,6 +1111,20 @@ bool Rebuild::reserved() const noexcept
 std::size_t Rebuild::pieces() const noexcept
 {
 	return state_ ? state_->pieces.size() : 0;
+}
+
+std::size_t Rebuild::needs(std::size_t i) const noexcept
+{
+	const std::size_t size = state_->window.size() - kPadding;
+	const auto &points = state_->plan.checkpoints;
+	if (i == points.size()) {
+		return size;
+	}
+	// The last position searched is the checkpoint's. Its match may be of any length, and the dictionary sorts all the
+	// strings that start in its kWindow bytes.
+	const std::size_t position = points[i].position;
+	const std::size_t sorted = ((position / kWindow) + 1) * kWindow;
+	return std::min(size, std::max(position + kMaxMatch, sorted) + kMinMatch);
 }
 
 void Rebuild::run(std::size_t i, std::atomic<std::uint64_t> *budget)

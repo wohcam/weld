@@ -185,6 +185,39 @@ TEST(Deflate, ConsecutiveCorrectionsPreserveTheDynamicHeader)
 	EXPECT_EQ(deflate::rebuild(stream->plain, expected), encoded);
 }
 
+// A piece runs before the plaintext past what it needs is there.
+TEST(Deflate, PiecesNeedNoMoreThanTheyState)
+{
+	const Bytes data = sample(4'000'000, 12);
+	for (const int level : {4, 6, 9}) {
+		const Bytes compressed = zlib_deflate(data, level);
+		const std::optional<deflate::Stream> parsed = deflate::parse(compressed, std::uint64_t{1} << 32);
+		ASSERT_TRUE(parsed.has_value());
+		const std::optional<Bytes> recipe = parsed ? deflate::make_recipe(*parsed, level) : std::nullopt;
+		ASSERT_TRUE(recipe.has_value());
+		if (!parsed || !recipe) {
+			return;
+		}
+		const Bytes whole = deflate::padded(parsed->plain);
+		Bytes window = weld_test::random_bytes(whole.size(), 13);
+		std::fill(window.end() - static_cast<std::ptrdiff_t>(deflate::kPadding), window.end(), std::byte{0});
+		deflate::Rebuild rebuild(window, *recipe);
+		ASSERT_GE(rebuild.pieces(), 3U);
+		EXPECT_LT(rebuild.needs(0), data.size() / 2);
+		std::size_t there = 0;
+		for (std::size_t i = 0; i < rebuild.pieces(); ++i) {
+			ASSERT_GE(rebuild.needs(i), there);
+			std::copy(whole.begin() + static_cast<std::ptrdiff_t>(there),
+				  whole.begin() + static_cast<std::ptrdiff_t>(rebuild.needs(i)),
+				  window.begin() + static_cast<std::ptrdiff_t>(there));
+			there = rebuild.needs(i);
+			rebuild.run(i);
+		}
+		EXPECT_EQ(there, parsed->plain.size());
+		EXPECT_EQ(rebuild.join().value_or(Bytes{}), compressed) << level;
+	}
+}
+
 TEST(Deflate, LongStreamsRebuildInPiecesInAnyOrder)
 {
 	const Bytes data = sample(2'500'000, 11);

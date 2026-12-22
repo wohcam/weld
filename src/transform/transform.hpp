@@ -159,6 +159,11 @@ private:
 	bool fail(ErrorCode code, const char *detail) noexcept;
 	bool emit(std::span<const std::byte> data) noexcept;
 	bool between(std::span<const std::byte> data);
+	// Takes a stream on whose plaintext follows.
+	bool open(std::size_t stream);
+	// Hands over the pieces of the open stream whose plaintext is there.
+	void offer();
+	// Ends the open stream, all of whose plaintext is there.
 	bool submit();
 	// Lets go of a stream's window and recipe once its pieces ran.
 	void rebuilt(Entry &entry) noexcept;
