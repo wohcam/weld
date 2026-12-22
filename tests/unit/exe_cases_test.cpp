@@ -68,12 +68,12 @@ std::vector<Case> cases()
 			      {"cil-x64", ".dll"}};
 	std::vector<Case> out;
 	for (const auto &[kind, suffix] : kinds) {
-		// The ARM64 programs, the x86 PE file and the fixed-address ARM file are small enough that their general
-		// patch codes inserted functions as well, and the WebAssembly ones a function placed first, which adds 1 to
-		// every function index.
+		// The ARM and ARM64 programs and two of the x86 ones are small enough that their general patch codes
+		// inserted functions as well, and the WebAssembly ones a function placed first, which adds 1 to every
+		// function index.
 		const std::string_view k = kind;
 		const bool wasm = k.starts_with("wasm");
-		const bool small = k.starts_with("arm64") || k == "universal" || k == "x86-pe" || k == "arm-elf-exec" ||
+		const bool small = k.starts_with("arm") || k == "universal" || k == "x86-pe" || k == "x86-elf-pie" ||
 				   wasm;
 		for (const char *edit : {"shifted", "inserted", "removed", "edited", "moved", "mixed"}) {
 			const std::string_view name = edit;

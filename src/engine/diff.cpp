@@ -11,11 +11,13 @@
 #include "exe/exe_image.hpp"
 #include "exe/exe_predict.hpp"
 #include "exe/exe_references.hpp"
+#include "format/codecs.hpp"
 #include "format/encoder.hpp"
 #include "format/format.hpp"
 #include "match/blocks.hpp"
 #include "match/grams.hpp"
 #include "match/matcher.hpp"
+#include "match/quick.hpp"
 #include "match/suffix_array.hpp"
 #include "transform/deflate.hpp"
 #include "transform/transform.hpp"
@@ -39,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -54,7 +57,7 @@ namespace {
 // The search runs on blocks of this many new bytes, so its copies do not depend on the thread count.
 constexpr std::size_t kSearchBlock = std::size_t{256} << 10;
 
-// The fast search tests new for noise in stretches of this many bytes.
+// New is tested for noise in stretches of this many bytes.
 constexpr std::size_t kNoiseBlock = std::size_t{16} << 10;
 
 // Below this much old text the suffix array's threads cost more than they save.
@@ -65,8 +68,11 @@ constexpr std::size_t kParallelIndex = std::size_t{1} << 20;
 constexpr std::size_t kDeferWorkers = std::size_t{1} << 20;
 constexpr std::size_t kSerialUnmatched = std::size_t{64} << 10;
 
-// Each search thread holds two byte-pair tables of 768 KiB and the covers of its block.
-constexpr std::uint64_t kSearchThreadMemory = std::uint64_t{2} << 20;
+// The runs of an old file larger than this are found at samples first.
+constexpr std::size_t kSampleRuns = std::size_t{1} << 20;
+
+// Each search thread holds two byte-pair tables of 768 KiB, a zstd context and the covers of its block.
+constexpr std::uint64_t kSearchThreadMemory = std::uint64_t{3} << 20;
 // A suffix search on one thread at least: its thread and the prefix ranges of 64-bit suffixes.
 constexpr std::uint64_t kSearchMemory = kSearchThreadMemory + (std::uint64_t{65537} * 8);
 
@@ -108,6 +114,17 @@ std::vector<Copy> collect(std::span<std::vector<Copy>> found)
 	return copies;
 }
 
+// Text compresses to less than 28% of its size at zstd's first level, and code seldom does.
+bool compresses_as_text(std::span<const std::byte> bytes)
+{
+	std::vector<std::byte> out(ZSTD_compressBound(bytes.size()));
+	const std::size_t size = zstd_compress(out, bytes, 1);
+	if (ZSTD_isError(size) != 0) {
+		throw std::bad_alloc();
+	}
+	return size * 100 < bytes.size() * 28;
+}
+
 template<class Index>
 std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Workers &workers, const DiffOptions &options,
 				LiteralPricing pricing, bool bounded)
@@ -133,6 +150,7 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 	{
 		ranges = prefix_ranges<Index>(packed.old_view, sa, workers);
 	}
+	const std::vector<std::uint64_t> keys = suffix_keys<Index>(packed.old_view, sa, workers);
 	const std::size_t blocks = (packed.new_view.size() + kSearchBlock - 1) / kSearchBlock;
 	const auto block_at = [&](std::size_t block) {
 		const std::size_t begin = block * kSearchBlock;
@@ -153,7 +171,7 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 	for (std::size_t block = 0; block < blocks; block += kSpread) {
 		noise += static_cast<std::size_t>(noisy(block_at(block)));
 	}
-	held += (sa.size() + ranges.size()) * sizeof(Index);
+	held += ((sa.size() + ranges.size()) * sizeof(Index)) + (keys.size() * sizeof(std::uint64_t));
 	const std::uint64_t filter = Grams::memory(packed.old_view.size());
 	if (noise * kSpread * 8 > blocks &&
 	    (!bounded || options.memory_budget == 0 || held + filter <= options.memory_budget)) {
@@ -161,6 +179,17 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 		grams->add(packed.old_view, workers);
 		held += filter;
 	}
+	const auto seams_at = [&](std::uint64_t begin, std::uint64_t size) {
+		auto seam = std::ranges::upper_bound(packed.seams, begin, {}, &Seam::new_pos);
+		const Seam before = seam == packed.seams.begin() ? Seam{} : *std::prev(seam);
+		std::vector<Seam> seams{{.new_pos = 0,
+					 .old_pos = std::min<std::uint64_t>(before.old_pos + (begin - before.new_pos),
+									    packed.old_view.size())}};
+		for (; seam != packed.seams.end() && seam->new_pos < begin + size; ++seam) {
+			seams.push_back({.new_pos = seam->new_pos - begin, .old_pos = seam->old_pos});
+		}
+		return seams;
+	};
 	std::vector<std::vector<Copy>> found(blocks);
 	{
 		std::atomic<std::size_t> next{0};
@@ -172,9 +201,15 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 				    for (std::size_t block = next++; block < blocks && !options.stop.stop_requested();
 					 block = next++) {
 					    const auto part = block_at(block);
-					    found[block] = match<Index>(packed.old_view, sa, ranges, part, &scratch,
-									pricing,
-									grams && noisy(part) ? &*grams : nullptr);
+					    const std::vector<Seam> seams = seams_at(block * kSearchBlock, part.size());
+					    found[block] =
+						    match<Index>(packed.old_view, sa, ranges, part, &scratch,
+								 {.pricing = pricing,
+								  .text = pricing == LiteralPricing::kIndex &&
+									  compresses_as_text(part),
+								  .old_grams = grams && noisy(part) ? &*grams : nullptr,
+								  .seams = seams,
+								  .keys = keys});
 					    for (Copy &copy : found[block]) {
 						    copy.new_pos += block * kSearchBlock;
 					    }
@@ -190,10 +225,18 @@ std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<con
 			      Release release = nullptr)
 {
 	report(options.progress, Phase::kSearch, 0, new_data.size());
-	std::vector<Copy> blocks;
-	{
-		blocks = match_blocks(old_data, new_data, workers, release);
+	SampledRuns runs{.copies = {}, .complete = false};
+	// In small files, runs found where old goes on are no better than those that lie where a block of old does.
+	if (!bounded && old_data.size() > kSampleRuns) {
+		runs = quick_runs(old_data, new_data, kBlockSize, workers);
+		if (release != nullptr) {
+			release(old_data);
+			release(new_data);
+		}
 	}
+	std::vector<Copy> blocks = runs.complete ? std::move(runs.copies)
+						 : match_blocks(old_data, new_data, workers, release, runs.copies);
+	link_collinear(blocks, old_data, new_data);
 	if (options.stop.stop_requested()) {
 		return {};
 	}
@@ -201,10 +244,18 @@ std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<con
 	{
 		std::uint64_t most = std::numeric_limits<std::uint64_t>::max();
 		if (bounded && options.memory_budget != 0) {
-			const std::uint64_t held = base_held + (blocks.capacity() * sizeof(Copy)) + kSearchMemory;
+			const std::uint64_t held =
+				base_held + (blocks.capacity() * (sizeof(Copy) + (2 * sizeof(Seam)))) + kSearchMemory;
 			most = options.memory_budget > held ? options.memory_budget - held : 0;
 		}
-		packed = pack(old_data, new_data, blocks, workers, most);
+		// Between executables the ends of the runs save nothing on average.
+		CopyEnds ends;
+		if (!bounded && pricing == LiteralPricing::kIndex) {
+			ends = options.profile == Profile::kMax && options.memory_budget == 0
+				       ? CopyEnds{.most = std::uint64_t{16} << 10, .room = std::uint64_t{512} << 20}
+				       : CopyEnds{.most = 1024, .room = std::uint64_t{128} << 10};
+		}
+		packed = pack(old_data, new_data, blocks, workers, most, ends);
 	}
 	const std::uint64_t held = base_held + (packed.old_bytes ? packed.old_view.size() : 0) +
 				   (packed.new_bytes ? packed.new_view.size() : 0);
@@ -310,81 +361,6 @@ DiffOptions resolved(const DiffOptions &options)
 		}
 	}
 	return out;
-}
-
-// A stretch of new whose bytes look random and that the index finds nowhere in old at a few places is left to the
-// literals unsearched: noise costs the search a probe every few bytes and yields nothing.
-template<class Index>
-bool is_noise(std::span<const std::byte> old_data, const HashIndex<Index> &index,
-	      std::span<const std::byte> part) noexcept
-{
-	constexpr std::size_t kSample = 1024;
-	constexpr std::size_t kSpots = 4;
-	constexpr std::size_t kProbes = 16;
-	constexpr std::size_t kKey = HashIndex<Index>::kKey;
-	if (part.size() < kSample || !looks_random(part.first(kSample))) {
-		return false;
-	}
-	for (std::size_t spot = 0; spot < kSpots; ++spot) {
-		const std::size_t begin = spot * (part.size() / kSpots);
-		for (std::size_t at = begin; at < begin + kProbes && at + kKey <= part.size(); ++at) {
-			const Index found = index.find(&part[at]);
-			if (found != HashIndex<Index>::kNone && std::memcmp(&old_data[found], &part[at], kKey) == 0) {
-				return false;
-			}
-		}
-	}
-	return true;
-}
-
-template<class Index>
-std::vector<Copy> search_hashed(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-				Workers &workers, const DiffOptions &options)
-{
-	report(options.progress, Phase::kSearch, 0, new_data.size());
-	std::optional<HashIndex<Index>> index;
-	{
-		index.emplace(old_data, workers);
-	}
-	const std::size_t blocks = (new_data.size() + kSearchBlock - 1) / kSearchBlock;
-	std::vector<std::vector<Copy>> found(blocks);
-	{
-		std::atomic<std::size_t> next{0};
-		workers.run(std::min<std::size_t>(blocks, workers.count()), [&](std::size_t) {
-			for (std::size_t block = next++; block < blocks && !options.stop.stop_requested();
-			     block = next++) {
-				const std::size_t end = std::min(new_data.size(), (block + 1) * kSearchBlock);
-				const auto noise = [&](std::size_t at) {
-					return is_noise(old_data, *index,
-							new_data.subspan(at, std::min(kNoiseBlock, end - at)));
-				};
-				for (std::size_t at = block * kSearchBlock; at < end;) {
-					std::size_t stop = at;
-					while (stop < end && !noise(stop)) {
-						stop = std::min(end, stop + kNoiseBlock);
-					}
-					if (stop > at) {
-						std::vector<Copy> part =
-							match<Index>(old_data, *index, new_data.subspan(at, stop - at));
-						for (Copy &copy : part) {
-							copy.new_pos += at;
-						}
-						if (found[block].empty()) {
-							found[block] = std::move(part);
-						} else {
-							found[block].insert(found[block].end(), part.begin(),
-									    part.end());
-						}
-					}
-					at = std::min(end, stop + kNoiseBlock);
-				}
-			}
-		});
-	}
-	std::vector<Copy> copies = collect(found);
-	link_collinear(copies, old_data, new_data);
-	report(options.progress, Phase::kSearch, new_data.size(), new_data.size());
-	return copies;
 }
 
 // Whether a chunk's sections rebuild target, compared a stretch at a time so that nothing leaves the cache.
@@ -807,17 +783,10 @@ std::uint64_t total_length(std::span<const Element> elements) noexcept
 // finds them.
 std::vector<Copy> scout_copies(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 			       std::span<const Element> olds, std::span<const Element> news, Workers &workers,
-			       const DiffOptions &options)
+			       const std::stop_token &stop)
 {
-	DiffOptions quiet = options;
-	quiet.progress = {};
-	const auto search = [&](std::span<const std::byte> from, std::span<const std::byte> to) {
-		return from.size() < std::numeric_limits<std::uint32_t>::max()
-			       ? search_hashed<std::uint32_t>(from, to, workers, quiet)
-			       : search_hashed<std::uint64_t>(from, to, workers, quiet);
-	};
 	if (news.empty()) {
-		return search(old_data, new_data);
+		return quick_copies(old_data, new_data, workers, stop);
 	}
 	Stretches in_old(old_data);
 	Stretches in_new(new_data);
@@ -828,7 +797,7 @@ std::vector<Copy> scout_copies(std::span<const std::byte> old_data, std::span<co
 		in_new.add(e.offset, e.offset + e.length);
 	}
 	std::vector<Copy> out;
-	place_copies(search(in_old.bytes(), in_new.bytes()), in_old, in_new, out);
+	place_copies(quick_copies(in_old.bytes(), in_new.bytes(), workers, stop), in_old, in_new, out);
 	return out;
 }
 
@@ -994,7 +963,7 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 	return patch;
 }
 
-// The fast profile's patch: copies found through a hash index of old, coded the general way.
+// The fast profile's patch: copies found at samples of both files, coded the general way.
 std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byte> old_data,
 							std::span<const std::byte> new_data, const DiffOptions &options,
 							const DiffLayout &layout)
@@ -1004,10 +973,13 @@ std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byt
 	}
 	const std::uint64_t chunk_size = layout.chunk_size != 0 ? layout.chunk_size : chunk_size_for(new_data.size());
 	const unsigned requested_workers = thread_count(options.threads);
-	Workers workers(old_data.size() <= kDeferWorkers && new_data.size() <= kDeferWorkers ? 1U : requested_workers);
-	std::vector<Copy> copies = old_data.size() < std::numeric_limits<std::uint32_t>::max()
-					   ? search_hashed<std::uint32_t>(old_data, new_data, workers, options)
-					   : search_hashed<std::uint64_t>(old_data, new_data, workers, options);
+	// A thread takes about as long to start as it takes to diff this much.
+	constexpr std::uint64_t kPerWorker = std::uint64_t{256} << 10U;
+	Workers workers(static_cast<unsigned>(std::clamp<std::uint64_t>(
+		(std::uint64_t{old_data.size()} + new_data.size()) / kPerWorker, 1, requested_workers)));
+	report(options.progress, Phase::kSearch, 0, new_data.size());
+	std::vector<Copy> copies = quick_copies(old_data, new_data, workers, options.stop);
+	report(options.progress, Phase::kSearch, new_data.size(), new_data.size());
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
@@ -1026,8 +998,7 @@ std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byt
 			      .memory_budget = options.memory_budget,
 			      .held = layout.inputs_held.value_or(old_data.size() + new_data.size()),
 			      .chunk_size = chunk_size,
-			      .group_content = layout.group_content,
-			      .raw_noise = true},
+			      .group_content = layout.group_content},
 			     nullptr, &workers);
 	if (!patch) {
 		return patch;
@@ -1114,13 +1085,13 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	bool scouted = false;
 	if (options.executable_aware && !layout.bounded && std::min(old_data.size(), new_data.size()) >= kScoutFrom) {
 		if (same_format) {
-			copies = scout_copies(old_data, new_data, {}, {}, workers, options);
+			copies = scout_copies(old_data, new_data, {}, {}, workers, options.stop);
 			scouted = prepared_size(prepare_patch(old_data, new_data, copies, chunk_size, &workers)) >=
 				  new_data.size() / kFastCompressRawRatio;
 		} else {
 			find_executables();
 			if (!news.empty() && total_length(news) >= new_data.size() / 2) {
-				copies = scout_copies(old_data, new_data, olds, news, workers, options);
+				copies = scout_copies(old_data, new_data, olds, news, workers, options.stop);
 				pairs = pair_elements(old_data, new_data, olds, news, copies);
 				scouted = !pairs.empty();
 			}
@@ -1341,7 +1312,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			break;
 		}
 		if (candidate < 0) {
-			copies = scout_copies(predicted->old_prime_span(), new_data, olds, news, workers, options);
+			copies = scout_copies(predicted->old_prime_span(), new_data, olds, news, workers, options.stop);
 			continue;
 		}
 		if (options.stop.stop_requested()) {
@@ -1551,13 +1522,9 @@ struct PieceCosts {
 PieceCosts piece_costs(std::span<const std::byte> old_data, const Pieces &news, Workers &workers,
 		       const DiffOptions &options)
 {
-	DiffOptions quiet = options;
-	quiet.progress = {};
 	PieceCosts out;
 	if (!old_data.empty()) {
-		out.copies = std::max(old_data.size(), news.bytes.size) < std::numeric_limits<std::uint32_t>::max()
-				     ? search_hashed<std::uint32_t>(old_data, news.bytes.span(), workers, quiet)
-				     : search_hashed<std::uint64_t>(old_data, news.bytes.span(), workers, quiet);
+		out.copies = quick_copies(old_data, news.bytes.span(), workers, options.stop);
 	}
 	std::vector<std::uint64_t> lengths(news.ends.size());
 	for (std::size_t i = 0; i < lengths.size(); ++i) {
@@ -1727,10 +1694,10 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 		return std::nullopt;
 	}
 	// The suffix search finds far more in plaintext than the fast one, and nothing in compressed bytes, so a stream is
-	// left as it is only when it looks twice as large inflated, or holds its bytes uncompressed. Its recipe is
+	// left as it is only when it looks 2.5 times as large inflated, or holds its bytes uncompressed. Its recipe is
 	// compressed too.
 	const auto pays = [&](std::size_t i, std::uint64_t recipe) {
-		return news[i].plain > news[i].size && (plain.sizes[i] + recipe) / 2 < packed.sizes[i];
+		return news[i].plain > news[i].size && (plain.sizes[i] + recipe) * 2 / 5 < packed.sizes[i];
 	};
 	std::vector<std::size_t> picked;
 	std::vector<std::uint64_t> picked_sizes;
@@ -1885,7 +1852,7 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 {
 	try {
 		const DiffOptions chosen = resolved(options);
-		// A bounded diff searches as the balanced profile does: the fast index would hold several bytes per old byte.
+		// A bounded diff searches as the balanced profile does, whose search knows how to stay within a budget.
 		if (chosen.profile == Profile::kFast && !layout.bounded) {
 			return fast_patch(old_data, new_data, chosen, layout);
 		}

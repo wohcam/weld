@@ -12,6 +12,8 @@ import std;
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <utility>
+#include <vector>
 #endif
 
 namespace weld::detail {
@@ -24,6 +26,9 @@ struct Copy {
 
 	friend bool operator==(const Copy &, const Copy &) = default;
 };
+
+// Stretches of a file, from the first byte to the one after the last.
+using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 
 // Called with a stretch of an input that a pass is done with, so that a caller who mapped the input can drop the
 // stretch's pages.

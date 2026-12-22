@@ -63,6 +63,25 @@ TEST(MatchBlocks, SameForAnyThreadCount)
 	EXPECT_EQ(weld::detail::match_blocks(old_data, new_data, seven), one);
 }
 
+TEST(MatchBlocks, SearchesBetweenKnownCopies)
+{
+	const Bytes old_data = random_bytes(3'000'000, 14);
+	const Bytes &new_data = old_data;
+	const std::vector<Copy> known{{100'000, 100'000, 1'500'000}, {1'600'500, 1'600'500, 200}};
+	weld::detail::Workers one(1);
+	weld::detail::Workers four(4);
+	EXPECT_EQ(weld::detail::match_blocks(old_data, new_data, one, nullptr, std::span(known).first(1)),
+		  (std::vector<Copy>{{0, 0, old_data.size()}}));
+	// The 500 bytes between two known copies are fewer than a block.
+	const std::vector<Copy> copies =
+		weld::detail::match_blocks(old_data, new_data, one, nullptr, std::span(known).first(2));
+	EXPECT_EQ(copies, (std::vector<Copy>{{0, 0, 1'600'000}, {1'600'500, 1'600'500, 1'399'500}}));
+	EXPECT_EQ(weld::detail::match_blocks(old_data, new_data, four, nullptr, std::span(known).first(2)), copies);
+	const Bytes small = random_bytes(100, 15);
+	const std::vector<Copy> all{{0, 0, 100}};
+	EXPECT_EQ(weld::detail::match_blocks(small, small, one, nullptr, all), all);
+}
+
 TEST(MatchBlocks, NothingBelowABlock)
 {
 	weld::detail::Workers one(1);
@@ -118,6 +137,8 @@ TEST(Pack, LeavesOutTheBlocksAndMapsCopiesBack)
 	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, blocks, one);
 	ASSERT_EQ(packed.new_view.size(), 3000U);
 	ASSERT_EQ(packed.old_view.size(), 3000U);
+	EXPECT_EQ(packed.seams,
+		  (std::vector<weld::detail::Seam>{{1000, 1500}, {1000, 1500}, {2000, 3000}, {2000, 3000}}));
 	for (const weld::detail::Segment &segment : packed.new_segments) {
 		for (std::uint64_t i = 0; i < segment.length; ++i) {
 			EXPECT_EQ(packed.new_view[segment.packed + i], new_data[segment.real + i]);
@@ -157,6 +178,26 @@ TEST(Pack, LeavesOutTheBlocksAndMapsCopiesBack)
 	EXPECT_EQ(copies[3], (Copy{2300, 2500, 700}));
 	EXPECT_EQ(copies[4], blocks[1]);
 	EXPECT_EQ(copies[5], (Copy{4000, 3200, 500}));
+}
+
+TEST(Pack, KeepsTheEndsOfCopiesInOld)
+{
+	const Bytes old_data = random_bytes(20'000, 7);
+	const Bytes new_data = random_bytes(20'000, 8);
+	const std::vector<Copy> blocks{{1000, 1500, 5000}, {7000, 8000, 1100}};
+	weld::detail::Workers one(1);
+	// An eighth of the 13,900 bytes left, shared by four ends.
+	const weld::detail::Packed eighth =
+		weld::detail::pack(old_data, new_data, blocks, one, std::uint64_t{1} << 30, {.most = 1024});
+	EXPECT_EQ(eighth.old_view.size(), 20'000U - (5000U - (2 * 434U)) - (1100U - (2 * 434U)));
+	EXPECT_EQ(eighth.new_view.size(), 20'000U - 6100U);
+	EXPECT_EQ(eighth.seams,
+		  (std::vector<weld::detail::Seam>{{1000, 1500}, {1000, 2368}, {2000, 3868}, {2000, 4736}}));
+	const weld::detail::Packed whole = weld::detail::pack(old_data, new_data, blocks, one, std::uint64_t{1} << 30,
+							      {.most = 2500, .room = 10'000});
+	EXPECT_EQ(whole.old_view.data(), old_data.data());
+	EXPECT_EQ(whole.seams,
+		  (std::vector<weld::detail::Seam>{{1000, 1500}, {1000, 6500}, {2000, 8000}, {2000, 9100}}));
 }
 
 TEST(Pack, SameViewsForAnyThreadCount)

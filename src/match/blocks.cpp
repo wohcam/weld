@@ -20,9 +20,6 @@
 namespace weld::detail {
 namespace {
 
-// Stretches of a file, from the first byte to the one after the last.
-using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
-
 constexpr std::uint64_t kMultiplier = 0x9E3779B97F4A7C15ULL;
 constexpr std::uint64_t kMixer = 0xC2B2AE3D27D4EB4FULL;
 // New is scanned in chunks of a fixed size, so the copies do not depend on the thread count.
@@ -545,11 +542,11 @@ Ranges repeated_runs(std::span<const std::byte> view, Workers &workers)
 } // namespace
 
 std::vector<Copy> match_blocks(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-			       Workers &workers, Release release)
+			       Workers &workers, Release release, std::span<const Copy> known)
 {
 	std::vector<Copy> copies;
 	if (old_data.size() < kBlockSize || new_data.size() < kBlockSize) {
-		return copies;
+		return {known.begin(), known.end()};
 	}
 	const BlockTable table(old_data, workers, release);
 	const std::size_t chunks = (new_data.size() + kScanChunk - 1) / kScanChunk;
@@ -557,7 +554,16 @@ std::vector<Copy> match_blocks(std::span<const std::byte> old_data, std::span<co
 	workers.run(chunks, [&](std::size_t chunk) {
 		const std::size_t begin = chunk * kScanChunk;
 		const std::size_t end = std::min(new_data.size(), begin + kScanChunk);
-		scan_chunk(old_data, new_data, table, begin, end, found[chunk]);
+		std::size_t at = begin;
+		auto next = std::ranges::upper_bound(known, begin, {},
+						     [](const Copy &copy) { return copy.new_pos + copy.length; });
+		for (; next != known.end() && next->new_pos < end; ++next) {
+			if (next->new_pos > at) {
+				scan_chunk(old_data, new_data, table, at, next->new_pos, found[chunk]);
+			}
+			at = std::min<std::size_t>(end, next->new_pos + next->length);
+		}
+		scan_chunk(old_data, new_data, table, at, end, found[chunk]);
 		if (release != nullptr) {
 			release(new_data.subspan(begin, end - begin));
 			for (const Copy &copy : found[chunk]) {
@@ -565,33 +571,55 @@ std::vector<Copy> match_blocks(std::span<const std::byte> old_data, std::span<co
 			}
 		}
 	});
+	const auto add = [&](const Copy &copy) {
+		if (!copies.empty() && copies.back().new_pos + copies.back().length == copy.new_pos &&
+		    copies.back().old_pos + copies.back().length == copy.old_pos) {
+			copies.back().length += copy.length;
+		} else {
+			copies.push_back(copy);
+		}
+	};
+	auto next = known.begin();
 	for (const std::vector<Copy> &part : found) {
 		for (const Copy &copy : part) {
-			if (!copies.empty() && copies.back().new_pos + copies.back().length == copy.new_pos &&
-			    copies.back().old_pos + copies.back().length == copy.old_pos) {
-				copies.back().length += copy.length;
-			} else {
-				copies.push_back(copy);
+			for (; next != known.end() && next->new_pos < copy.new_pos; ++next) {
+				add(*next);
 			}
+			add(copy);
 		}
 	}
+	std::for_each(next, known.end(), add);
 	return copies;
 }
 
 Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::span<const Copy> blocks,
-	    Workers &workers, std::uint64_t most)
+	    Workers &workers, std::uint64_t most, CopyEnds ends)
 {
 	const auto index_bytes = [](std::uint64_t old_size) {
 		return old_size * (old_size <= std::uint64_t{std::numeric_limits<std::int32_t>::max()} ? 4U : 8U);
 	};
 	Packed packed;
-	Ranges old_ranges = repeated_blocks(old_data, workers);
+	const Ranges repeated = repeated_blocks(old_data, workers);
+	// What old's view leaves out when it keeps so many bytes at either end of each block copy.
+	const auto left_out = [&](std::uint64_t end) {
+		Ranges ranges = repeated;
+		for (const Copy &block : blocks) {
+			if (block.length > 2 * end) {
+				ranges.emplace_back(block.old_pos + end, block.old_pos + block.length - end);
+			}
+		}
+		merge(ranges);
+		return ranges;
+	};
+	Ranges old_ranges = left_out(0);
+	if (ends.most != 0 && !blocks.empty()) {
+		const std::uint64_t left = packed_size(gaps(old_data.size(), old_ranges, kMinOldFragment));
+		old_ranges = left_out(std::min(ends.most, std::max(left / 8, ends.room) / (2 * blocks.size())));
+	}
 	Ranges new_ranges;
 	for (const Copy &block : blocks) {
-		old_ranges.emplace_back(block.old_pos, block.old_pos + block.length);
 		new_ranges.emplace_back(block.new_pos, block.new_pos + block.length);
 	}
-	merge(old_ranges);
 	packed.old_segments = gaps(old_data.size(), old_ranges, kMinOldFragment);
 	packed.new_segments = gaps(new_data.size(), new_ranges, 1);
 	const auto new_size = static_cast<std::size_t>(packed_size(packed.new_segments));
@@ -633,6 +661,21 @@ Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_
 		merge(old_ranges);
 		packed.old_segments = gaps(old_data.size(), old_ranges, kMinOldFragment);
 		packed.old_view = gather(old_data, packed.old_segments, packed.old_bytes);
+	}
+	const auto place = [&](std::uint64_t old_pos) {
+		const auto segment = std::ranges::upper_bound(packed.old_segments, old_pos, {},
+							      [](const Segment &s) { return s.real + s.length; });
+		return segment == packed.old_segments.end()
+			       ? packed.old_view.size()
+			       : segment->packed + (std::max(old_pos, segment->real) - segment->real);
+	};
+	std::uint64_t taken = 0;
+	packed.seams.reserve(2 * blocks.size());
+	for (const Copy &block : blocks) {
+		const std::uint64_t new_pos = block.new_pos - taken;
+		packed.seams.push_back({.new_pos = new_pos, .old_pos = place(block.old_pos)});
+		packed.seams.push_back({.new_pos = new_pos, .old_pos = place(block.old_pos + block.length)});
+		taken += block.length;
 	}
 	if (old_ranges.empty()) {
 		packed.old_segments.clear();

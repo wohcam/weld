@@ -1,5 +1,7 @@
 #include "match/matcher.hpp"
 #include "core/parallel.hpp"
+#include "match/quick.hpp"
+#include "match/samples.hpp"
 #include "match/suffix_array.hpp"
 #include "test_data.hpp"
 
@@ -8,24 +10,47 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <utility>
 #include <vector>
 
 namespace {
 
 using weld::detail::Copy;
+using weld::detail::KeySize;
 using weld::detail::LiteralPricing;
+using weld::detail::Sample;
 using weld_test::Bytes;
 using weld_test::random_bytes;
 
 template<class Index>
-std::vector<Copy> match(const Bytes &old_data, const Bytes &new_data, LiteralPricing pricing = LiteralPricing::kIndex)
+std::vector<Copy> match(const Bytes &old_data, const Bytes &new_data, const weld::detail::SearchHints &hints = {})
 {
 	std::vector<Index> sa(old_data.size());
 	weld::detail::build_suffix_array<Index>(old_data, sa);
 	weld::detail::Workers one(1);
 	const std::vector<Index> ranges = weld::detail::prefix_ranges<Index>(old_data, sa, one);
-	return weld::detail::match<Index>(old_data, sa, ranges, new_data, nullptr, pricing);
+	const std::vector<Copy> copies = weld::detail::match<Index>(old_data, sa, ranges, new_data, nullptr, hints);
+	const std::vector<std::uint64_t> keys = weld::detail::suffix_keys<Index>(old_data, sa, one);
+	weld::detail::SearchHints with_keys = hints;
+	with_keys.keys = keys;
+	EXPECT_EQ(weld::detail::match<Index>(old_data, sa, ranges, new_data, nullptr, with_keys), copies);
+	return copies;
+}
+
+weld::detail::SearchHints priced(LiteralPricing pricing)
+{
+	weld::detail::SearchHints hints;
+	hints.pricing = pricing;
+	return hints;
+}
+
+weld::detail::SearchHints between(std::span<const weld::detail::Seam> seams, bool text = false)
+{
+	weld::detail::SearchHints hints;
+	hints.text = text;
+	hints.seams = seams;
+	return hints;
 }
 
 // Checks the copy list's invariants, rebuilds new from old, the differences and the literals, and returns the number
@@ -131,27 +156,30 @@ TYPED_TEST(Matcher, IdenticalFilesAreOneCopy)
 	}
 }
 
-TYPED_TEST(Matcher, HashIndexFindsMovedAndEditedCopies)
+TYPED_TEST(Matcher, SampleIndexHoldsEverySampleOfItsPartsInOrder)
 {
-	const Bytes old_data = random_bytes(200'000, 3);
-	Bytes new_data = random_bytes(100, 4);
-	new_data.insert(new_data.end(), old_data.begin() + 150'000, old_data.end());
-	new_data.insert(new_data.end(), old_data.begin() + 1000, old_data.begin() + 120'000);
-	for (std::size_t at = 500; at < new_data.size(); at += 4000) {
-		new_data[at] = static_cast<std::byte>(std::to_integer<unsigned>(new_data[at]) + 1);
+	const Bytes data = random_bytes((std::size_t{2} << 20) + 12'345, 21, 40);
+	const weld::detail::Ranges parts{{5, 700'000}, {1'000'000, 1'000'020}, {1'048'570, 2'100'000}};
+	for (const KeySize key : {KeySize::kShort, KeySize::kLong}) {
+		weld::detail::Workers one(1);
+		weld::detail::Workers four(4);
+		const weld::detail::SampleIndex<TypeParam> serial(data, parts, 4, key, one);
+		const weld::detail::SampleIndex<TypeParam> parallel(data, parts, 4, key, four);
+		std::vector<Sample> samples;
+		weld::detail::take_samples(data, 4, key, samples);
+		std::size_t inside = 0;
+		for (const Sample &sample : samples) {
+			const auto places = serial.places(sample.hash);
+			EXPECT_TRUE(std::ranges::is_sorted(places));
+			EXPECT_TRUE(std::ranges::equal(places, parallel.places(sample.hash)));
+			const bool indexed = std::ranges::any_of(parts, [&](const auto &part) {
+				return sample.at >= part.first && sample.at < part.second;
+			});
+			EXPECT_EQ(std::ranges::binary_search(places, TypeParam{sample.at}), indexed) << sample.at;
+			inside += static_cast<std::size_t>(indexed);
+		}
+		EXPECT_GT(inside, 50'000U);
 	}
-	weld::detail::Workers one(1);
-	weld::detail::Workers four(4);
-	const weld::detail::HashIndex<TypeParam> serial(old_data, one);
-	const weld::detail::HashIndex<TypeParam> parallel(old_data, four);
-	const std::vector<Copy> copies = weld::detail::match<TypeParam>(old_data, serial, new_data);
-	EXPECT_EQ(copies, weld::detail::match<TypeParam>(old_data, parallel, new_data));
-	EXPECT_LT(replay(old_data, new_data, copies), 1000U);
-	EXPECT_TRUE(weld::detail::match<TypeParam>({}, weld::detail::HashIndex<TypeParam>({}, one), new_data).empty());
-	const Bytes tiny = random_bytes(5, 5);
-	EXPECT_EQ(replay(tiny, new_data,
-			 weld::detail::match<TypeParam>(tiny, weld::detail::HashIndex<TypeParam>(tiny, one), new_data)),
-		  new_data.size());
 }
 
 TYPED_TEST(Matcher, UnrelatedFilesAreMostlyLiterals)
@@ -205,19 +233,17 @@ TYPED_TEST(Matcher, ReusedScratchPreservesCopyChoicesAfterEdits)
 	for (std::size_t i = 31; i < edited.size(); i += 9) {
 		edited[i] ^= std::byte{13};
 	}
-	const std::vector<Copy> expected{{0, 0, 661},      {662, 694, 59},   {725, 769, 61},
-					 {788, 907, 231},  {1022, 665, 26},  {1144, 1140, 156},
-					 {1303, 1354, 96}, {1403, 1483, 59}, {1465, 1552, 489}};
-	const std::vector<Copy> fast{{0, 0, 661}, {1022, 665, 26}, {1148, 1144, 152}, {1465, 1552, 489}};
+	const std::vector<Copy> expected{{0, 0, 661},      {662, 694, 59},   {721, 765, 65},    {786, 905, 233},
+					 {1019, 662, 32},  {1085, 754, 11},  {1144, 1140, 159}, {1303, 1354, 99},
+					 {1403, 1483, 61}, {1465, 1552, 489}};
 	weld::detail::Workers workers(2);
 	std::vector<TypeParam> order(old_data.size());
 	weld::detail::build_suffix_array<TypeParam>(old_data, order);
 	const auto ranges = weld::detail::prefix_ranges<TypeParam>(old_data, order, workers);
-	const weld::detail::HashIndex<TypeParam> index(old_data, workers);
 	weld::detail::MatchScratch scratch(64);
 	for (const auto mode : {LiteralPricing::kIndex, LiteralPricing::kPlain, LiteralPricing::kIndex}) {
-		EXPECT_EQ(weld::detail::match<TypeParam>(old_data, order, ranges, edited, &scratch, mode), expected);
-		EXPECT_EQ(weld::detail::match<TypeParam>(old_data, index, edited, &scratch), fast);
+		EXPECT_EQ(weld::detail::match<TypeParam>(old_data, order, ranges, edited, &scratch, priced(mode)),
+			  expected);
 	}
 }
 
@@ -243,6 +269,69 @@ TYPED_TEST(Matcher, RepetitiveInputsReplay)
 	const Bytes two_letters = random_bytes(3000, 9, 2);
 	const Bytes edited = weld_test::mutate(two_letters, 10);
 	replay(two_letters, edited, match<TypeParam>(two_letters, edited));
+}
+
+TYPED_TEST(Matcher, TakesTheNearestOfEqualMatches)
+{
+	const Bytes text = random_bytes(200, 13);
+	Bytes old_data;
+	for (std::uint32_t i = 0; i < 9; ++i) {
+		const Bytes between = random_bytes(3000, 14 + i);
+		old_data.insert(old_data.end(), between.begin(), between.end());
+		old_data.insert(old_data.end(), text.begin(), text.end());
+	}
+	// Old goes on 1000 bytes before the text's sixth occurrence.
+	Bytes new_data(old_data.begin() + 17'500, old_data.begin() + 18'000);
+	new_data.insert(new_data.end(), text.begin(), text.end());
+	EXPECT_EQ(match<TypeParam>(old_data, new_data), (std::vector<Copy>{{0, 17'500, 500}, {500, 19'000, 200}}));
+}
+
+TYPED_TEST(Matcher, GoesOnFromASeam)
+{
+	const Bytes text = random_bytes(100, 23);
+	Bytes old_data;
+	for (std::uint32_t i = 0; i < 4; ++i) {
+		const Bytes between = random_bytes(5000, 24 + i);
+		old_data.insert(old_data.end(), between.begin(), between.end());
+		old_data.insert(old_data.end(), text.begin(), text.end());
+	}
+	Bytes new_data = random_bytes(50, 28);
+	new_data.insert(new_data.end(), text.begin(), text.end());
+	for (std::uint64_t i = 0; i < 4; ++i) {
+		const std::uint64_t old_pos = 5000 + (i * 5100);
+		const std::vector<weld::detail::Seam> seams{{.new_pos = 0, .old_pos = old_pos}};
+		EXPECT_EQ(match<TypeParam>(old_data, new_data, between(seams)),
+			  (std::vector<Copy>{{50, old_pos, 100}}));
+	}
+}
+
+// Every fourth byte differs, so no match is long enough to be found.
+TYPED_TEST(Matcher, LengthensASeamOnBothSides)
+{
+	const Bytes old_data = random_bytes(4000, 33);
+	Bytes new_data(old_data.begin() + 1000, old_data.begin() + 1400);
+	for (std::size_t i = 0; i < new_data.size(); i += 4) {
+		new_data[i] ^= std::byte{0x21};
+	}
+	EXPECT_EQ(replay(old_data, new_data, match<TypeParam>(old_data, new_data)), new_data.size());
+	const std::vector<weld::detail::Seam> seams{{.new_pos = 200, .old_pos = 1200}};
+	EXPECT_LE(replay(old_data, new_data, match<TypeParam>(old_data, new_data, between(seams))), 8U);
+	EXPECT_EQ(replay(old_data, new_data, match<TypeParam>(old_data, new_data, between(seams, true))),
+		  new_data.size());
+}
+
+TYPED_TEST(Matcher, SeamsPastTheEndOfOldOrInsideACopyReplay)
+{
+	const Bytes old_data = random_bytes(3000, 34);
+	Bytes new_data = random_bytes(300, 35);
+	new_data.insert(new_data.end(), old_data.begin() + 100, old_data.begin() + 1100);
+	const Bytes tail = random_bytes(300, 36);
+	new_data.insert(new_data.end(), tail.begin(), tail.end());
+	const std::vector<weld::detail::Seam> seams{{0, 3000},   {200, 2990}, {200, 0},
+						    {700, 2900}, {900, 700},  {1599, 3000}};
+	for (const bool text : {false, true}) {
+		EXPECT_LE(replay(old_data, new_data, match<TypeParam>(old_data, new_data, between(seams, text))), 600U);
+	}
 }
 
 constexpr std::size_t kRecordSize = 64;
@@ -287,8 +376,151 @@ TYPED_TEST(Matcher, PlainPricingKeepsNoisyCopiesOfRepeatedRecords)
 	const auto [old_data, new_data] = repeated_records();
 	const std::uint64_t indexed = replay(old_data, new_data, match<TypeParam>(old_data, new_data));
 	const std::uint64_t plain =
-		replay(old_data, new_data, match<TypeParam>(old_data, new_data, LiteralPricing::kPlain));
+		replay(old_data, new_data, match<TypeParam>(old_data, new_data, priced(LiteralPricing::kPlain)));
 	EXPECT_LT(plain, indexed);
+}
+
+// A text of up to 39 bytes is sampled a position at a time, and a longer one many at once.
+TEST(Samples, AreTheSameHoweverTheTextIsCut)
+{
+	Bytes text = random_bytes(9000, 31, 30);
+	std::fill_n(text.begin() + 5000, 3000, std::byte{7});
+	for (const KeySize key : {KeySize::kShort, KeySize::kLong}) {
+		const std::size_t reads = static_cast<std::size_t>(key) - 1;
+		for (const unsigned spacing : {1U, 3U, 7U}) {
+			std::vector<std::pair<std::uint32_t, std::uint32_t>> whole;
+			std::vector<Sample> samples;
+			weld::detail::take_samples(text, spacing, key, samples);
+			whole.reserve(samples.size());
+			for (const Sample &sample : samples) {
+				whole.emplace_back(sample.at, sample.hash);
+			}
+			std::vector<std::pair<std::uint32_t, std::uint32_t>> cut;
+			for (std::size_t at = 0; at + reads < text.size(); at += 39 - reads) {
+				samples.clear();
+				weld::detail::take_samples(
+					std::span(text).subspan(at, std::min<std::size_t>(39, text.size() - at)),
+					spacing, key, samples);
+				for (const Sample &sample : samples) {
+					cut.emplace_back(static_cast<std::uint32_t>(at) + sample.at, sample.hash);
+				}
+			}
+			// With long keys a text's first byte is sampled where a run of one byte starts it.
+			if (key == KeySize::kLong) {
+				const auto in_run = [](const auto &sample) {
+					return sample.first >= 5000 && sample.first < 8000;
+				};
+				EXPECT_EQ(std::ranges::count_if(whole, in_run), 0);
+				std::erase_if(cut, in_run);
+			}
+			EXPECT_EQ(whole, cut);
+			EXPECT_FALSE(whole.empty());
+		}
+	}
+}
+
+TEST(Samples, LongKeysMeetInEveryPageOfOneByte)
+{
+	std::vector<Sample> samples;
+	weld::detail::take_samples(Bytes(10'000), 7, KeySize::kLong, samples);
+	ASSERT_EQ(samples.size(), 3U);
+	EXPECT_EQ(samples[1].at, 4096U);
+	EXPECT_EQ(samples[1].hash, samples[2].hash);
+	samples.clear();
+	weld::detail::take_samples(Bytes(10'000), 3, KeySize::kShort, samples);
+	EXPECT_TRUE(samples.empty());
+}
+
+std::vector<Copy> quick(const Bytes &old_data, const Bytes &new_data)
+{
+	std::vector<Copy> copies;
+	for (const unsigned threads : {1U, 2U, 7U}) {
+		weld::detail::Workers workers(threads);
+		std::vector<Copy> again = weld::detail::quick_copies(old_data, new_data, workers, {});
+		if (threads == 1) {
+			copies = std::move(again);
+		} else {
+			EXPECT_EQ(again, copies) << threads << " threads";
+		}
+	}
+	return copies;
+}
+
+TEST(QuickCopies, FindMovedAndEditedText)
+{
+	const Bytes old_data = random_bytes(3'000'000, 3, 60);
+	Bytes new_data = random_bytes(100, 4);
+	new_data.insert(new_data.end(), old_data.begin() + 1'500'000, old_data.end());
+	new_data.insert(new_data.end(), old_data.begin() + 1000, old_data.begin() + 1'200'000);
+	for (std::size_t at = 500; at < new_data.size(); at += 4000) {
+		new_data[at] = static_cast<std::byte>(std::to_integer<unsigned>(new_data[at]) + 1);
+	}
+	for (std::size_t at = 700; at < new_data.size(); at += 90'000) {
+		new_data.erase(new_data.begin() + static_cast<std::ptrdiff_t>(at));
+	}
+	const std::vector<Copy> copies = quick(old_data, new_data);
+	EXPECT_LT(replay(old_data, new_data, copies), 1500U);
+	EXPECT_LT(copies.size(), 200U);
+}
+
+TEST(QuickCopies, FindShortTextBetweenLongRuns)
+{
+	const Bytes old_data = random_bytes(2'500'000, 5, 60);
+	Bytes new_data = old_data;
+	for (std::size_t at = 10'000; at + 300 < new_data.size(); at += 20'000) {
+		// The bytes a changed stretch keeps lie 60 bytes further on.
+		std::ranges::copy(random_bytes(60, static_cast<std::uint32_t>(at)),
+				  new_data.begin() + static_cast<std::ptrdiff_t>(at));
+		std::copy_n(old_data.begin() + static_cast<std::ptrdiff_t>(at), 200,
+			    new_data.begin() + static_cast<std::ptrdiff_t>(at) + 60);
+	}
+	EXPECT_LT(replay(old_data, new_data, quick(old_data, new_data)), 125U * 90U);
+}
+
+TEST(QuickCopies, RunsTellOfBytesWithoutSamples)
+{
+	Bytes pattern(20'000, std::byte{1});
+	for (std::size_t i = 0; i < pattern.size(); i += 2) {
+		pattern[i] = std::byte{2};
+	}
+	std::vector<Sample> samples;
+	weld::detail::take_samples(pattern, 7, KeySize::kLong, samples);
+	ASSERT_TRUE(samples.empty());
+	const Bytes shared = random_bytes(1'500'000, 63);
+	Bytes old_data = shared;
+	old_data.insert(old_data.end(), pattern.begin(), pattern.end());
+	Bytes new_data = random_bytes(700'000, 64);
+	new_data.insert(new_data.end(), shared.begin(), shared.end());
+	weld::detail::Workers workers(3);
+	const weld::detail::SampledRuns found = weld::detail::quick_runs(old_data, new_data, 1024, workers);
+	EXPECT_TRUE(found.complete);
+	EXPECT_EQ(found.copies, (std::vector<Copy>{{700'000, 0, shared.size()}}));
+	new_data.insert(new_data.begin() + 400'000, pattern.begin(), pattern.end());
+	const weld::detail::SampledRuns missed = weld::detail::quick_runs(old_data, new_data, 1024, workers);
+	EXPECT_FALSE(missed.complete);
+	EXPECT_EQ(missed.copies, (std::vector<Copy>{{720'000, 0, shared.size()}}));
+}
+
+TEST(QuickCopies, SmallAndEmptyInputs)
+{
+	const Bytes some = random_bytes(5000, 6);
+	EXPECT_TRUE(quick({}, {}).empty());
+	EXPECT_TRUE(quick(some, {}).empty());
+	EXPECT_TRUE(quick({}, some).empty());
+	EXPECT_EQ(quick(some, some), (std::vector<Copy>{{0, 0, some.size()}}));
+	const Bytes tiny = random_bytes(5, 7);
+	EXPECT_EQ(replay(tiny, some, quick(tiny, some)), some.size());
+	EXPECT_EQ(replay(some, tiny, quick(some, tiny)), tiny.size());
+}
+
+TEST(QuickCopies, RunsOfOneByteAreCopied)
+{
+	Bytes old_data = random_bytes(1'500'000, 8);
+	old_data.resize(4'000'000);
+	Bytes new_data(old_data.begin() + 400'000, old_data.end());
+	const Bytes tail = random_bytes(1000, 9);
+	new_data.insert(new_data.end(), tail.begin(), tail.end());
+	EXPECT_LT(replay(old_data, new_data, quick(old_data, new_data)), 1100U);
 }
 
 TEST(LiteralPrices, AgreeByteByByteAndNeverFall)

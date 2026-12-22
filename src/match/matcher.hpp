@@ -4,6 +4,7 @@
 
 #include "core/parallel.hpp"
 #include "core/types.hpp" // IWYU pragma: export
+#include "match/samples.hpp"
 
 #if WELD_IMPORT_STD
 import std;
@@ -42,7 +43,7 @@ std::vector<std::pair<std::size_t, std::size_t>> literal_prefix_prices(std::span
 								       std::span<const std::byte> bytes);
 
 // Joins neighbouring copies in new order that continue each other in old across a short gap, when the gap's
-// differences cost less than a control entry.
+// differences cost no more than an entry and its bytes as literals.
 void link_collinear(std::vector<Copy> &copies, std::span<const std::byte> old_data,
 		    std::span<const std::byte> new_data);
 
@@ -51,64 +52,105 @@ void link_collinear(std::vector<Copy> &copies, std::span<const std::byte> old_da
 template<class Index>
 std::vector<Index> prefix_ranges(std::span<const std::byte> old_data, std::span<const Index> sa, Workers &workers);
 
-// How cover selection prices the bytes a cover would leave as literals. kIndex prices a noisy cover's (under 95% of its
-// bytes equal) against an LZ77 index of the block's other bytes; kPlain prices every cover's as plain literals.
+// The first eight bytes of every kKeySpacing-th suffix in sa as big-endian numbers, with zeros past the end of
+// old_data. A search that has them reads less of old_data.
+inline constexpr std::size_t kKeySpacing = 32;
+template<class Index>
+std::vector<std::uint64_t> suffix_keys(std::span<const std::byte> old_data, std::span<const Index> sa,
+				       Workers &workers);
+
+// How cover selection prices the bytes a cover would leave as literals: against an LZ77 index of the block's other
+// bytes, or as plain literals.
 enum class LiteralPricing : std::uint8_t { kIndex, kPlain };
 
-// Old positions by the hash of the 8 bytes there, one position every kHashStride bytes, for a search that needs no
-// suffix array. Where positions share a slot the last one is kept, so the index is the same for any thread count.
-// Index must hold old's size plus one.
-template<class Index> class HashIndex {
-public:
-	static constexpr std::size_t kKey = 8;
-	// Coprime with every step the search takes between misses, so a run of misses meets every residue.
-	static constexpr std::size_t kHashStride = 7;
-	static constexpr Index kNone = ~Index{0};
+// A place between two bytes of both texts that match() searches where a run that they share was taken out.
+struct Seam {
+	std::uint64_t new_pos = 0;
+	std::uint64_t old_pos = 0;
+	bool operator==(const Seam &) const = default;
+};
 
-	HashIndex(std::span<const std::byte> old_data, Workers &workers);
-
-	// An old position whose 8 bytes hashed as the 8 bytes at key do, or kNone. The bytes may differ.
-	Index find(const std::byte *key) const noexcept { return slots_[slot(key)] - 1; }
-	void prefetch(const std::byte *key) const noexcept;
-
-private:
-	std::size_t slot(const std::byte *key) const noexcept;
-
-	struct Free {
-		void operator()(Index *slots) const noexcept;
-	};
-	std::unique_ptr<Index[], Free> slots_;
-	unsigned shift_ = 0;
+struct SearchHints {
+	LiteralPricing pricing = LiteralPricing::kIndex;
+	// Whether new compresses as far as text does, so that its literals cost little.
+	bool text = false;
+	// old_data's. The search passes over strings that they do not hold, away from the last copy.
+	const Grams *old_grams = nullptr;
+	// In new order.
+	std::span<const Seam> seams;
+	// The suffix array's.
+	std::span<const std::uint64_t> keys;
 };
 
 // Returns copies in new_pos order that do not overlap, have a non-zero length and lie inside both files. New bytes
-// that no copy covers are literals. sa is the suffix array of old_data and ranges its prefix ranges. old_grams, when
-// given, are old_data's: the search then passes over strings that old does not hold, away from the last copy.
+// that no copy covers are literals. sa is the suffix array of old_data and ranges its prefix ranges.
 template<class Index>
 std::vector<Copy> match(std::span<const std::byte> old_data, std::span<const Index> sa, std::span<const Index> ranges,
 			std::span<const std::byte> new_data, MatchScratch *scratch = nullptr,
-			LiteralPricing pricing = LiteralPricing::kIndex, const Grams *old_grams = nullptr);
+			const SearchHints &hints = {});
 
-// As match, with copies found through a hash index of old_data and literals priced plainly.
+// Long runs that two texts share, in new order, and whether every 4 KiB of new hold a sample or bytes of a run. Without
+// either, bytes such as a short pattern that repeats can belong to a run that was not found.
+struct SampledRuns {
+	std::vector<Copy> copies;
+	bool complete = true;
+};
+
+// The runs of at least so many bytes that new_data[begin, end) shares with old_data. index holds the samples of all of
+// old_data with long keys.
 template<class Index>
-std::vector<Copy> match(std::span<const std::byte> old_data, const HashIndex<Index> &index,
-			std::span<const std::byte> new_data, MatchScratch *scratch = nullptr);
+SampledRuns match_runs(std::span<const std::byte> old_data, const SampleIndex<Index> &index,
+		       std::span<const std::byte> new_data, std::size_t begin, std::size_t end, unsigned spacing,
+		       std::size_t least);
 
-extern template class HashIndex<std::uint32_t>;
-extern template class HashIndex<std::uint64_t>;
-extern template std::vector<Copy> match<std::uint32_t>(std::span<const std::byte>, const HashIndex<std::uint32_t> &,
-						       std::span<const std::byte>, MatchScratch *);
-extern template std::vector<Copy> match<std::uint64_t>(std::span<const std::byte>, const HashIndex<std::uint64_t> &,
-						       std::span<const std::byte>, MatchScratch *);
+// Bytes of new among others that a search looks at together: where they are, where they are in new, and where old is
+// expected to go on as they do.
+struct Piece {
+	std::size_t at = 0;
+	std::size_t length = 0;
+	std::uint64_t new_pos = 0;
+	std::uint64_t old_pos = 0;
+};
+
+// Buffers match_pieces uses again.
+struct PieceScratch {
+	std::vector<Sample> samples;
+	std::vector<std::uint32_t> prices;
+};
+
+// As match, for pieces of new laid end to end in bytes, which they fill. index holds samples of old_data with short keys.
+template<class Index>
+std::vector<Copy> match_pieces(std::span<const std::byte> old_data, const SampleIndex<Index> &index,
+			       std::span<const std::byte> bytes, std::span<const Piece> pieces, unsigned spacing,
+			       PieceScratch &scratch);
+
+extern template SampledRuns match_runs<std::uint32_t>(std::span<const std::byte>, const SampleIndex<std::uint32_t> &,
+						      std::span<const std::byte>, std::size_t, std::size_t, unsigned,
+						      std::size_t);
+extern template SampledRuns match_runs<std::uint64_t>(std::span<const std::byte>, const SampleIndex<std::uint64_t> &,
+						      std::span<const std::byte>, std::size_t, std::size_t, unsigned,
+						      std::size_t);
+extern template std::vector<Copy> match_pieces<std::uint32_t>(std::span<const std::byte>,
+							      const SampleIndex<std::uint32_t> &,
+							      std::span<const std::byte>, std::span<const Piece>,
+							      unsigned, PieceScratch &);
+extern template std::vector<Copy> match_pieces<std::uint64_t>(std::span<const std::byte>,
+							      const SampleIndex<std::uint64_t> &,
+							      std::span<const std::byte>, std::span<const Piece>,
+							      unsigned, PieceScratch &);
 extern template std::vector<std::uint32_t> prefix_ranges<std::uint32_t>(std::span<const std::byte>,
 									std::span<const std::uint32_t>, Workers &);
 extern template std::vector<std::uint64_t> prefix_ranges<std::uint64_t>(std::span<const std::byte>,
 									std::span<const std::uint64_t>, Workers &);
+extern template std::vector<std::uint64_t> suffix_keys<std::uint32_t>(std::span<const std::byte>,
+								      std::span<const std::uint32_t>, Workers &);
+extern template std::vector<std::uint64_t> suffix_keys<std::uint64_t>(std::span<const std::byte>,
+								      std::span<const std::uint64_t>, Workers &);
 extern template std::vector<Copy> match<std::uint32_t>(std::span<const std::byte>, std::span<const std::uint32_t>,
 						       std::span<const std::uint32_t>, std::span<const std::byte>,
-						       MatchScratch *, LiteralPricing, const Grams *);
+						       MatchScratch *, const SearchHints &);
 extern template std::vector<Copy> match<std::uint64_t>(std::span<const std::byte>, std::span<const std::uint64_t>,
 						       std::span<const std::uint64_t>, std::span<const std::byte>,
-						       MatchScratch *, LiteralPricing, const Grams *);
+						       MatchScratch *, const SearchHints &);
 
 } // namespace weld::detail

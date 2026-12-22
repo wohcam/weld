@@ -80,8 +80,10 @@ constexpr std::size_t kStep = 1024;
 class History {
 public:
 	explicit History(std::size_t limit) : pairs_(std::size_t{256} * 256) { configure(limit); }
-	void configure(std::size_t limit)
+	// byte_bits of the codes' entropy are priced as a byte.
+	void configure(std::size_t limit, std::size_t byte_bits = 12)
 	{
+		byte_bits_ = byte_bits;
 		capacity_ = std::clamp<std::size_t>(limit, 1, 1U << 19);
 		if (ring_.size() < capacity_) {
 			ring_.resize(capacity_);
@@ -135,7 +137,7 @@ public:
 		return static_cast<std::size_t>(std::max(1, std::bit_width(count / frequency)));
 	}
 
-	static std::size_t bytes(std::size_t bits) noexcept { return (bits + 7) / 12; }
+	std::size_t bytes(std::size_t bits) const noexcept { return (bits + 7) / byte_bits_; }
 
 	std::size_t cost(Bytes data, Bytes base = {}) const noexcept
 	{
@@ -191,6 +193,7 @@ private:
 	std::array<std::uint32_t, 256> singles_{};
 	std::vector<std::uint32_t> pairs_;
 	std::vector<std::uint8_t> ring_;
+	std::size_t byte_bits_ = 12;
 	std::size_t capacity_ = 0;
 	std::size_t size_ = 0;
 	std::size_t cursor_ = 0;
@@ -203,7 +206,7 @@ private:
 class PrefixPrice {
 public:
 	explicit PrefixPrice(const History &history) : history_(history), previous_(history.context()) {}
-	std::size_t value() const noexcept { return controls_ + History::bytes(bits_); }
+	std::size_t value() const noexcept { return controls_ + history_.bytes(bits_); }
 	void reset() noexcept
 	{
 		controls_ = 0;

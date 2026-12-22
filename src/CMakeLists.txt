@@ -23,6 +23,8 @@ add_library(weld STATIC
 	match/blocks.cpp
 	match/grams.cpp
 	match/matcher.cpp
+	match/quick.cpp
+	match/samples.cpp
 	match/suffix_array.cpp
 	exe/elements.cpp
 	exe/exe_image.cpp
@@ -44,7 +46,7 @@ add_library(weld STATIC
 add_library(weld::weld ALIAS weld)
 target_include_directories(weld PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
-	set_property(SOURCE core/cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_CPU_X86_64=1)
+	set_property(SOURCE core/cpu.cpp match/samples.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_CPU_X86_64=1)
 	# MSVC emits BMI2 instructions only under /arch:AVX2, so its build of zstd also needs AVX2 and FMA. The second
 	# build is the default wherever the CPU runs it: vcpkg's zstd checks for BMI2 with CPUID each time a stream
 	# starts, which under a hypervisor costs about as much as applying a small patch.
