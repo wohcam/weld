@@ -45,7 +45,8 @@ struct Packed {
 	std::vector<Segment> new_segments;
 };
 
-// When the packed views plus a suffix array of packed old would take more than most bytes, both views are empty.
+// When the packed views plus a suffix array of packed old would take more than most bytes, both views are empty. Old
+// keeps its noise when the filter that finds it would take more.
 Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_data, std::span<const Copy> blocks,
 	    Workers &workers, std::uint64_t most = std::numeric_limits<std::uint64_t>::max());
 

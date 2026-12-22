@@ -197,6 +197,16 @@ TEST(Pack, LeavesTheViewsEmptyWhenTheyWouldNotFit)
 	EXPECT_EQ(weld::detail::pack(old_data, new_data, {}, one, 20'000).old_view.data(), old_data.data());
 }
 
+TEST(Pack, KeepsNoiseWhenItsFilterWouldNotFit)
+{
+	const Bytes old_data = random_bytes(2'000'000, 48);
+	const Bytes new_data = random_bytes(8'000'000, 49);
+	weld::detail::Workers one(1);
+	EXPECT_LT(weld::detail::pack(old_data, new_data, {}, one).old_view.size(), old_data.size() / 10);
+	const std::uint64_t index = 4 * std::uint64_t{old_data.size()};
+	EXPECT_EQ(weld::detail::pack(old_data, new_data, {}, one, index).old_view.size(), old_data.size());
+}
+
 TEST(Pack, NothingToPackKeepsTheInputs)
 {
 	const Bytes old_data = random_bytes(100, 9);

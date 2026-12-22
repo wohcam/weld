@@ -26,6 +26,8 @@ public:
 
 	// For texts of about size bytes in all.
 	explicit Grams(std::uint64_t size);
+	// The bytes that takes.
+	static std::uint64_t memory(std::uint64_t size) noexcept;
 
 	void add(std::span<const std::byte> text, Workers &workers);
 

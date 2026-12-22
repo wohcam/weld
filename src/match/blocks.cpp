@@ -547,7 +547,9 @@ Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_
 		return std::span<const std::byte>{bytes.get(), size};
 	};
 	packed.new_view = blocks.empty() ? new_data : gather(new_data, packed.new_segments, packed.new_bytes);
-	const Ranges unused = unused_noise(old_data, packed.old_segments, packed.new_view, workers);
+	const bool filter_fits = (blocks.empty() ? 0 : new_size) + Grams::memory(new_size) <= most;
+	const Ranges unused = filter_fits ? unused_noise(old_data, packed.old_segments, packed.new_view, workers)
+					  : Ranges{};
 	if (!unused.empty()) {
 		old_ranges.insert(old_ranges.end(), unused.begin(), unused.end());
 		merge(old_ranges);

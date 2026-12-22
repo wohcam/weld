@@ -106,7 +106,7 @@ std::vector<Copy> collect(std::span<std::vector<Copy>> found)
 
 template<class Index>
 std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Workers &workers, const DiffOptions &options,
-				LiteralPricing pricing)
+				LiteralPricing pricing, bool bounded)
 {
 	// The initial classification writes every seed. Both scatters clear the intervening slots.
 	auto storage = std::make_unique_for_overwrite<Index[]>(packed.old_view.size());
@@ -149,12 +149,15 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 	for (std::size_t block = 0; block < blocks; block += kSpread) {
 		noise += static_cast<std::size_t>(noisy(block_at(block)));
 	}
-	if (noise * kSpread * 8 > blocks) {
+	held += (sa.size() + ranges.size()) * sizeof(Index);
+	const std::uint64_t filter = Grams::memory(packed.old_view.size());
+	if (noise * kSpread * 8 > blocks &&
+	    (!bounded || options.memory_budget == 0 || held + filter <= options.memory_budget)) {
 		grams.emplace(packed.old_view.size());
 		grams->add(packed.old_view, workers);
+		held += filter;
 	}
 	std::vector<std::vector<Copy>> found(blocks);
-	held += (sa.size() + ranges.size()) * sizeof(Index);
 	{
 		std::atomic<std::size_t> next{0};
 		// Each index builds its own scratch tables, so more indices than blocks would build tables no block uses.
@@ -208,8 +211,8 @@ std::vector<Copy> find_copies(std::span<const std::byte> old_data, std::span<con
 			workers.grow(restore_workers);
 		}
 		copies = std::cmp_less_equal(packed.old_view.size(), std::numeric_limits<std::int32_t>::max())
-				 ? search_copies<std::uint32_t>(packed, held, workers, options, pricing)
-				 : search_copies<std::uint64_t>(packed, held, workers, options, pricing);
+				 ? search_copies<std::uint32_t>(packed, held, workers, options, pricing, bounded)
+				 : search_copies<std::uint64_t>(packed, held, workers, options, pricing, bounded);
 	}
 	{
 		std::vector<Copy> found = unpack(std::move(copies), packed, blocks, old_data, new_data);

@@ -33,7 +33,8 @@ but the first and last block of each run of 4 MiB or more of equal 1 KiB blocks 
 array of what is left of the old file (4 bytes per byte, 8 when that is 2 GiB or more) and searches what is left of the
 new file. So it needs the two files plus the parts that differ, copied, plus the suffix array of the differing part of
 the old file: about 6 bytes per byte of the old file plus twice the new file when nothing is shared, and much less for
-similar files.
+similar files. Where those parts look random, as compressed data does, it also holds a filter of the strings of the new
+file's before it sorts and one of the old file's while it searches, of up to 2 bytes per byte.
 
 While it compresses, it holds the uncompressed patch and the patch instead, each at most about the size of the new
 file, plus a zstd context per worker: up to 32 workers, one per job of 2 MiB (fewer for patches under 8 MiB), each about
@@ -49,6 +50,6 @@ below what one thread and one worker need, and where the estimates fall short, `
 `diff_file` with a budget maps the two files without reading them ahead and drops their pages from memory as each pass
 reads them, so they count for little. When the two files are larger together than the budget, it also cuts the new file
 into chunks of a 256th of the budget (2 MiB at least), leaves to the literals what a suffix search that would not fit
-would have searched, codes compressed streams as they are, and codes executables the general way when a copy of the
-old file would not fit; the patch then depends on the budget. Two structured 2 GiB files diff within 72 MiB at
+would have searched, does without those filters when they would not fit, codes compressed streams as they are, and codes
+executables the general way when a copy of the old file would not fit; the patch then depends on the budget. Two structured 2 GiB files diff within 72 MiB at
 `--memory 512`. The uncompressed and compressed patch are still held whole.

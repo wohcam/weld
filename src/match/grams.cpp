@@ -36,11 +36,15 @@ void prefetch_bit(const void *address) noexcept
 } // namespace
 
 Grams::Grams(std::uint64_t size)
+	: words_(static_cast<std::size_t>(memory(size) / sizeof(std::uint64_t))),
+	  shift_(64 - static_cast<unsigned>(std::countr_zero(8 * memory(size))))
+{
+}
+
+std::uint64_t Grams::memory(std::uint64_t size) noexcept
 {
 	// Eight bits a string leave about one string in ten that the text does not hold reported.
-	const auto bits = std::clamp(static_cast<unsigned>(std::bit_width(8 * size)), 16U, 36U);
-	words_ = std::vector<std::atomic<std::uint64_t>>((std::size_t{1} << bits) / 64);
-	shift_ = 64 - bits;
+	return (std::uint64_t{1} << std::clamp(static_cast<unsigned>(std::bit_width(8 * size)), 16U, 36U)) / 8;
 }
 
 std::uint64_t Grams::hash(const std::byte *at) noexcept
