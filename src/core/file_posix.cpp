@@ -207,7 +207,7 @@ Error InputFile::error() const noexcept
 	return system_error("cannot read", path_, error_);
 }
 
-MappedFile::MappedFile(MappedFile &&other) noexcept : view_(std::exchange(other.view_, {})) {}
+MappedFile::MappedFile(MappedFile &&other) noexcept : view_(std::exchange(other.view_, {})), pieces_(other.pieces_) {}
 
 MappedFile::~MappedFile()
 {

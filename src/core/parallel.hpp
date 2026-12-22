@@ -82,6 +82,16 @@ inline void await_change(const std::atomic<unsigned> &value, unsigned old, int s
 	}
 }
 
+// A thread that runs body until asked to stop, or none when the system cannot start one.
+template<class Body> std::jthread thread_of(Body body) noexcept
+{
+	try {
+		return std::jthread(std::move(body));
+	} catch (const std::exception &) {
+		return {};
+	}
+}
+
 // A group of threads that run one job at a time: run() hands out the indices of a job to the workers and the
 // caller, returns when every index is done, and rethrows the first exception. Results must go to storage that no
 // two indices share. When the system cannot start all the threads asked for, it runs on those that started.

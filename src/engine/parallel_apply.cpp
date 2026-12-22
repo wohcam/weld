@@ -240,16 +240,6 @@ private:
 	std::size_t count_ = 0;
 };
 
-// A thread that runs body until asked to stop, or none when the system cannot start one.
-template<class Body> std::jthread thread_of(Body body) noexcept
-{
-	try {
-		return std::jthread(std::move(body));
-	} catch (const std::exception &) {
-		return {};
-	}
-}
-
 // Why a frame failed to decode, and where in the frame.
 struct FrameFault {
 	ErrorCode code = ErrorCode::kInvalidPatch;

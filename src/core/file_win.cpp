@@ -5,12 +5,14 @@
 
 #include "core/error.hpp"
 #include "core/file_system.hpp"
+#include "core/parallel.hpp"
 
 #include <weld/error.hpp>
 
 #if !WELD_IMPORT_STD
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -18,9 +20,11 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 #endif
@@ -199,11 +203,89 @@ Error InputFile::error() const noexcept
 	return system_error("cannot read", path_, error_);
 }
 
-MappedFile::MappedFile(MappedFile &&other) noexcept : view_(std::exchange(other.view_, {})) {}
+namespace {
+
+// The system ends a view on one thread, which takes longer for a large file than reading it does. Adjacent views of this
+// size can end side by side.
+constexpr std::size_t kViewSize = std::size_t{8} << 20;
+constexpr unsigned kUnmapThreads = 8;
+
+// Ends views of kViewSize bytes, or less for the last, that lie one after another.
+void unmap_views(std::span<std::byte> views) noexcept
+{
+	const std::size_t count = (views.size() + kViewSize - 1) / kViewSize;
+	std::atomic<std::size_t> next{0};
+	const auto unmap = [&] {
+		for (std::size_t i = next++; i < count; i = next++) {
+			UnmapViewOfFile(&views[i * kViewSize]);
+		}
+	};
+	std::array<std::jthread, kUnmapThreads - 1> threads;
+	for (std::jthread &thread : std::span(threads).first(std::min(threads.size(), count - 1))) {
+		thread = thread_of(unmap);
+	}
+	unmap();
+}
+
+// Maps size bytes in views, or returns nullptr where the system does not place them one after another.
+std::byte *map_views(HANDLE mapping, std::size_t size) noexcept
+{
+	void *const room = VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS);
+	if (room == nullptr) {
+		return nullptr;
+	}
+	// Another thread can take the addresses once they are free; the views then fail.
+	VirtualFree(room, 0, MEM_RELEASE);
+	auto *const views = static_cast<std::byte *>(room);
+	for (std::size_t at = 0; at < size; at += kViewSize) {
+		const auto offset = static_cast<std::uint64_t>(at);
+		if (MapViewOfFileEx(mapping, FILE_MAP_READ, static_cast<DWORD>(offset >> 32U),
+				    static_cast<DWORD>(offset), std::min(kViewSize, size - at),
+				    views + at) == nullptr) {
+			if (at != 0) {
+				unmap_views({views, at});
+			}
+			return nullptr;
+		}
+	}
+	return views;
+}
+
+// The whole file, in several views when it is large, or no bytes when the system cannot map it.
+std::pair<std::span<std::byte>, bool> map_file(HANDLE file, std::uint64_t size, std::error_code &error) noexcept
+{
+	HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+	if (mapping == nullptr) {
+		error = last_error();
+		return {};
+	}
+	const auto length = static_cast<std::size_t>(size);
+	std::byte *view = length > kViewSize ? map_views(mapping, length) : nullptr;
+	const bool pieces = view != nullptr;
+	if (!pieces) {
+		view = static_cast<std::byte *>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+		error = last_error();
+	}
+	CloseHandle(mapping);
+	return {{view, view != nullptr ? length : 0}, pieces};
+}
+
+} // namespace
+
+MappedFile::MappedFile(MappedFile &&other) noexcept
+	: view_(std::exchange(other.view_, {})), pieces_(other.pieces_), ahead_(std::move(other.ahead_))
+{
+}
 
 MappedFile::~MappedFile()
 {
-	if (!view_.empty()) {
+	if (view_.empty()) {
+		return;
+	}
+	ahead_ = {};
+	if (pieces_) {
+		unmap_views(view_);
+	} else {
 		UnmapViewOfFile(view_.data());
 	}
 }
@@ -217,21 +299,22 @@ std::expected<MappedFile, Error> MappedFile::open(const std::filesystem::path &p
 	if (file->size() == 0) {
 		return MappedFile({});
 	}
-	HANDLE mapping = CreateFileMappingW(native(file->handle()), nullptr, PAGE_READONLY, 0, 0, nullptr);
-	if (mapping == nullptr) {
-		return std::unexpected(system_error("cannot map", path, last_error()));
-	}
-	void *view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-	const std::error_code error = last_error();
-	CloseHandle(mapping);
-	if (view == nullptr) {
+	std::error_code error;
+	const auto [view, pieces] = map_file(native(file->handle()), file->size(), error);
+	if (view.empty()) {
 		return std::unexpected(system_error("cannot map", path, error));
 	}
+	MappedFile mapped(view, pieces);
 	if (ahead) {
-		WIN32_MEMORY_RANGE_ENTRY range{view, static_cast<SIZE_T>(file->size())};
-		PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+		// It takes as long for a file the system has cached, which needs none of it, so nothing waits for it.
+		mapped.ahead_ = thread_of([view](const std::stop_token &stop) {
+			for (std::size_t at = 0; at < view.size() && !stop.stop_requested(); at += kViewSize) {
+				WIN32_MEMORY_RANGE_ENTRY range{&view[at], std::min(kViewSize, view.size() - at)};
+				PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+			}
+		});
 	}
-	return MappedFile({static_cast<std::byte *>(view), static_cast<std::size_t>(file->size())});
+	return mapped;
 }
 
 void drop_resident(std::span<const std::byte> mapped) noexcept
@@ -245,16 +328,12 @@ void drop_resident(std::span<const std::byte> mapped) noexcept
 
 std::expected<MappedFile, Error> MappedFile::open(const InputFile &file) noexcept
 {
-	HANDLE mapping = CreateFileMappingW(native(file.handle()), nullptr, PAGE_READONLY, 0, 0, nullptr);
-	if (mapping == nullptr) {
+	std::error_code error;
+	const auto [view, pieces] = map_file(native(file.handle()), file.size(), error);
+	if (view.empty()) {
 		return std::unexpected(make_error(ErrorCode::kIo, 0, "cannot map the old file"));
 	}
-	void *view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-	CloseHandle(mapping);
-	if (view == nullptr) {
-		return std::unexpected(make_error(ErrorCode::kIo, 0, "cannot map the old file"));
-	}
-	return MappedFile({static_cast<std::byte *>(view), static_cast<std::size_t>(file.size())});
+	return MappedFile(view, pieces);
 }
 
 namespace {

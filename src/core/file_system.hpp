@@ -15,6 +15,7 @@ import std;
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 #endif
 
@@ -75,9 +76,13 @@ public:
 	void drop_resident() const noexcept { weld::detail::drop_resident(view_); }
 
 private:
-	explicit MappedFile(std::span<std::byte> view) noexcept : view_(view) {}
+	explicit MappedFile(std::span<std::byte> view, bool pieces = false) noexcept : view_(view), pieces_(pieces) {}
 
 	std::span<std::byte> view_;
+	// Whether Windows holds the file in several mappings, one after another.
+	[[maybe_unused]] bool pieces_;
+	// Reads the file ahead on Windows, until the mapping goes.
+	std::jthread ahead_;
 };
 
 // A new file written under a temporary name beside its destination; commit() renames it into place, and the
