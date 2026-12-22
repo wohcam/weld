@@ -311,6 +311,68 @@ std::uint64_t job_size(const ZSTD_compressionParameters &parameters) noexcept
 	return std::max<std::uint64_t>(kJobSize, std::uint64_t{1} << (parameters.windowLog - (9 - kOverlapLog)));
 }
 
+// Whether at least nine in ten of the places sampled in content look random.
+bool mostly_random(std::span<const std::byte> content) noexcept
+{
+	constexpr std::size_t kSpacing = std::size_t{16} << 10;
+	constexpr std::size_t kSample = 1024;
+	std::size_t samples = 0;
+	std::size_t random = 0;
+	for (std::size_t at = 0; at + kSample <= content.size(); at += kSpacing) {
+		++samples;
+		random += static_cast<std::size_t>(looks_random(content.subspan(at, kSample)));
+	}
+	return random * 10 >= samples * 9 && random != 0;
+}
+
+// Sets how zstd searches the next jobs. In noise it hardly looks for matches, which take most of the time there and
+// save nothing but where noise repeats, which the search for distant matches finds. The strategy stays the slowest one,
+// which still codes a block that shrinks by less than a 64th.
+std::size_t set_search(ZSTD_CCtx *context, bool noise) noexcept
+{
+	// Zero leaves a parameter to the level.
+	constexpr std::array<std::pair<ZSTD_cParameter, int>, 6> kNoise{{{ZSTD_c_strategy, ZSTD_btultra2},
+									 {ZSTD_c_searchLog, 1},
+									 {ZSTD_c_hashLog, 14},
+									 {ZSTD_c_chainLog, 14},
+									 {ZSTD_c_minMatch, 6},
+									 {ZSTD_c_targetLength, 8}}};
+	std::size_t result = 0;
+	for (const auto &[parameter, value] : kNoise) {
+		if (ZSTD_isError(result) == 0) {
+			result = ZSTD_CCtx_setParameter(context, parameter, noise ? value : 0);
+		}
+	}
+	return result;
+}
+
+// Compresses body with a search for each job. The frame does not depend on the thread count, as each job is made
+// before the parameters of the next one are set.
+std::size_t compress_jobs(ZSTD_CCtx *context, std::span<std::byte> frame, std::span<const std::byte> body,
+			  std::span<const char> noise, std::size_t job)
+{
+	std::size_t result = ZSTD_CCtx_setParameter(context, ZSTD_c_enableLongDistanceMatching, ZSTD_ps_enable);
+	if (ZSTD_isError(result) == 0) {
+		result = ZSTD_CCtx_setPledgedSrcSize(context, body.size());
+	}
+	ZSTD_outBuffer out{.dst = frame.data(), .size = frame.size(), .pos = 0};
+	for (std::size_t i = 0; i < noise.size() && ZSTD_isError(result) == 0; ++i) {
+		const auto part = body.subspan(i * job, std::min(job, body.size() - (i * job)));
+		const bool last = i + 1 == noise.size();
+		const unsigned made = ZSTD_getFrameProgression(context).currentJobID;
+		ZSTD_inBuffer in{.src = part.data(), .size = part.size(), .pos = 0};
+		result = set_search(context, noise[i] != 0);
+		while (ZSTD_isError(result) == 0) {
+			result = ZSTD_compressStream2(context, &out, &in, last ? ZSTD_e_end : ZSTD_e_continue);
+			if (last ? result == 0
+				 : in.pos == in.size && ZSTD_getFrameProgression(context).currentJobID != made) {
+				break;
+			}
+		}
+	}
+	return ZSTD_isError(result) != 0 ? result : out.pos;
+}
+
 std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte> body, const EncodeOptions &options,
 						      std::uint64_t held, std::uint64_t &window_log)
 {
@@ -321,8 +383,17 @@ std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte>
 	}
 	std::vector<std::byte> frame(ZSTD_compressBound(body.size()));
 	std::size_t result = configure(context.get(), options, zstd_workers(body.size(), options, held + frame.size()));
+	// Lower levels give up on noise soon enough.
+	constexpr int kSlowLevel = 13;
+	std::vector<char> noise;
+	const auto job = static_cast<std::size_t>(job_size(frame_parameters(body.size(), options)));
+	for (std::size_t at = 0; options.level >= kSlowLevel && at < body.size(); at += job) {
+		noise.push_back(mostly_random(body.subspan(at, std::min(job, body.size() - at))) ? 1 : 0);
+	}
 	if (ZSTD_isError(result) == 0) {
-		result = ZSTD_compress2(context.get(), frame.data(), frame.size(), body.data(), body.size());
+		result = std::ranges::contains(noise, 1)
+				 ? compress_jobs(context.get(), frame, body, noise, job)
+				 : ZSTD_compress2(context.get(), frame.data(), frame.size(), body.data(), body.size());
 	}
 	if (ZSTD_isError(result) != 0) {
 		const ErrorCode code = ZSTD_getErrorCode(result) == ZSTD_error_memory_allocation

@@ -38,7 +38,7 @@ void prefetch_bit(const void *address) noexcept
 Grams::Grams(std::uint64_t size)
 {
 	// Eight bits a string leave about one string in ten that the text does not hold reported.
-	const auto bits = std::clamp(static_cast<unsigned>(std::bit_width(8 * size)), 16U, 31U);
+	const auto bits = std::clamp(static_cast<unsigned>(std::bit_width(8 * size)), 16U, 36U);
 	words_ = std::vector<std::atomic<std::uint64_t>>((std::size_t{1} << bits) / 64);
 	shift_ = 64 - bits;
 }

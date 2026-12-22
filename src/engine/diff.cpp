@@ -1467,7 +1467,7 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 	// Diffing and applying take longer with streams to inflate, so they must save these shares of what the streams that
 	// changed take as they are and of the patch.
 	constexpr std::uint64_t kStreamShare = 64;
-	constexpr std::uint64_t kPatchShare = 256;
+	constexpr std::uint64_t kPatchShare = 512;
 
 	std::optional<Workers> pool;
 	if (new_data.size() > kScanAlone) {
@@ -1535,22 +1535,9 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 		if (!stream) {
 			return;
 		}
+		// The check of the whole patch rebuilds the stream.
 		std::optional<std::vector<std::byte>> recipe = deflate::best_recipe(*stream, team);
-		if (!recipe || !pays(picked[k], recipe->size())) {
-			return;
-		}
-		// Long streams at slow levels have independently verifiable checkpoints.
-		const auto window = deflate::padded(stream->plain);
-		deflate::Rebuild job(window, *recipe);
-		if (team != nullptr && options.memory_budget == 0) {
-			team->run(job.pieces(), [&](std::size_t piece) { job.run(piece); });
-		} else {
-			for (std::size_t piece = 0; piece < job.pieces(); ++piece) {
-				job.run(piece);
-			}
-		}
-		const auto rebuilt = job.join();
-		if (rebuilt && std::ranges::equal(*rebuilt, bytes)) {
+		if (recipe && pays(picked[k], recipe->size())) {
 			recipes[k] = std::move(recipe);
 		}
 	});
@@ -1691,9 +1678,10 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 										     chosen, layout,
 										     thread_count(chosen.threads));
 				    !checked) {
-					return std::unexpected(std::move(checked.error()));
+					*transformed = std::unexpected(std::move(checked.error()));
 				}
 			}
+			// Any other failure leaves the streams as they are.
 			if (transformed && (*transformed || transformed->error().code == ErrorCode::kCancelled)) {
 				return std::move(*transformed);
 			}

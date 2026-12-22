@@ -141,6 +141,33 @@ TEST(ZstdMemory, WorkersFitTheBudget)
 	EXPECT_EQ(weld::detail::zstd_workers(std::size_t{32} << 20, options, 0), 16U);
 }
 
+// Slow jobs of text before quick ones of noise leave zstd's table of jobs full on some thread counts.
+TEST(CompressFrame, NoiseAmongTextGivesTheSameFrameForAnyThreadCount)
+{
+	Bytes body;
+	for (std::uint32_t i = 0; i < 3; ++i) {
+		const Bytes text = weld_test::random_bytes(700'000, i, 20);
+		const Bytes noise = weld_test::random_bytes(5'000'000, 100 + i);
+		body.insert(body.end(), text.begin(), text.end());
+		body.insert(body.end(), noise.begin(), noise.end());
+	}
+	const auto compress = [&](unsigned threads) {
+		std::uint64_t window_log = 0;
+		return weld::detail::compress_frame(body, {.level = 19, .threads = threads}, 0, window_log)
+			.value_or(Bytes{});
+	};
+	const Bytes one = compress(1);
+	for (const unsigned threads : {2U, 20U}) {
+		EXPECT_TRUE(compress(threads) == one) << threads;
+	}
+	EXPECT_LT(one.size(), 3 * (5'010'000U + 400'000U));
+	const std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> context(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+	ASSERT_EQ(ZSTD_isError(ZSTD_DCtx_setParameter(context.get(), ZSTD_d_format, ZSTD_f_zstd1_magicless)), 0U);
+	Bytes back(body.size());
+	ASSERT_EQ(ZSTD_decompressDCtx(context.get(), back.data(), back.size(), one.data(), one.size()), body.size());
+	EXPECT_TRUE(back == body);
+}
+
 TEST(PreparePatch, ParallelMatchesSerialAcrossChunkBoundaries)
 {
 	const Bytes old_data = weld_test::random_bytes(20'000, 101);
