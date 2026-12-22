@@ -197,6 +197,30 @@ TEST(Pack, LeavesTheViewsEmptyWhenTheyWouldNotFit)
 	EXPECT_EQ(weld::detail::pack(old_data, new_data, {}, one, 20'000).old_view.data(), old_data.data());
 }
 
+// Old holds one text three times, each copy at another offset from a block's start, and new none of it.
+TEST(Pack, LeavesOutWhatOldRepeats)
+{
+	const Bytes text = random_bytes(8'000'000, 50, 16);
+	Bytes old_data;
+	for (const std::size_t gap : {std::size_t{0}, std::size_t{100}, std::size_t{1500}}) {
+		const Bytes between = random_bytes(gap, 51, 16);
+		old_data.insert(old_data.end(), between.begin(), between.end());
+		old_data.insert(old_data.end(), text.begin(), text.end());
+	}
+	const Bytes new_data = random_bytes(5000, 52, 16);
+	weld::detail::Workers one(1);
+	weld::detail::Workers many(5);
+	const weld::detail::Packed packed = weld::detail::pack(old_data, new_data, {}, one);
+	EXPECT_TRUE(std::ranges::equal(packed.old_view.first(text.size()), text));
+	EXPECT_LT(packed.old_view.size(), text.size() + 60'000);
+	for (const weld::detail::Segment &segment : packed.old_segments) {
+		EXPECT_TRUE(std::ranges::equal(packed.old_view.subspan(segment.packed, segment.length),
+					       std::span(old_data).subspan(segment.real, segment.length)));
+	}
+	const weld::detail::Packed parallel = weld::detail::pack(old_data, new_data, {}, many);
+	EXPECT_TRUE(std::ranges::equal(parallel.old_view, packed.old_view));
+}
+
 TEST(Pack, KeepsNoiseWhenItsFilterWouldNotFit)
 {
 	const Bytes old_data = random_bytes(2'000'000, 48);

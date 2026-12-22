@@ -478,6 +478,70 @@ Ranges repeated_blocks(std::span<const std::byte> old_data, Workers &workers)
 	return ranges;
 }
 
+// The runs of a block or more of old's packed view that repeat bytes well before them, as ranges in order. A search finds
+// what they hold in the bytes they repeat, and text that repeats takes the longest to sort. None when they are under a
+// quarter of the view, where the copies they break up cost more than the time they save is worth.
+Ranges repeated_runs(std::span<const std::byte> view, Workers &workers)
+{
+	constexpr std::size_t kLeast = std::size_t{16} << 20;
+	constexpr std::size_t kShare = 4;
+	// Leaving out runs that repeat what lies just before them would break copies of periodic data into periods.
+	constexpr std::size_t kApart = std::size_t{1} << 20;
+	if (view.size() < kLeast) {
+		return {};
+	}
+	const BlockTable table(view, workers, nullptr);
+	std::vector<Ranges> found((view.size() + kScanChunk - 1) / kScanChunk);
+	workers.run(found.size(), [&](std::size_t chunk) {
+		constexpr std::uint64_t kPower = power(kBlockSize - 1);
+		std::size_t pos = chunk * kScanChunk;
+		const std::size_t end = std::min(view.size(), pos + kScanChunk);
+		if (end - pos < kBlockSize) {
+			return;
+		}
+		std::size_t last_end = pos;
+		std::uint64_t hash = hash_block(view, pos);
+		for (;;) {
+			const BlockTable::Entry hit = table.find(hash);
+			const std::size_t from = hit.block * kBlockSize;
+			if (hit.block != kNone && from + kApart <= pos &&
+			    std::memcmp(&view[from], &view[pos], kBlockSize) == 0) {
+				const std::size_t length =
+					kBlockSize +
+					common_prefix(view.subspan(from + kBlockSize, kApart - kBlockSize),
+						      view.subspan(pos + kBlockSize, end - pos - kBlockSize));
+				std::size_t before = 0;
+				while (before < pos - last_end && before < from &&
+				       view[from - before - 1] == view[pos - before - 1]) {
+					++before;
+				}
+				found[chunk].emplace_back(pos - before, pos + length);
+				last_end = pos + length;
+				pos = last_end;
+				if (pos + kBlockSize > end) {
+					return;
+				}
+				hash = hash_block(view, pos);
+				continue;
+			}
+			if (pos + kBlockSize >= end) {
+				return;
+			}
+			hash = ((hash - (byte_at(view, pos) * kPower)) * kMultiplier) + byte_at(view, pos + kBlockSize);
+			++pos;
+		}
+	});
+	Ranges ranges;
+	std::uint64_t total = 0;
+	for (const Ranges &part : found) {
+		for (const auto &[begin, end] : part) {
+			ranges.emplace_back(begin, end);
+			total += end - begin;
+		}
+	}
+	return total < view.size() / kShare ? Ranges{} : ranges;
+}
+
 } // namespace
 
 std::vector<Copy> match_blocks(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
@@ -556,6 +620,20 @@ Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_
 		packed.old_segments = gaps(old_data.size(), old_ranges, kMinOldFragment);
 	}
 	packed.old_view = old_ranges.empty() ? old_data : gather(old_data, packed.old_segments, packed.old_bytes);
+	if (const Ranges repeats = repeated_runs(packed.old_view, workers); !repeats.empty()) {
+		for (auto [begin, end] : repeats) {
+			auto segment = std::ranges::upper_bound(packed.old_segments, begin, {}, &Segment::packed) - 1;
+			for (; begin < end; ++segment) {
+				const std::uint64_t length = std::min(end, segment->packed + segment->length) - begin;
+				const std::uint64_t real = segment->real + (begin - segment->packed);
+				old_ranges.emplace_back(real, real + length);
+				begin += length;
+			}
+		}
+		merge(old_ranges);
+		packed.old_segments = gaps(old_data.size(), old_ranges, kMinOldFragment);
+		packed.old_view = gather(old_data, packed.old_segments, packed.old_bytes);
+	}
 	if (old_ranges.empty()) {
 		packed.old_segments.clear();
 	}
