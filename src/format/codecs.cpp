@@ -68,11 +68,26 @@ std::optional<lzma_options_lzma> preset_options(std::uint32_t preset) noexcept
 	return options;
 }
 
+// The options of the xz preset for a level of 1 to 22.
+std::optional<lzma_options_lzma> level_options(int level) noexcept
+{
+	constexpr int kExtremeFrom = 19;
+	return preset_options(static_cast<std::uint32_t>(std::min(9, level / 2)) |
+			      (level >= kExtremeFrom ? LZMA_PRESET_EXTREME : 0U));
+}
+
 bool zstd_frame_fits(std::span<const std::byte> begin, std::uint64_t window_log) noexcept
 {
 	ZSTD_frameHeader header{};
 	return ZSTD_getFrameHeader_advanced(&header, begin.data(), begin.size(), ZSTD_f_zstd1_magicless) == 0 &&
 	       header.frameType == ZSTD_frame && header.windowSize <= (std::uint64_t{1} << window_log);
+}
+
+// The most that size bytes take as LZMA2, which stores data that does not shrink in chunks of 64 KiB with a 3-byte
+// header each.
+std::size_t part_room(std::size_t size) noexcept
+{
+	return size + (size / 64) + 1024;
 }
 
 // The decoder's memory depends on the frame's block size, so only frames of 64 KiB blocks are taken.
@@ -258,37 +273,82 @@ std::uint64_t decoder_memory(Codec codec, std::uint64_t window_log) noexcept
 	return 0;
 }
 
-std::expected<std::vector<std::byte>, Error> compress_lzma2(std::span<const std::byte> data, int level,
-							    std::uint64_t window_log, std::uint64_t &dictionary_log)
+std::uint64_t lzma2_dictionary_log(std::size_t size, std::uint64_t window_log) noexcept
 {
-	constexpr int kExtremeFrom = 19;
-	const std::uint32_t preset = static_cast<std::uint32_t>(std::min(9, level / 2)) |
-				     (level >= kExtremeFrom ? LZMA_PRESET_EXTREME : 0U);
-	std::optional<lzma_options_lzma> options = preset_options(preset);
+	const auto needed = static_cast<std::uint32_t>(std::bit_ceil(std::min<std::uint64_t>(size, kMaxDictionary)));
+	return static_cast<std::uint64_t>(
+		std::countr_zero(std::max(kMinDictionary, std::min(needed, dictionary(window_log)))));
+}
+
+std::expected<std::vector<std::byte>, Error> compress_lzma2_part(std::span<const std::byte> data, std::size_t part,
+								 int level, std::uint64_t window_log, LzmaModel model)
+{
+	std::optional<lzma_options_lzma> options = level_options(level);
 	if (!options) {
 		return std::unexpected(make_error(ErrorCode::kInvalidArgument, 0, "the LZMA2 level is out of range"));
 	}
-	options->dict_size =
-		std::max(kMinDictionary, std::min(static_cast<std::uint32_t>(std::bit_ceil(
-							  std::min<std::uint64_t>(data.size(), kMaxDictionary))),
-						  dictionary(window_log)));
-	dictionary_log = static_cast<std::uint64_t>(std::countr_zero(options->dict_size));
+	const std::size_t begin = part * lzma2_part(data.size());
+	const std::size_t size = std::min(lzma2_part(data.size()), data.size() - begin);
+	// The bytes before a part are its dictionary, as they are the decoder's by then, so the frame is one stream.
+	options->dict_size = std::uint32_t{1} << lzma2_dictionary_log(begin + size, window_log);
+	const auto primed = static_cast<std::uint32_t>(
+		std::min({begin, 2 * lzma2_part(data.size()), std::size_t{options->dict_size}}));
+	if (primed != 0) {
+		options->preset_dict = reinterpret_cast<const std::uint8_t *>(&data[begin - primed]);
+		options->preset_dict_size = primed;
+	}
+	options->lc = model.lc;
+	options->lp = model.lp;
+	options->pb = model.pb;
 	const lzma_filter filters[] = {{.id = LZMA_FILTER_LZMA2, .options = &*options},
 				       {.id = LZMA_VLI_UNKNOWN, .options = nullptr}};
-	// LZMA2 stores data that does not shrink in chunks of 64 KiB with a 3-byte header each.
-	std::vector<std::byte> out(data.size() + (data.size() / 64) + 1024);
+	std::vector<std::byte> out(part_room(size));
 	std::size_t written = 0;
 	const lzma_allocator allocator{.alloc = lzma_alloc, .free = lzma_free, .opaque = nullptr};
-	const lzma_ret result =
-		lzma_raw_buffer_encode(filters, &allocator, reinterpret_cast<const std::uint8_t *>(data.data()),
-				       data.size(), reinterpret_cast<std::uint8_t *>(out.data()), &written, out.size());
+	const lzma_ret result = lzma_raw_buffer_encode(
+		filters, &allocator, reinterpret_cast<const std::uint8_t *>(data.subspan(begin).data()), size,
+		reinterpret_cast<std::uint8_t *>(out.data()), &written, out.size());
 	if (result != LZMA_OK) {
 		return std::unexpected(
 			make_error(result == LZMA_MEM_ERROR ? ErrorCode::kOutOfMemory : ErrorCode::kInvalidArgument, 0,
 				   "LZMA2 could not compress a frame"));
 	}
-	out.resize(written);
+	// A zero byte ends the stream after the last part.
+	out.resize(begin + size == data.size() ? written : written - 1);
 	return out;
+}
+
+std::vector<std::byte> store_lzma2_part(std::span<const std::byte> data, std::size_t part)
+{
+	constexpr std::size_t kChunk = std::size_t{64} << 10;
+	const std::size_t begin = part * lzma2_part(data.size());
+	const std::size_t end = std::min(data.size(), begin + lzma2_part(data.size()));
+	std::vector<std::byte> out;
+	out.reserve((end - begin) + (3 * (((end - begin) / kChunk) + 1)) + 1);
+	for (std::size_t at = begin; at < end; at += kChunk) {
+		const auto chunk = data.subspan(at, std::min(kChunk, end - at));
+		// The stream's first chunk resets the dictionary.
+		out.push_back(at == 0 ? std::byte{1} : std::byte{2});
+		out.push_back(static_cast<std::byte>((chunk.size() - 1) >> 8U));
+		out.push_back(static_cast<std::byte>(chunk.size() - 1));
+		out.insert(out.end(), chunk.begin(), chunk.end());
+	}
+	if (end == data.size()) {
+		out.push_back(std::byte{0});
+	}
+	return out;
+}
+
+std::uint64_t lzma2_part_memory(std::size_t size, int level, std::uint64_t window_log) noexcept
+{
+	std::optional<lzma_options_lzma> options = level_options(level);
+	if (!options) {
+		return UINT64_MAX;
+	}
+	options->dict_size = std::uint32_t{1} << lzma2_dictionary_log(size, window_log);
+	const lzma_filter filters[] = {{.id = LZMA_FILTER_LZMA2, .options = &*options},
+				       {.id = LZMA_VLI_UNKNOWN, .options = nullptr}};
+	return lzma_raw_encoder_memusage(filters) + part_room(std::min(size, lzma2_part(size)));
 }
 
 std::expected<std::vector<std::byte>, Error> compress_lz4(std::span<const std::byte> data, int level)

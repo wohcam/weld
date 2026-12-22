@@ -20,7 +20,10 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <functional>
+#include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <utility>
@@ -311,8 +314,8 @@ std::uint64_t job_size(const ZSTD_compressionParameters &parameters) noexcept
 	return std::max<std::uint64_t>(kJobSize, std::uint64_t{1} << (parameters.windowLog - (9 - kOverlapLog)));
 }
 
-// Whether at least nine in ten of the places sampled in content look random.
-bool mostly_random(std::span<const std::byte> content) noexcept
+// How many in a hundred of the places sampled in content look random.
+std::size_t random_share(std::span<const std::byte> content) noexcept
 {
 	constexpr std::size_t kSpacing = std::size_t{16} << 10;
 	constexpr std::size_t kSample = 1024;
@@ -322,7 +325,37 @@ bool mostly_random(std::span<const std::byte> content) noexcept
 		++samples;
 		random += static_cast<std::size_t>(looks_random(content.subspan(at, kSample)));
 	}
-	return random * 10 >= samples * 9 && random != 0;
+	return samples == 0 ? 0 : random * 100 / samples;
+}
+
+bool mostly_random(std::span<const std::byte> content) noexcept
+{
+	return random_share(content) >= 90;
+}
+
+// Whether the end of content, from begin on, repeats something of the window before each byte. It looks at the strings
+// of eight bytes whose hash picks them, one in 64.
+bool repeats(std::span<const std::byte> content, std::size_t begin, std::size_t window)
+{
+	constexpr unsigned kTableLog = 18;
+	std::vector<std::uint32_t> last(std::size_t{1} << kTableLog);
+	const std::size_t from = begin - std::min(begin, window);
+	for (std::size_t at = from; at + sizeof(std::uint64_t) <= content.size(); ++at) {
+		std::uint64_t word = 0;
+		std::memcpy(&word, &content[at], sizeof(word));
+		const std::uint64_t hash = word * 0x9E3779B97F4A7C15ULL;
+		if ((hash >> 58U) != 0) {
+			continue;
+		}
+		std::uint32_t &before =
+			last[static_cast<std::size_t>((hash >> (58U - kTableLog)) & ((1U << kTableLog) - 1))];
+		if (before != 0 && at >= begin &&
+		    std::memcmp(&content[from + before - 1], &content[at], sizeof(word)) == 0) {
+			return true;
+		}
+		before = static_cast<std::uint32_t>(at - from + 1);
+	}
+	return false;
 }
 
 // Sets how zstd searches the next jobs. In noise it hardly looks for matches, which take most of the time there and
@@ -412,6 +445,174 @@ std::expected<std::vector<std::byte>, Error> compress(std::span<const std::byte>
 	return frame;
 }
 
+// How many threads may each make a part of the largest of contents at once while the encoder holds held bytes.
+unsigned lzma2_threads(std::span<const std::span<const std::byte>> contents, const EncodeOptions &options,
+		       std::uint64_t held) noexcept
+{
+	if (options.memory_budget == 0) {
+		return options.threads;
+	}
+	std::size_t largest = 0;
+	for (const std::span<const std::byte> content : contents) {
+		largest = std::max(largest, content.size());
+	}
+	const std::uint64_t each =
+		lzma2_part_memory(largest, options.level, static_cast<std::uint64_t>(options.window_log));
+	const std::uint64_t fit = options.memory_budget > held ? (options.memory_budget - held) / each : 0;
+	return static_cast<unsigned>(std::clamp<std::uint64_t>(fit, 1, std::max(1U, options.threads)));
+}
+
+// Contents as LZMA2 frames, whose parts are compressed side by side. The slow levels choose for each part what LZMA codes
+// its literals and positions by: all of a small frame is tried, and samples of a larger one's parts. Noise is stored, or
+// compressed at a fast level where it repeats something.
+std::expected<std::vector<std::vector<std::byte>>, Error>
+compress_lzma2(std::span<const std::span<const std::byte>> contents, const EncodeOptions &options, Workers &workers)
+{
+	// The first few differ the most, and are the ones to try on samples.
+	constexpr std::array<LzmaModel, 14> kModels{{{3, 0, 0},
+						     {3, 0, 2},
+						     {0, 0, 0},
+						     {1, 0, 0},
+						     {4, 0, 0},
+						     {2, 1, 0},
+						     {4, 0, 2},
+						     {3, 1, 2},
+						     {2, 0, 0},
+						     {0, 1, 0},
+						     {0, 0, 1},
+						     {1, 1, 1},
+						     {1, 1, 2},
+						     {3, 1, 0}}};
+	constexpr std::size_t kSampledModels = 8;
+	constexpr int kSlowLevel = 13;
+	constexpr std::size_t kTryAll = std::size_t{1} << 20;
+	// Small sections can take fewer bytes at xz's preset 9 than at its extreme variant.
+	constexpr std::size_t kTryPlain = std::size_t{256} << 10;
+	constexpr int kPlainLevel = 18;
+	using Made = std::expected<std::vector<std::byte>, Error>;
+	struct Job {
+		std::size_t content = 0;
+		std::size_t part = 0;
+		std::size_t size = 0;
+		int level = 0;
+		LzmaModel model;
+		// Whether other jobs make the same frame with other models or levels.
+		bool rivals = false;
+		// How many in a hundred of the part's samples look random.
+		std::size_t noise = 0;
+		Made made;
+	};
+	const auto window_log = static_cast<std::uint64_t>(options.window_log);
+	const bool slow = options.level >= kSlowLevel;
+	std::vector<Job> jobs;
+	for (std::size_t c = 0; c < contents.size(); ++c) {
+		const std::size_t size = contents[c].size();
+		if (slow && size != 0 && size <= kTryAll && !mostly_random(contents[c])) {
+			for (const LzmaModel &model : kModels) {
+				Job job{.content = c,
+					.size = size,
+					.level = options.level,
+					.model = model,
+					.rivals = true,
+					.made = {}};
+				jobs.push_back(job);
+				if (size <= kTryPlain && options.level > kPlainLevel) {
+					job.level = kPlainLevel;
+					jobs.push_back(std::move(job));
+				}
+			}
+			continue;
+		}
+		const std::size_t length = lzma2_part(size);
+		for (std::size_t p = 0; p * length < size; ++p) {
+			const std::size_t part = std::min(length, size - (p * length));
+			jobs.push_back({.content = c,
+					.part = p,
+					.size = part,
+					.level = options.level,
+					.model = {},
+					.noise = random_share(contents[c].subspan(p * length, part)),
+					.made = {}});
+		}
+	}
+	const auto part_of = [&](const Job &job) {
+		return contents[job.content].subspan(job.part * lzma2_part(contents[job.content].size()), job.size);
+	};
+
+	// The first few models on samples of the parts that take a slow level.
+	struct Trial {
+		std::size_t job = 0;
+		std::size_t model = 0;
+		std::expected<std::size_t, Error> size = 0;
+	};
+	std::vector<Trial> trials;
+	for (std::size_t i = 0; i < jobs.size(); ++i) {
+		for (std::size_t m = 0; slow && !jobs[i].rivals && jobs[i].noise < 50 && m < kSampledModels; ++m) {
+			trials.push_back({.job = i, .model = m});
+		}
+	}
+	workers.run(trials.size(), [&](std::size_t t) {
+		constexpr std::size_t kSamples = 8;
+		constexpr std::size_t kSample = std::size_t{32} << 10;
+		constexpr int kSampleLevel = 8;
+		const std::span<const std::byte> part = part_of(jobs[trials[t].job]);
+		std::vector<std::byte> samples;
+		for (std::size_t i = 0; i < kSamples && part.size() > kSamples * kSample; ++i) {
+			// The models tell positions apart by up to their lowest 4 bits.
+			const std::size_t at = (part.size() * ((2 * i) + 1) / (2 * kSamples)) & ~std::size_t{15};
+			const auto sample = part.subspan(at, std::min(kSample, part.size() - at));
+			samples.insert(samples.end(), sample.begin(), sample.end());
+		}
+		trials[t].size = compress_lzma2_part(samples.empty() ? part : samples, 0, kSampleLevel, window_log,
+						     kModels[trials[t].model])
+					 .transform([](const std::vector<std::byte> &tried) { return tried.size(); });
+	});
+	std::vector<std::size_t> least(jobs.size(), std::numeric_limits<std::size_t>::max());
+	for (Trial &trial : trials) {
+		if (!trial.size) {
+			return std::unexpected(std::move(trial.size.error()));
+		}
+		if (*trial.size < least[trial.job]) {
+			least[trial.job] = *trial.size;
+			jobs[trial.job].model = kModels[trial.model];
+		}
+	}
+
+	std::vector<std::size_t> order(jobs.size());
+	std::ranges::iota(order, std::size_t{0});
+	std::ranges::stable_sort(order, std::ranges::greater{}, [&](std::size_t i) { return jobs[i].size; });
+	workers.run(jobs.size(), [&](std::size_t i) {
+		// Noise takes the slow levels ages and gains nothing by them.
+		constexpr int kNoiseLevel = 2;
+		constexpr int kMixedLevel = 8;
+		Job &job = jobs[order[i]];
+		const std::span<const std::byte> content = contents[job.content];
+		const std::size_t begin = job.part * lzma2_part(content.size());
+		if (job.noise == 100 &&
+		    !repeats(content.first(begin + job.size), begin, std::size_t{1} << window_log)) {
+			job.made = store_lzma2_part(content, job.part);
+			return;
+		}
+		if (job.noise >= 50) {
+			job.level = std::min(job.level, job.noise >= 90 ? kNoiseLevel : kMixedLevel);
+		}
+		job.made = compress_lzma2_part(content, job.part, job.level, window_log, job.model);
+	});
+	std::vector<std::vector<std::byte>> frames(contents.size());
+	for (Job &job : jobs) {
+		if (!job.made) {
+			return std::unexpected(std::move(job.made.error()));
+		}
+		std::vector<std::byte> &frame = frames[job.content];
+		if (!job.rivals) {
+			frame.insert(frame.end(), job.made->begin(), job.made->end());
+		} else if (frame.empty() || job.made->size() < frame.size()) {
+			frame = std::move(*job.made);
+		}
+	}
+	return frames;
+}
+
 // Eight samples of 1 KiB spread over content all look random.
 bool looks_like_noise(std::span<const std::byte> content) noexcept
 {
@@ -437,9 +638,17 @@ std::expected<std::vector<std::byte>, Error> compress_frame(std::span<const std:
 	switch (options.codec) {
 	case Codec::kZstd:
 		return compress(content, options, held, window_log);
-	case Codec::kLzma2:
-		return compress_lzma2(content, options.level, static_cast<std::uint64_t>(options.window_log),
-				      window_log);
+	case Codec::kLzma2: {
+		window_log = lzma2_dictionary_log(content.size(), static_cast<std::uint64_t>(options.window_log));
+		const std::span contents(&content, 1);
+		Workers workers(lzma2_threads(contents, options, held));
+		std::expected<std::vector<std::vector<std::byte>>, Error> frames =
+			compress_lzma2(contents, options, workers);
+		if (!frames) {
+			return std::unexpected(std::move(frames.error()));
+		}
+		return std::move(frames->front());
+	}
 	case Codec::kLz4:
 		return compress_lz4(content, options.level);
 	case Codec::kDefault:
@@ -771,26 +980,57 @@ std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared
 	std::vector<std::vector<std::byte>> compressed_frames(count);
 	std::vector<std::uint64_t> window_logs(count, kMinWindowLog);
 	std::vector<std::optional<Error>> failures(count);
+	const auto kept_raw = [&](std::size_t f) {
+		return content(f).empty() || options.codec == Codec::kRaw ||
+		       (options.raw_noise && looks_like_noise(content(f)));
+	};
 	// A frame that is no smaller than its content is replaced by the content as it is.
-	const auto code = [&](std::size_t f, const EncodeOptions &frame_options, std::uint64_t held) {
+	const auto place = [&](std::size_t f, std::vector<std::byte> compressed) {
 		Frame &frame = groups[f / kSections].frames[f % kSections];
-		if (content(f).empty() || options.codec == Codec::kRaw ||
-		    (options.raw_noise && looks_like_noise(content(f)))) {
-			frame = {.codec = Codec::kRaw, .size = content(f).size()};
-			return;
-		}
-		std::expected<std::vector<std::byte>, Error> compressed =
-			compress_frame(content(f), frame_options, held, window_logs[f]);
-		if (!compressed) {
-			failures[f] = std::move(compressed.error());
-		} else if (compressed->size() < content(f).size()) {
-			frame = {.codec = options.codec, .size = compressed->size()};
-			compressed_frames[f] = std::move(*compressed);
+		if (!compressed.empty() && compressed.size() < content(f).size()) {
+			frame = {.codec = options.codec, .size = compressed.size()};
+			compressed_frames[f] = std::move(compressed);
 		} else {
 			frame = {.codec = Codec::kRaw, .size = content(f).size()};
 		}
 	};
-	{
+	const auto code = [&](std::size_t f, const EncodeOptions &frame_options, std::uint64_t held) {
+		if (kept_raw(f)) {
+			place(f, {});
+			return;
+		}
+		std::expected<std::vector<std::byte>, Error> compressed =
+			compress_frame(content(f), frame_options, held, window_logs[f]);
+		if (compressed) {
+			place(f, std::move(*compressed));
+		} else {
+			failures[f] = std::move(compressed.error());
+		}
+	};
+	if (options.codec == Codec::kLzma2) {
+		std::vector<std::span<const std::byte>> contents(count);
+		for (std::size_t f = 0; f < count; ++f) {
+			if (!kept_raw(f)) {
+				contents[f] = content(f);
+				window_logs[f] = lzma2_dictionary_log(content(f).size(),
+								      static_cast<std::uint64_t>(options.window_log));
+			}
+		}
+		const unsigned threads = lzma2_threads(contents, options, options.held + prepared_capacity(prepared));
+		std::optional<Workers> own;
+		Workers *team = workers;
+		if (team == nullptr || team->count() != threads) {
+			team = &own.emplace(threads);
+		}
+		std::expected<std::vector<std::vector<std::byte>>, Error> frames =
+			compress_lzma2(contents, options, *team);
+		if (!frames) {
+			return std::unexpected(std::move(frames.error()));
+		}
+		for (std::size_t f = 0; f < count; ++f) {
+			place(f, std::move((*frames)[f]));
+		}
+	} else {
 		if (count > 1 && options.threads > 1 && options.memory_budget == 0) {
 			// A group's frames differ in size by orders of magnitude and zstd runs a frame of under a job on one
 			// thread, so they are coded side by side, each with zstd workers by its share of the content.

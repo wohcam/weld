@@ -1,8 +1,11 @@
 #include "core/parallel.hpp"
 #include "core/types.hpp"
+#include "format/codecs.hpp"
 #include "format/encoder.hpp"
 #include "format/format.hpp"
 #include "test_data.hpp"
+
+#include <weld/patch.hpp>
 
 #include <gtest/gtest.h>
 #include <zstd.h>
@@ -166,6 +169,106 @@ TEST(CompressFrame, NoiseAmongTextGivesTheSameFrameForAnyThreadCount)
 	Bytes back(body.size());
 	ASSERT_EQ(ZSTD_decompressDCtx(context.get(), back.data(), back.size(), one.data(), one.size()), body.size());
 	EXPECT_TRUE(back == body);
+}
+
+// Bytes of a small alphabet that repeat earlier ones for most of their length.
+Bytes repetitive(std::size_t size, std::uint32_t seed)
+{
+	std::mt19937 rng(seed);
+	Bytes out = weld_test::random_bytes(4096, seed, 20);
+	const Bytes fresh = weld_test::random_bytes(1024, seed + 1, 20);
+	while (out.size() < size) {
+		const auto from = static_cast<std::ptrdiff_t>(rng() % (fresh.size() - 40));
+		out.insert(out.end(), fresh.begin() + from, fresh.begin() + from + 40);
+		const std::size_t at = rng() % (out.size() - 400);
+		out.resize(out.size() + 400);
+		std::copy_n(out.begin() + static_cast<std::ptrdiff_t>(at), 400, out.end() - 400);
+	}
+	out.resize(size);
+	return out;
+}
+
+// content as an LZMA2 frame, which must be the same for any thread count and budget and decode to content in the window it
+// states.
+Bytes lzma2_frame(const Bytes &content, int level, int window_log = 23)
+{
+	const auto compress = [&](unsigned threads, std::uint64_t budget, std::uint64_t &stated) {
+		return weld::detail::compress_frame(content,
+						    {.level = level,
+						     .window_log = window_log,
+						     .codec = weld::Codec::kLzma2,
+						     .threads = threads,
+						     .memory_budget = budget},
+						    0, stated)
+			.value_or(Bytes{});
+	};
+	std::uint64_t stated = 0;
+	Bytes frame = compress(1, 0, stated);
+	EXPECT_LE(stated, static_cast<std::uint64_t>(std::max(window_log, 12)));
+	std::uint64_t again = 0;
+	EXPECT_TRUE(compress(5, 0, again) == frame);
+	EXPECT_EQ(again, stated);
+	EXPECT_TRUE(compress(5, 1, again) == frame);
+	weld::detail::FrameDecoder decoder(stated, {});
+	EXPECT_EQ(decoder.start(weld::Codec::kLzma2, std::span(frame).first(std::min<std::size_t>(
+							     frame.size(), weld::detail::FrameDecoder::kStartBytes))),
+		  weld::detail::FrameStart::kReady);
+	Bytes back(content.size());
+	std::span<const std::byte> in = frame;
+	std::span<std::byte> out = back;
+	weld::detail::DecodeStep step{.taken = 0, .given = 0, .status = weld::detail::StepStatus::kMore};
+	while (step.status == weld::detail::StepStatus::kMore) {
+		step = decoder.decode(in, out);
+		if (step.taken == 0 && step.given == 0 && step.status == weld::detail::StepStatus::kMore) {
+			break;
+		}
+		in = in.subspan(step.taken);
+		out = out.subspan(step.given);
+	}
+	EXPECT_EQ(step.status, weld::detail::StepStatus::kEnded);
+	EXPECT_TRUE(in.empty() && out.empty() && back == content);
+	return frame;
+}
+
+TEST(CompressFrame, Lzma2PartsMakeOneStream)
+{
+	constexpr std::size_t kPart = weld::detail::lzma2_part(0);
+	const Bytes text = repetitive((2 * kPart) + 1, 21);
+	const auto start = [&](std::size_t size) {
+		return Bytes(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(size));
+	};
+	for (const std::size_t size :
+	     {std::size_t{1}, std::size_t{1000}, kPart, kPart + 1, 2 * kPart, (2 * kPart) + 1}) {
+		EXPECT_LT(lzma2_frame(start(size), 2).size(), (size / 2) + 300) << size;
+	}
+	// A slow level tries every way of coding literals and positions on a small frame, and samples of a larger one.
+	EXPECT_LE(lzma2_frame(start(20'000), 22).size(), lzma2_frame(start(20'000), 12).size());
+	EXPECT_LE(lzma2_frame(start(1'100'000), 13).size(), lzma2_frame(start(1'100'000), 12).size() + 1000);
+	// A window shorter than a part.
+	lzma2_frame(start(kPart + 5000), 2, 16);
+}
+
+// The second half repeats the first, most of it in the part before.
+TEST(CompressFrame, Lzma2PartsSeeTheTextBeforeThem)
+{
+	Bytes content = weld_test::random_bytes(1'600'000, 22, 20);
+	const std::size_t half = lzma2_frame(content, 2).size();
+	content.insert(content.end(), content.begin(), content.end());
+	EXPECT_LT(lzma2_frame(content, 2).size(), half + (half / 50));
+}
+
+// Noise is stored where it repeats nothing, and still found where it does.
+TEST(CompressFrame, Lzma2NoiseIsStoredUnlessItRepeats)
+{
+	constexpr std::size_t kPart = weld::detail::lzma2_part(0);
+	Bytes content = weld_test::random_bytes(kPart + 100'000, 23);
+	const std::size_t stored = lzma2_frame(content, 22).size();
+	EXPECT_GE(stored, content.size());
+	EXPECT_LE(stored, content.size() + 200);
+	// The next part starts with the bytes before it again.
+	content.resize(kPart);
+	content.insert(content.end(), content.end() - 1'000'000, content.end());
+	EXPECT_LT(lzma2_frame(content, 22).size(), kPart + 20'000);
 }
 
 TEST(PreparePatch, ParallelMatchesSerialAcrossChunkBoundaries)

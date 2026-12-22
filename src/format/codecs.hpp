@@ -67,10 +67,28 @@ private:
 // What a decoder of the codec holds at most for frames in a window of 2^window_log bytes.
 std::uint64_t decoder_memory(Codec codec, std::uint64_t window_log) noexcept;
 
-// A raw LZMA2 stream of data at a level of 1 to 22, from a dictionary of at most max(4 KiB, 2^window_log) bytes,
-// and the log of the dictionary it used.
-std::expected<std::vector<std::byte>, Error> compress_lzma2(std::span<const std::byte> data, int level,
-							    std::uint64_t window_log, std::uint64_t &dictionary_log);
+// An LZMA2 frame of size bytes is made in parts of this many that do not wait for each other. A short part adapts to
+// what it holds, a long one finds more of what text repeats.
+constexpr std::size_t lzma2_part(std::size_t size) noexcept
+{
+	return size < std::size_t{16} << 20 ? std::size_t{2} << 20 : std::size_t{4} << 20;
+}
+// The bits of a byte before a literal, of its position and of a match's position that LZMA codes them by.
+struct LzmaModel {
+	std::uint32_t lc = 3;
+	std::uint32_t lp = 0;
+	std::uint32_t pb = 2;
+};
+// The log of the dictionary for a frame of size bytes, of at most max(4 KiB, 2^window_log) bytes.
+std::uint64_t lzma2_dictionary_log(std::size_t size, std::uint64_t window_log) noexcept;
+// The bytes of data's raw LZMA2 stream for one of its parts at a level of 1 to 22: the parts' bytes one after another
+// are the stream.
+std::expected<std::vector<std::byte>, Error> compress_lzma2_part(std::span<const std::byte> data, std::size_t part,
+								 int level, std::uint64_t window_log, LzmaModel model);
+// The same without looking for anything to shrink.
+std::vector<std::byte> store_lzma2_part(std::span<const std::byte> data, std::size_t part);
+// What compress_lzma2_part holds at most for a frame of size bytes, the part it makes included.
+std::uint64_t lzma2_part_memory(std::size_t size, int level, std::uint64_t window_log) noexcept;
 // An LZ4 frame of data in linked blocks of 64 KiB, fast below level 3 and high-compression from it.
 std::expected<std::vector<std::byte>, Error> compress_lz4(std::span<const std::byte> data, int level);
 
