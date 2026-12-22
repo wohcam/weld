@@ -181,6 +181,8 @@ struct DiffLayout {
 	// old and new are each files joined one after another: executables are looked for inside them, never read from
 	// their starts as one.
 	bool joined = false;
+	// Whether to apply the patch and compare the result, for a caller that does not check a patch around this one.
+	bool check = true;
 };
 
 std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old_data,

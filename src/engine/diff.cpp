@@ -32,6 +32,7 @@
 #include <cstring>
 #include <expected>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -1032,6 +1033,9 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	};
 
 	const auto finalize = [&](std::vector<std::byte> winner) -> std::expected<std::vector<std::byte>, Error> {
+		if (!layout.check) {
+			return winner;
+		}
 		if (std::expected<void, Error> checked =
 			    check_patch(old_data, new_data, winner, options, layout, requested_workers);
 		    !checked) {
@@ -1834,10 +1838,28 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 	const Buffer new_plain = with_plains(new_data, rebuilt, new_plains, rebuilt_plains, workers);
 	const Buffer old_plain = with_plains(old_data, plan.olds, old_plains, copied_plains, workers);
 
+	// Recipes can take seconds to compress, and the inner patch leaves threads idle for longer.
+	std::uint64_t window_log = 0;
+	std::future<std::expected<std::vector<std::byte>, Error>> compressing =
+		std::async([&]() -> std::expected<std::vector<std::byte>, Error> {
+			if (options.codec == Codec::kRaw) {
+				return std::vector<std::byte>{};
+			}
+			return compress_frame(recipe_bytes,
+					      {.level = options.level,
+					       .window_log = options.window_log,
+					       .codec = options.codec,
+					       .threads = std::max(1U, workers.count() / 4),
+					       .chunk_size = chunk_size_for(recipe_bytes.size()),
+					       .group_content = kGroupContent},
+					      0, window_log);
+		});
+
 	DiffOptions inner_options = options;
 	inner_options.transform_streams = false;
 	DiffLayout inner_layout;
 	inner_layout.joined = joined;
+	inner_layout.check = false;
 	std::expected<std::vector<std::byte>, Error> inner =
 		best_patch(old_plain.span(), new_plain.span(), inner_options, inner_layout);
 	if (!inner) {
@@ -1849,17 +1871,7 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 	header.new_size = new_data.size();
 	header.old_hash = hash_of(old_data, &workers);
 	header.new_hash = hash_of(new_data, &workers);
-	std::uint64_t window_log = 0;
-	std::expected<std::vector<std::byte>, Error> compressed =
-		options.codec == Codec::kRaw ? std::expected<std::vector<std::byte>, Error>(std::vector<std::byte>{})
-					     : compress_frame(recipe_bytes,
-							      {.level = options.level,
-							       .window_log = options.window_log,
-							       .codec = options.codec,
-							       .threads = workers.count(),
-							       .chunk_size = chunk_size_for(recipe_bytes.size()),
-							       .group_content = kGroupContent},
-							      0, window_log);
+	const std::expected<std::vector<std::byte>, Error> compressed = compressing.get();
 	if (!compressed) {
 		return compressed;
 	}
