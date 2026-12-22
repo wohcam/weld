@@ -17,6 +17,7 @@ import std;
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <span>
 #include <vector>
 #endif
@@ -49,10 +50,16 @@ std::expected<std::vector<std::byte>, Error> compress_frame(std::span<const std:
 // The chunks' sections before they are compressed: each kind of section of every chunk one after another, and each
 // chunk's sizes.
 struct PreparedPatch {
-	std::array<std::vector<std::byte>, kSections> sections;
+	std::array<std::unique_ptr<std::byte[]>, kSections> sections;
+	Sections sizes{};
 	std::vector<Sections> chunks;
 	std::uint64_t chunk_size = 0;
 	std::uint64_t max_control = 0;
+
+	std::span<const std::byte> section(std::size_t s) const noexcept
+	{
+		return {sections[s].get(), static_cast<std::size_t>(sizes[s])};
+	}
 };
 
 // Bytes of a prepared patch's sections, and what holding them takes.
