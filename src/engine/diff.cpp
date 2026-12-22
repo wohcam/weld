@@ -966,7 +966,7 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 // The fast profile's patch: copies found at samples of both files, coded the general way.
 std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byte> old_data,
 							std::span<const std::byte> new_data, const DiffOptions &options,
-							const DiffLayout &layout)
+							const DiffLayout &layout, bool raise_level)
 {
 	if (std::expected<void, Error> valid = validate_options(options); !valid) {
 		return std::unexpected(std::move(valid.error()));
@@ -998,7 +998,8 @@ std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byt
 			      .memory_budget = options.memory_budget,
 			      .held = layout.inputs_held.value_or(old_data.size() + new_data.size()),
 			      .chunk_size = chunk_size,
-			      .group_content = layout.group_content},
+			      .group_content = layout.group_content,
+			      .raise_level = raise_level},
 			     nullptr, &workers);
 	if (!patch) {
 		return patch;
@@ -1854,7 +1855,7 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 		const DiffOptions chosen = resolved(options);
 		// A bounded diff searches as the balanced profile does, whose search knows how to stay within a budget.
 		if (chosen.profile == Profile::kFast && !layout.bounded) {
-			return fast_patch(old_data, new_data, chosen, layout);
+			return fast_patch(old_data, new_data, chosen, layout, options.level == 0);
 		}
 		if (chosen.transform_streams && !layout.bounded) {
 			std::optional<std::expected<std::vector<std::byte>, Error>> transformed =

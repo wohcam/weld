@@ -40,6 +40,8 @@ struct EncodeOptions {
 	std::uint64_t group_content = kGroupContent;
 	// A frame whose sampled bytes look random is stored as it is without trying the codec.
 	bool raw_noise = false;
+	// zstd codes the frames that are small beside the new file at higher levels, which takes next to no time.
+	bool raise_level = false;
 };
 
 // content as one frame of options.codec, which is not kRaw; window_log gets the window the frame states.

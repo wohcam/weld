@@ -613,6 +613,20 @@ compress_lzma2(std::span<const std::span<const std::byte>> contents, const Encod
 	return frames;
 }
 
+// The highest level that codes a frame in a time that does not show in a quick diff of the new file, or 0.
+int spare_level(std::uint64_t frame, std::uint64_t new_size) noexcept
+{
+	constexpr std::array<int, 3> kLevels{12, 9, 6};
+	std::uint64_t most = (std::uint64_t{8} << 10U) + (new_size >> 14U);
+	for (const int level : kLevels) {
+		if (frame <= most) {
+			return level;
+		}
+		most *= 4;
+	}
+	return 0;
+}
+
 // Eight samples of 1 KiB spread over content all look random.
 bool looks_like_noise(std::span<const std::byte> content) noexcept
 {
@@ -1003,8 +1017,12 @@ std::expected<std::vector<std::byte>, Error> finish_patch(const PreparedPatch &p
 			place(f, {});
 			return;
 		}
+		EncodeOptions chosen = frame_options;
+		if (options.raise_level && options.codec == Codec::kZstd) {
+			chosen.level = std::max(options.level, spare_level(content(f).size(), new_size));
+		}
 		std::expected<std::vector<std::byte>, Error> compressed =
-			compress_frame(content(f), frame_options, held, window_logs[f]);
+			compress_frame(content(f), chosen, held, window_logs[f]);
 		if (compressed) {
 			place(f, std::move(*compressed));
 		} else {

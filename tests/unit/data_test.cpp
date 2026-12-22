@@ -237,4 +237,16 @@ TEST(DataPairs, ReadsFrozenTreePatch)
 	fs::remove_all(work, ignored);
 }
 
+TEST(FastProfile, CompressesSmallPatchesAtHigherLevelsUnlessGivenOne)
+{
+	const std::vector<std::byte> text = weld_test::read_fixture("text.new");
+	weld::DiffOptions options{.profile = weld::Profile::kFast};
+	const auto chosen = weld::diff({}, text, options);
+	options.level = 3;
+	const auto given = weld::diff({}, text, options);
+	ASSERT_TRUE(chosen);
+	ASSERT_TRUE(given);
+	EXPECT_LT(chosen->size() * 100, given->size() * 98);
+}
+
 } // namespace
