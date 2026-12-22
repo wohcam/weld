@@ -85,6 +85,29 @@ namespace {
 class BitSource {
 public:
 	explicit BitSource(Bytes data) : data_(data) {}
+	// Bytes that wide_refill needs left.
+	static constexpr std::size_t kWide = 8;
+	bool wide() const noexcept { return data_.size() - next_ >= kWide; }
+	// Leaves at least 56 bits held. Only the whole bytes that fit count as read, and the bits past them are theirs.
+	void wide_refill() noexcept
+	{
+		std::uint64_t chunk = 0;
+		std::memcpy(&chunk, data_.data() + next_, sizeof(chunk));
+		if constexpr (std::endian::native == std::endian::big) {
+			chunk = std::byteswap(chunk);
+		}
+		bits_ |= chunk << held_;
+		next_ += (63 - held_) / 8;
+		held_ |= 56U;
+	}
+	std::uint64_t bits() const noexcept { return bits_; }
+	void skip(unsigned count) noexcept
+	{
+		bits_ >>= count;
+		held_ -= count;
+	}
+	// Drops the bits past the held ones, which the other readers take to be zero.
+	void settle() noexcept { bits_ &= (std::uint64_t{1} << held_) - 1; }
 	unsigned peek(unsigned width) noexcept
 	{
 		if (held_ < width && data_.size() - next_ >= 4) {
@@ -98,7 +121,7 @@ public:
 			held_ += 32;
 		}
 		while (held_ < width && next_ < data_.size()) {
-			bits_ |= static_cast<unsigned>(data_[next_++]) << held_;
+			bits_ |= static_cast<std::uint64_t>(data_[next_++]) << (held_ % 64);
 			held_ += 8;
 		}
 		return static_cast<unsigned>(bits_) & ((1U << width) - 1);
@@ -190,14 +213,34 @@ unsigned reverse_code(unsigned value, unsigned width) noexcept
 	return reversed;
 }
 
+// What a code of up to kFast bits stands for: its symbol, and for a length or distance the least one it codes and the
+// extra bits to add to that. Its width is 0 when the bits start a longer code or none.
+class Entry {
+public:
+	Entry() noexcept = default;
+	Entry(unsigned symbol, unsigned width, Range range) noexcept
+		: value_(width | (range.bits << 4U) | (symbol << 8U) | (range.base << 17U))
+	{
+	}
+	unsigned width() const noexcept { return value_ & 15U; }
+	unsigned extra() const noexcept { return (value_ >> 4U) & 15U; }
+	unsigned symbol() const noexcept { return (value_ >> 8U) & 511U; }
+	unsigned base() const noexcept { return value_ >> 17U; }
+
+private:
+	std::uint32_t value_ = 0;
+};
+
+enum class Use : std::uint8_t { kLiterals, kDistances, kMeta };
+
 class Decoder {
 public:
-	bool build(std::span<const std::uint8_t> lengths, bool meta = false) noexcept
+	bool build(std::span<const std::uint8_t> lengths, Use use) noexcept
 	{
-		if (!codes_.build(lengths, meta)) {
+		if (!codes_.build(lengths, use == Use::kMeta)) {
 			return false;
 		}
-		fast_.fill(0);
+		fast_.fill({});
 		unsigned offset = 0;
 		for (unsigned width = 1; width <= kMaxBits; ++width) {
 			offsets_[width] = offset;
@@ -212,22 +255,29 @@ public:
 			}
 			symbols_[positions[width]++] = static_cast<std::uint16_t>(symbol);
 			if (width <= kFast) {
+				Range range{};
+				if (use == Use::kLiterals && symbol > kEnd && symbol < kLiterals) {
+					range = kLength[symbol - 257];
+				} else if (use == Use::kDistances && symbol < kDistances) {
+					range = kDistance[symbol];
+				}
 				const auto key = reverse_code(next[width]++, width);
 				for (unsigned i = key; i < fast_.size(); i += 1U << width) {
-					fast_[i] = static_cast<std::uint16_t>((symbol << 4U) | width);
+					fast_[i] = Entry(symbol, width, range);
 				}
 			}
 		}
 		return true;
 	}
+	Entry entry(std::uint64_t bits) const noexcept { return fast_[bits & ((1U << kFast) - 1)]; }
 	std::optional<unsigned> decode(BitSource &in) const noexcept
 	{
-		const auto entry = fast_[in.peek(kFast)];
-		if (entry != 0) {
-			if (!in.discard(entry & 15U)) {
+		const Entry found = entry(in.peek(kFast));
+		if (found.width() != 0) {
+			if (!in.discard(found.width())) {
 				return std::nullopt;
 			}
-			return entry >> 4U;
+			return found.symbol();
 		}
 		unsigned code = reverse_code(in.peek(kFast), kFast);
 		if (!in.discard(kFast)) {
@@ -252,15 +302,15 @@ private:
 	Canonical codes_;
 	std::array<unsigned, kMaxBits + 1> offsets_{};
 	std::array<std::uint16_t, 288> symbols_{};
-	std::array<std::uint16_t, 1U << kFast> fast_{};
+	std::array<Entry, 1U << kFast> fast_{};
 };
 
 class Encoder {
 public:
-	bool build(std::span<const std::uint8_t> lengths, bool meta = false) noexcept
+	bool build(std::span<const std::uint8_t> lengths, Use use) noexcept
 	{
 		Canonical codes;
-		if (!codes.build(lengths, meta)) {
+		if (!codes.build(lengths, use == Use::kMeta)) {
 			return false;
 		}
 		for (std::size_t i = 0; i < lengths.size(); ++i) {
@@ -300,8 +350,8 @@ template<class Alphabet> const Tables<Alphabet> &fixed()
 		Tables<Alphabet> tables;
 		std::array<std::uint8_t, 32> distances{};
 		distances.fill(5);
-		tables.literals.build(kFixedLengths);
-		tables.distances.build(distances);
+		tables.literals.build(kFixedLengths, Use::kLiterals);
+		tables.distances.build(distances, Use::kDistances);
 		return tables;
 	}();
 	return kTables;
@@ -366,7 +416,7 @@ template<class Alphabet, class Fields> bool dynamic(Tables<Alphabet> &tables, Fi
 		widths[kOrder[i]] = static_cast<std::uint8_t>(*width);
 	}
 	Alphabet meta;
-	if (!meta.build(widths, true)) {
+	if (!meta.build(widths, Use::kMeta)) {
 		return false;
 	}
 	std::array<std::uint8_t, kLiterals + kDistances> expanded{};
@@ -394,8 +444,9 @@ template<class Alphabet, class Fields> bool dynamic(Tables<Alphabet> &tables, Fi
 		std::fill_n(expanded.begin() + at, count, value);
 		at += count;
 	}
-	return fields.done() && expanded[kEnd] != 0 && tables.literals.build(std::span(expanded).first(split)) &&
-	       tables.distances.build(std::span(expanded).subspan(split, total - split));
+	return fields.done() && expanded[kEnd] != 0 &&
+	       tables.literals.build(std::span(expanded).first(split), Use::kLiterals) &&
+	       tables.distances.build(std::span(expanded).subspan(split, total - split), Use::kDistances);
 }
 
 std::optional<Token> read_match(BitSource &in, const Decoder &distances, unsigned symbol) noexcept
@@ -414,6 +465,30 @@ std::optional<Token> read_match(BitSource &in, const Decoder &distances, unsigne
 	return Token{static_cast<std::uint16_t>(length.base + *more), static_cast<std::uint16_t>(distance.base + *low)};
 }
 
+// Writes a match's bytes, whose source may include bytes that it writes. May write up to 15 bytes past them.
+void copy_match(std::byte *to, unsigned distance, unsigned length) noexcept
+{
+	const std::byte *from = to - distance;
+	if (distance >= 16) {
+		for (unsigned i = 0; i < length; i += 16) {
+			std::memcpy(to + i, from + i, 16);
+		}
+		return;
+	}
+	if (distance == 1) {
+		std::memset(to, static_cast<int>(*from), length);
+		return;
+	}
+	// Seed the repeating pattern, then double its filled prefix without overlapping memcpy.
+	unsigned made = distance;
+	std::memcpy(to, from, made);
+	while (made < length) {
+		const auto n = std::min(made, length - made);
+		std::memcpy(to + made, to, n);
+		made += n;
+	}
+}
+
 // Discovery only needs the two sizes. Validate distances and block headers
 // exactly as in a full parse, without allocating the plaintext or token lists.
 template<bool Measure = false> class Plaintext {
@@ -426,83 +501,61 @@ public:
 			return false;
 		}
 		if constexpr (!Measure) {
-			if (stream_ != nullptr) {
-				stream_->plain.insert(stream_->plain.end(), bytes.begin(), bytes.end());
-			} else {
-				std::ranges::copy(bytes, out_.subspan(size_).begin());
-			}
+			room(bytes.size());
+			std::ranges::copy(bytes, out_.subspan(size_).begin());
 		}
 		size_ += bytes.size();
 		return true;
 	}
 	bool decode(BitSource &in, const Tables<Decoder> &tables, Block &block)
 	{
+		const std::size_t first = tokens_;
 		for (;;) {
+			if (!decode_fast(in, tables)) {
+				return false;
+			}
 			const auto symbol = tables.literals.decode(in);
 			if (!symbol || *symbol >= kLiterals) {
 				return false;
 			}
 			if (*symbol == kEnd) {
+				block.count = tokens_ - first;
 				return true;
 			}
 			if (size_ == limit_) {
 				return false;
 			}
-			Token token;
+			if constexpr (!Measure) {
+				room(kMargin);
+			}
 			if (*symbol < kEnd) {
 				if constexpr (!Measure) {
-					const auto byte = static_cast<std::byte>(*symbol);
-					if (stream_ != nullptr) {
-						stream_->plain.push_back(byte);
-					} else {
-						out_[size_] = byte;
-					}
+					out_[size_] = static_cast<std::byte>(*symbol);
 				}
 				++size_;
-			} else {
-				const auto match = read_match(in, tables.distances, *symbol);
-				if (!match || match->distance > size_ || match->length > limit_ - size_) {
-					return false;
-				}
-				if constexpr (Measure) {
-					size_ += match->length;
-				} else {
-					token = *match;
-					auto plain = out_;
-					if (stream_ != nullptr) {
-						stream_->plain.resize(size_ + token.length);
-						plain = stream_->plain;
-					}
-					// The source may include bytes produced by this same token.
-					auto *dst = plain.data() + size_;
-					const auto *from = dst - token.distance;
-					if (token.distance >= token.length) {
-						std::memcpy(dst, from, token.length);
-					} else if (token.distance == 1) {
-						std::memset(dst, static_cast<int>(*from), token.length);
-					} else {
-						// Seed the repeating pattern, then double its filled prefix without overlapping memcpy.
-						unsigned made = token.distance;
-						std::memcpy(dst, from, made);
-						while (made < token.length) {
-							const auto n = std::min<unsigned>(made, token.length - made);
-							std::memcpy(dst + made, dst, n);
-							made += n;
-						}
-					}
-					size_ += token.length;
-				}
+				keep({});
+				continue;
+			}
+			const auto match = read_match(in, tables.distances, *symbol);
+			if (!match || match->distance > size_ || match->length > limit_ - size_) {
+				return false;
 			}
 			if constexpr (!Measure) {
-				if (stream_ != nullptr) {
-					stream_->tokens.push_back(token);
+				// Near the end of a fixed buffer there is no room to write past the match.
+				for (unsigned i = 0; i < match->length; ++i) {
+					out_[size_ + i] = out_[size_ + i - match->distance];
 				}
-				++block.count;
 			}
+			size_ += match->length;
+			keep(*match);
 		}
 	}
 	bool inflate(Bytes bytes)
 	{
+		if constexpr (!Measure) {
+			// Most streams inflate to less than this.
+			room(static_cast<std::size_t>(std::min<std::uint64_t>(limit_, 4 * bytes.size())) + kMargin);
+		}
 		BitSource in(bytes);
 		Tables<Decoder> tables;
 		bool last = false;
@@ -539,6 +592,10 @@ public:
 		if (stream_ == nullptr) {
 			return size_ == limit_ && in.consumed() == bytes.size();
 		}
+		if constexpr (!Measure) {
+			stream_->plain.resize(size_);
+			stream_->tokens.resize(tokens_);
+		}
 		stream_->size = in.consumed();
 		stream_->tail = static_cast<std::uint8_t>(in.padding());
 		return true;
@@ -547,10 +604,126 @@ public:
 	std::size_t size() const noexcept { return size_; }
 
 private:
+	// The longest match and what copy_match may write past it.
+	static constexpr std::size_t kMargin = kMaxMatch + 16;
+
+	// Makes room for count more bytes of a parse's plaintext. The end of inflate cuts what is not used.
+	void room(std::size_t count)
+	{
+		if (stream_ != nullptr && out_.size() - size_ < count) {
+			stream_->plain.resize(std::max(size_ + count, 2 * out_.size()));
+			out_ = stream_->plain;
+		}
+	}
+
+	// Where a parse's next tokens go, with room for as many as one step of the fast loop makes.
+	Token *token_room(std::size_t used)
+	{
+		if (stream_ == nullptr) {
+			return nullptr;
+		}
+		constexpr std::size_t kStep = 4;
+		if (stream_->tokens.size() - used < kStep) {
+			stream_->tokens.resize(std::max(std::size_t{1024}, 2 * stream_->tokens.size()));
+		}
+		return stream_->tokens.data() + used;
+	}
+
+	void keep(Token token)
+	{
+		if constexpr (!Measure) {
+			if (Token *const to = token_room(tokens_); to != nullptr) {
+				*to = token;
+			}
+		}
+		++tokens_;
+	}
+
+	// Decodes while whole words of input and room for the longest match are left, up to a symbol that needs the careful
+	// loop: the end of the block, a code past the tables, or one that is not valid.
+	bool decode_fast(BitSource &source, const Tables<Decoder> &tables)
+	{
+		// The state in locals stays in registers. A literal's code takes 10 bits at most here, and a match 38.
+		BitSource in = source;
+		std::size_t size = size_;
+		std::size_t used = tokens_;
+		bool valid = true;
+		while (in.wide() && limit_ - size >= kMargin) {
+			std::byte *out = nullptr;
+			Token *tokens = nullptr;
+			if constexpr (!Measure) {
+				size_ = size;
+				room(kMargin);
+				out = out_.data();
+				tokens = token_room(used);
+			}
+			in.wide_refill();
+			Entry entry = tables.literals.entry(in.bits());
+			unsigned literals = 0;
+			for (; literals < 3 && entry.symbol() < kEnd && entry.width() != 0; ++literals) {
+				if constexpr (!Measure) {
+					out[size] = static_cast<std::byte>(entry.symbol());
+					if (tokens != nullptr) {
+						*tokens++ = {};
+					}
+				}
+				++size;
+				++used;
+				in.skip(entry.width());
+				entry = tables.literals.entry(in.bits());
+			}
+			if (literals == 3) {
+				continue;
+			}
+			if (literals == 2) {
+				if (!in.wide()) {
+					break;
+				}
+				in.wide_refill();
+			}
+			if (entry.width() == 0 || entry.symbol() == kEnd || entry.symbol() >= kLiterals) {
+				break;
+			}
+			const BitSource before = in;
+			in.skip(entry.width());
+			const unsigned length =
+				entry.base() + (static_cast<unsigned>(in.bits()) & ((1U << entry.extra()) - 1));
+			in.skip(entry.extra());
+			const Entry far = tables.distances.entry(in.bits());
+			if (far.width() == 0 || far.symbol() >= kDistances) {
+				in = before;
+				break;
+			}
+			in.skip(far.width());
+			const unsigned distance =
+				far.base() + (static_cast<unsigned>(in.bits()) & ((1U << far.extra()) - 1));
+			in.skip(far.extra());
+			if (distance > size) {
+				valid = false;
+				break;
+			}
+			if constexpr (!Measure) {
+				copy_match(out + size, distance, length);
+				if (tokens != nullptr) {
+					*tokens = {static_cast<std::uint16_t>(length),
+						   static_cast<std::uint16_t>(distance)};
+				}
+			}
+			size += length;
+			++used;
+		}
+		in.settle();
+		source = in;
+		size_ = size;
+		tokens_ = used;
+		return valid;
+	}
+
 	std::span<std::byte> out_;
 	Stream *stream_ = nullptr;
 	std::uint64_t limit_;
 	std::size_t size_ = 0;
+	std::size_t tokens_ = 0;
 };
 
 bool write_tokens(BitSink &out, const Tables<Encoder> &tables, Bytes plain, std::span<const Token> tokens)
