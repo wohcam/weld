@@ -301,9 +301,14 @@ TEST(Transform, StreamsInsideSkippedStretchesAreLeftOut)
 	const std::vector<std::uint64_t> starts = weld::detail::stream_starts(archive);
 	ASSERT_EQ(starts.size(), 4U);
 	const auto found = [&](std::uint64_t begin, std::uint64_t end) {
+		weld::detail::StreamSearch search(archive, starts, {{.begin = begin, .end = end}}, 1U << 20U, true);
+		for (std::size_t i = 0; i < search.jobs(); ++i) {
+			search.run(i, {});
+		}
 		std::vector<std::uint64_t> offsets;
-		for (const weld::detail::FoundStream &s : weld::detail::find_streams(
-			     archive, starts, {{.begin = begin, .end = end}}, 1U << 20U, nullptr, {})) {
+		for (const weld::detail::FoundStream &s : search.finish()) {
+			EXPECT_EQ(s.content.size, s.size);
+			EXPECT_EQ(s.content.plain.size(), s.plain);
 			offsets.push_back(s.offset);
 		}
 		return offsets;

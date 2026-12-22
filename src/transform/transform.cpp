@@ -941,66 +941,77 @@ std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Worker
 	return starts;
 }
 
-std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain, Workers *workers,
-				      const std::stop_token &stop)
+StreamSearch::StreamSearch(std::span<const std::byte> data, std::vector<std::uint64_t> starts,
+			   std::vector<Stretch> skipped, std::uint64_t max_plain, bool keep)
+	: data_(data), starts_(std::move(starts)), max_plain_(max_plain), keep_(keep), found_(starts_.size())
 {
-	return find_streams(data, stream_starts(data, workers), {}, max_plain, workers, stop);
-}
-
-std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::span<const std::uint64_t> starts,
-				      std::vector<Stretch> skipped, std::uint64_t max_plain, Workers *workers,
-				      const std::stop_token &stop)
-{
-	// Starts in one stretch, or one start outside them all.
-	struct Group {
-		std::size_t first = 0;
-		std::size_t last = 0;
-		std::uint64_t end = 0;
-	};
 	std::ranges::sort(skipped, {}, &Stretch::begin);
-	std::vector<Group> groups;
 	auto stretch = skipped.begin();
 	std::uint64_t reach = 0;
-	for (std::size_t i = 0; i < starts.size(); ++i) {
-		for (; stretch != skipped.end() && stretch->begin <= starts[i]; ++stretch) {
+	for (std::size_t i = 0; i < starts_.size(); ++i) {
+		for (; stretch != skipped.end() && stretch->begin <= starts_[i]; ++stretch) {
 			reach = std::max(reach, stretch->end);
 		}
-		if (reach > starts[i] && !groups.empty() && groups.back().end == reach) {
-			groups.back().last = i + 1;
+		if (reach > starts_[i] && !groups_.empty() && groups_.back().end == reach) {
+			groups_.back().last = i + 1;
 		} else {
-			groups.push_back({.first = i, .last = i + 1, .end = reach > starts[i] ? reach : 0});
+			groups_.push_back({.first = i, .last = i + 1, .end = reach > starts_[i] ? reach : 0});
 		}
 	}
+}
+
+std::uint64_t StreamSearch::size(std::size_t job) const noexcept
+{
+	const std::size_t last = groups_[job].last;
+	return (last < starts_.size() ? starts_[last] : data_.size()) - starts_[last - 1];
+}
+
+void StreamSearch::run(std::size_t job, const std::stop_token &stop)
+{
 	// A stream's size is 0 when it was not parsed. Only the last stream that starts in a stretch can go on past it, and
 	// any later start there is bytes of that stream that look like a header, so parse from the last start back to the
 	// first that holds a stream.
-	std::vector<FoundStream> parsed(starts.size());
-	const auto parse_group = [&](std::size_t g) {
-		for (std::size_t i = groups[g].last; i-- > groups[g].first && !stop.stop_requested();) {
-			parsed[i].offset = starts[i];
-			parsed[i].size = deflate::measure(data.subspan(static_cast<std::size_t>(starts[i])), max_plain,
-							  parsed[i].plain);
-			if (parsed[i].size != 0) {
-				return;
+	for (std::size_t i = groups_[job].last; i-- > groups_[job].first && !stop.stop_requested();) {
+		FoundStream &found = found_[i];
+		found.offset = starts_[i];
+		const auto bytes = data_.subspan(static_cast<std::size_t>(starts_[i]));
+		if (keep_) {
+			const std::uint64_t next = i + 1 < starts_.size() ? starts_[i + 1] : data_.size();
+			if (std::optional<deflate::Stream> stream =
+				    deflate::parse(bytes, max_plain_, next - starts_[i])) {
+				found.size = stream->size;
+				found.plain = stream->plain.size();
+				found.content = std::move(*stream);
 			}
+		} else {
+			found.size = deflate::measure(bytes, max_plain_, found.plain);
 		}
-	};
-	if (workers != nullptr && workers->count() > 1 && groups.size() > 1) {
-		workers->run(groups.size(), parse_group);
-	} else {
-		for (std::size_t g = 0; g < groups.size(); ++g) {
-			parse_group(g);
+		if (found.size != 0) {
+			return;
 		}
 	}
+}
+
+std::vector<FoundStream> StreamSearch::finish()
+{
 	std::uint64_t end = 0;
-	std::erase_if(parsed, [&](const FoundStream &found) {
+	std::erase_if(found_, [&](const FoundStream &found) {
 		if (found.size == 0 || found.offset < end) {
 			return true;
 		}
 		end = found.offset + found.size;
 		return false;
 	});
-	return parsed;
+	return std::move(found_);
+}
+
+std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain)
+{
+	StreamSearch search(data, stream_starts(data), {}, max_plain, false);
+	for (std::size_t i = 0; i < search.jobs(); ++i) {
+		search.run(i, {});
+	}
+	return search.finish();
 }
 
 } // namespace weld::detail

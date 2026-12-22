@@ -184,22 +184,17 @@ private:
 	const char *detail_ = nullptr;
 };
 
-// A raw DEFLATE stream that a zip member or a gzip member holds: where it starts, its bytes, and the bytes it inflates
-// to.
+// A raw DEFLATE stream that a zip member or a gzip member holds: where it starts, its bytes, the bytes it inflates to
+// and, when the search keeps it, what it holds.
 struct FoundStream {
 	std::uint64_t offset = 0;
 	std::uint64_t size = 0;
 	std::uint64_t plain = 0;
+	deflate::Stream content;
 };
 
 // Where the DEFLATE stream of each zip or gzip member header inside data would start, in order.
 std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Workers *workers = nullptr);
-
-// The streams of the zip and gzip members inside data, in order, none inside another, each of at most max_plain
-// bytes. Each stream is let go once it is parsed. Once stop is requested, it inflates no more streams and the list is
-// incomplete.
-std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain,
-				      Workers *workers = nullptr, const std::stop_token &stop = {});
 
 // The bytes from begin to end of a file.
 struct Stretch {
@@ -207,10 +202,39 @@ struct Stretch {
 	std::uint64_t end = 0;
 };
 
-// As above, using the result of stream_starts for this file, but without the streams that lie whole inside one of the
-// stretches. Finding that out does not inflate them, but for the last one inside each.
-std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::span<const std::uint64_t> starts,
-				      std::vector<Stretch> skipped, std::uint64_t max_plain, Workers *workers,
-				      const std::stop_token &stop);
+// Finds the streams of the zip and gzip members inside data that start at some of starts, the result of stream_starts
+// for it, but not those that lie whole inside one of the skipped stretches. Finding that out does not inflate them, but
+// for the last one inside each. The jobs may run side by side, each once.
+class StreamSearch {
+public:
+	StreamSearch(std::span<const std::byte> data, std::vector<std::uint64_t> starts, std::vector<Stretch> skipped,
+		     std::uint64_t max_plain, bool keep);
+
+	std::size_t jobs() const noexcept { return groups_.size(); }
+	// About how much work a job is.
+	std::uint64_t size(std::size_t job) const noexcept;
+	void run(std::size_t job, const std::stop_token &stop);
+	// The streams once every job ran, in order, none inside another.
+	std::vector<FoundStream> finish();
+
+private:
+	// Starts in one stretch, or one start outside them all.
+	struct Group {
+		std::size_t first = 0;
+		std::size_t last = 0;
+		std::uint64_t end = 0;
+	};
+
+	std::span<const std::byte> data_;
+	std::vector<std::uint64_t> starts_;
+	std::vector<Group> groups_;
+	std::uint64_t max_plain_;
+	bool keep_;
+	std::vector<FoundStream> found_;
+};
+
+// The streams of the zip and gzip members inside data, in order, none inside another, each of at most max_plain
+// bytes.
+std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain);
 
 } // namespace weld::detail

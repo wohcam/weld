@@ -550,11 +550,11 @@ public:
 			keep(*match);
 		}
 	}
-	bool inflate(Bytes bytes)
+	bool inflate(Bytes bytes, std::uint64_t expected = 0)
 	{
 		if constexpr (!Measure) {
-			// Most streams inflate to less than this.
-			room(static_cast<std::size_t>(std::min<std::uint64_t>(limit_, 4 * bytes.size())) + kMargin);
+			// Most streams inflate to less than four times their size.
+			room(static_cast<std::size_t>(std::min({limit_, 4 * expected, kFirstRoom})) + kMargin);
 		}
 		BitSource in(bytes);
 		Tables<Decoder> tables;
@@ -606,6 +606,7 @@ public:
 private:
 	// The longest match and what copy_match may write past it.
 	static constexpr std::size_t kMargin = kMaxMatch + 16;
+	static constexpr std::uint64_t kFirstRoom = std::uint64_t{16} << 20;
 
 	// Makes room for count more bytes of a parse's plaintext. The end of inflate cuts what is not used.
 	void room(std::size_t count)
@@ -789,10 +790,10 @@ std::uint64_t measure(std::span<const std::byte> data, std::uint64_t max_plain, 
 	return result.size;
 }
 
-std::optional<Stream> parse(std::span<const std::byte> data, std::uint64_t max_plain)
+std::optional<Stream> parse(std::span<const std::byte> data, std::uint64_t max_plain, std::uint64_t expected)
 {
 	Stream result;
-	if (!coding::Plaintext<>(result, max_plain).inflate(data)) {
+	if (!coding::Plaintext<>(result, max_plain).inflate(data, std::min<std::uint64_t>(data.size(), expected))) {
 		return std::nullopt;
 	}
 	return result;

@@ -60,8 +60,10 @@ struct Stream {
 };
 
 // Reads the raw DEFLATE stream at the start of data, or nothing when it is malformed, ends past data, would produce
-// more than max_plain bytes, or skips bits that are not 0 before a stored block's length.
-std::optional<Stream> parse(std::span<const std::byte> data, std::uint64_t max_plain);
+// more than max_plain bytes, or skips bits that are not 0 before a stored block's length. When data goes on after the
+// stream, expected, about the bytes it takes, saves room.
+std::optional<Stream> parse(std::span<const std::byte> data, std::uint64_t max_plain,
+			    std::uint64_t expected = ~std::uint64_t{0});
 
 // Validate as parse does, returning the consumed bytes and setting plain to
 // the output length, or returning zero for an invalid stream.
