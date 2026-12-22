@@ -3,6 +3,7 @@
 #endif
 
 #include "match/matcher.hpp"
+#include "match/grams.hpp"
 
 #include "core/parallel.hpp"
 #include "core/types.hpp"
@@ -278,6 +279,28 @@ template<class Index> struct HashLookup {
 		Copy hit{pos, at, data.equal(pos, at, kKey)};
 		data.backtrack(hit, end_of(last));
 		return hit;
+	}
+};
+
+// Noise holds no string of old, and asking costs one cache miss instead of the twenty of a search.
+template<class Index> struct FilteredLookup {
+	SuffixLookup<Index> lookup;
+	const Grams &old_grams;
+
+	Copy operator()(Inputs data, std::size_t pos, const Copy &last) const noexcept
+	{
+		// Near the last copy even a shorter match can pay.
+		constexpr std::size_t kNear = 128;
+		constexpr std::size_t kAhead = 64;
+		if (pos + Grams::kRead <= data.new_data.size() && pos - last.new_pos >= kNear) {
+			if (pos + kAhead + Grams::kRead <= data.new_data.size()) {
+				old_grams.prefetch(&data.new_data[pos + kAhead]);
+			}
+			if (!old_grams.holds(&data.new_data[pos])) {
+				return {};
+			}
+		}
+		return lookup(data, pos, last);
 	}
 };
 
@@ -719,10 +742,12 @@ template<class Index> std::size_t HashIndex<Index>::slot(const std::byte *key) c
 
 template<class Index>
 std::vector<Copy> match(Bytes old_data, std::span<const Index> sa, std::span<const Index> ranges, Bytes new_data,
-			MatchScratch *scratch, LiteralPricing pricing)
+			MatchScratch *scratch, LiteralPricing pricing, const Grams *old_grams)
 {
 	const Inputs data{old_data, new_data};
-	auto covers = discover(data, SuffixLookup<Index>{sa, ranges});
+	const SuffixLookup<Index> lookup{sa, ranges};
+	auto covers = old_grams == nullptr ? discover(data, lookup)
+					   : discover(data, FilteredLookup<Index>{lookup, *old_grams});
 	if (covers.empty()) {
 		return covers;
 	}
@@ -763,9 +788,9 @@ template std::vector<std::uint64_t> prefix_ranges<std::uint64_t>(std::span<const
 								 std::span<const std::uint64_t>, Workers &);
 template std::vector<Copy> match<std::uint32_t>(std::span<const std::byte>, std::span<const std::uint32_t>,
 						std::span<const std::uint32_t>, std::span<const std::byte>,
-						MatchScratch *, LiteralPricing);
+						MatchScratch *, LiteralPricing, const Grams *);
 template std::vector<Copy> match<std::uint64_t>(std::span<const std::byte>, std::span<const std::uint64_t>,
 						std::span<const std::uint64_t>, std::span<const std::byte>,
-						MatchScratch *, LiteralPricing);
+						MatchScratch *, LiteralPricing, const Grams *);
 
 } // namespace weld::detail

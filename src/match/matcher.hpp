@@ -18,6 +18,8 @@ import std;
 
 namespace weld::detail {
 
+class Grams;
+
 // Reusable per-worker scratch buffers for match(), avoiding repeated large heap allocations per block.
 class MatchScratch {
 public:
@@ -80,11 +82,12 @@ private:
 };
 
 // Returns copies in new_pos order that do not overlap, have a non-zero length and lie inside both files. New bytes
-// that no copy covers are literals. sa is the suffix array of old_data and ranges its prefix ranges.
+// that no copy covers are literals. sa is the suffix array of old_data and ranges its prefix ranges. old_grams, when
+// given, are old_data's: the search then passes over strings that old does not hold, away from the last copy.
 template<class Index>
 std::vector<Copy> match(std::span<const std::byte> old_data, std::span<const Index> sa, std::span<const Index> ranges,
 			std::span<const std::byte> new_data, MatchScratch *scratch = nullptr,
-			LiteralPricing pricing = LiteralPricing::kIndex);
+			LiteralPricing pricing = LiteralPricing::kIndex, const Grams *old_grams = nullptr);
 
 // As match, with copies found through a hash index of old_data and literals priced plainly.
 template<class Index>
@@ -103,9 +106,9 @@ extern template std::vector<std::uint64_t> prefix_ranges<std::uint64_t>(std::spa
 									std::span<const std::uint64_t>, Workers &);
 extern template std::vector<Copy> match<std::uint32_t>(std::span<const std::byte>, std::span<const std::uint32_t>,
 						       std::span<const std::uint32_t>, std::span<const std::byte>,
-						       MatchScratch *, LiteralPricing);
+						       MatchScratch *, LiteralPricing, const Grams *);
 extern template std::vector<Copy> match<std::uint64_t>(std::span<const std::byte>, std::span<const std::uint64_t>,
 						       std::span<const std::uint64_t>, std::span<const std::byte>,
-						       MatchScratch *, LiteralPricing);
+						       MatchScratch *, LiteralPricing, const Grams *);
 
 } // namespace weld::detail

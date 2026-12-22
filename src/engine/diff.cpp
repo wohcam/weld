@@ -13,6 +13,7 @@
 #include "format/encoder.hpp"
 #include "format/format.hpp"
 #include "match/blocks.hpp"
+#include "match/grams.hpp"
 #include "match/matcher.hpp"
 #include "match/suffix_array.hpp"
 #include "transform/deflate.hpp"
@@ -129,6 +130,29 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 		ranges = prefix_ranges<Index>(packed.old_view, sa, workers);
 	}
 	const std::size_t blocks = (packed.new_view.size() + kSearchBlock - 1) / kSearchBlock;
+	const auto block_at = [&](std::size_t block) {
+		const std::size_t begin = block * kSearchBlock;
+		return packed.new_view.subspan(begin, std::min(kSearchBlock, packed.new_view.size() - begin));
+	};
+	const auto noisy = [](std::span<const std::byte> part) {
+		for (std::size_t at = 0; at < part.size(); at += kNoiseBlock) {
+			if (starts_random(part.subspan(at))) {
+				return true;
+			}
+		}
+		return false;
+	};
+	std::optional<Grams> grams;
+	// Knowing old's strings takes about as long as searching a few noisy blocks for them.
+	constexpr std::size_t kSpread = 16;
+	std::size_t noise = 0;
+	for (std::size_t block = 0; block < blocks; block += kSpread) {
+		noise += static_cast<std::size_t>(noisy(block_at(block)));
+	}
+	if (noise * kSpread * 8 > blocks) {
+		grams.emplace(packed.old_view.size());
+		grams->add(packed.old_view, workers);
+	}
 	std::vector<std::vector<Copy>> found(blocks);
 	held += (sa.size() + ranges.size()) * sizeof(Index);
 	{
@@ -140,13 +164,12 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 				    MatchScratch scratch(std::min(kSearchBlock, packed.new_view.size()));
 				    for (std::size_t block = next++; block < blocks && !options.stop.stop_requested();
 					 block = next++) {
-					    const std::size_t begin = block * kSearchBlock;
-					    const auto part = packed.new_view.subspan(
-						    begin, std::min(kSearchBlock, packed.new_view.size() - begin));
-					    found[block] =
-						    match<Index>(packed.old_view, sa, ranges, part, &scratch, pricing);
+					    const auto part = block_at(block);
+					    found[block] = match<Index>(packed.old_view, sa, ranges, part, &scratch,
+									pricing,
+									grams && noisy(part) ? &*grams : nullptr);
 					    for (Copy &copy : found[block]) {
-						    copy.new_pos += begin;
+						    copy.new_pos += block * kSearchBlock;
 					    }
 				    }
 			    });

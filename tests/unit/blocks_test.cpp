@@ -209,20 +209,20 @@ TEST(Pack, NothingToPackKeepsTheInputs)
 	EXPECT_EQ(copies, (std::vector<Copy>{{5, 7, 20}}));
 }
 
-// Old with a run of 4096 zero blocks, the shortest run the search leaves out, and a run of 4095 equal random blocks,
-// each aligned, among other bytes.
+// Old with a run of 4096 zero blocks, the shortest run the search leaves out, and a run of 4095 equal blocks, each
+// aligned, among other bytes. None look like noise.
 Bytes old_with_runs()
 {
 	constexpr std::size_t kBlock = weld::detail::kBlockSize;
-	Bytes old_data = random_bytes(2 * kBlock, 43);
+	Bytes old_data = random_bytes(2 * kBlock, 43, 16);
 	old_data.resize(4098 * kBlock);
-	const Bytes between = random_bytes(3 * kBlock, 44);
+	const Bytes between = random_bytes(3 * kBlock, 44, 16);
 	old_data.insert(old_data.end(), between.begin(), between.end());
-	const Bytes block = random_bytes(kBlock, 45);
+	const Bytes block = random_bytes(kBlock, 45, 16);
 	for (int i = 0; i < 4095; ++i) {
 		old_data.insert(old_data.end(), block.begin(), block.end());
 	}
-	const Bytes tail = random_bytes(kBlock + 500, 46);
+	const Bytes tail = random_bytes(kBlock + 500, 46, 16);
 	old_data.insert(old_data.end(), tail.begin(), tail.end());
 	return old_data;
 }

@@ -1,4 +1,5 @@
 #include "match/blocks.hpp"
+#include "match/grams.hpp"
 #include "core/parallel.hpp"
 #include "core/types.hpp"
 #include "match/matcher.hpp"
@@ -18,6 +19,9 @@
 
 namespace weld::detail {
 namespace {
+
+// Stretches of a file, from the first byte to the one after the last.
+using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 
 constexpr std::uint64_t kMultiplier = 0x9E3779B97F4A7C15ULL;
 constexpr std::uint64_t kMixer = 0xC2B2AE3D27D4EB4FULL;
@@ -293,8 +297,7 @@ template<bool IsNew> std::vector<Copy> map_segments(const std::vector<Copy> &cop
 }
 
 // The parts of data outside the sorted, merged ranges, keeping fragments of at least minimum bytes.
-std::vector<Segment> gaps(std::uint64_t size, const std::vector<std::pair<std::uint64_t, std::uint64_t>> &ranges,
-			  std::uint64_t minimum)
+std::vector<Segment> gaps(std::uint64_t size, const Ranges &ranges, std::uint64_t minimum)
 {
 	std::vector<Segment> segments;
 	std::uint64_t at = 0;
@@ -333,11 +336,105 @@ void copy_piece(std::span<const std::byte> data, std::span<const Segment> segmen
 	}
 }
 
+void merge(Ranges &ranges)
+{
+	std::ranges::sort(ranges);
+	std::size_t kept = 0;
+	for (std::size_t i = 1; i < ranges.size(); ++i) {
+		if (ranges[i].first <= ranges[kept].second) {
+			ranges[kept].second = std::max(ranges[kept].second, ranges[i].second);
+		} else {
+			ranges[++kept] = ranges[i];
+		}
+	}
+	ranges.resize(std::min(ranges.size(), kept + 1));
+}
+
+// The random-looking kilobytes of old's segments that share no string of ten bytes with new, nor lie within 256 bytes
+// of one that they share, as ranges in order. Compressed files are full of them, and sorting and
+// searching them takes most of a diff's time. None when they are too few to matter.
+Ranges unused_noise(std::span<const std::byte> old_data, std::span<const Segment> old_segments,
+		    std::span<const std::byte> new_view, Workers &workers)
+{
+	constexpr std::uint64_t kBlock = 1024;
+	constexpr std::uint64_t kMargin = 256;
+	constexpr std::uint64_t kSpacing = 64 * kBlock;
+	constexpr std::uint64_t kLeast = std::uint64_t{1} << 20U;
+	constexpr std::uint64_t kShare = 8;
+	const std::uint64_t size = packed_size(old_segments);
+	if (size < kLeast) {
+		return {};
+	}
+	std::uint64_t samples = 0;
+	std::uint64_t random = 0;
+	for (const Segment &segment : old_segments) {
+		for (std::uint64_t at = 0; at + kBlock <= segment.length; at += kSpacing) {
+			++samples;
+			random += static_cast<std::uint64_t>(
+				starts_random(old_data.subspan(static_cast<std::size_t>(segment.real + at))));
+		}
+	}
+	if (random * kShare < samples || random == 0) {
+		return {};
+	}
+	Grams grams(new_view.size());
+	grams.add(new_view, workers);
+	const auto shares = [&](std::uint64_t begin, std::uint64_t end) {
+		// A string of ten bytes holds five of the filter's in a row. Fewer are often chance.
+		constexpr unsigned kRow = 10 - Grams::kLength + 1;
+		constexpr std::uint64_t kBatch = 32;
+		end = std::min<std::uint64_t>(end, old_data.size() - Grams::kRead);
+		unsigned row = 0;
+		for (; begin < end; begin += kBatch) {
+			const std::byte *const at = &old_data[static_cast<std::size_t>(begin)];
+			const auto count = static_cast<std::size_t>(std::min(kBatch, end - begin));
+			for (std::size_t i = 0; i < count; ++i) {
+				grams.prefetch(at + i);
+			}
+			for (std::size_t i = 0; i < count; ++i) {
+				row = grams.holds(at + i) ? row + 1 : 0;
+				if (row == kRow) {
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	std::vector<Ranges> found(static_cast<std::size_t>((size + kPackPiece - 1) / kPackPiece));
+	workers.run(found.size(), [&](std::size_t piece) {
+		const std::uint64_t begin = piece * kPackPiece;
+		const std::uint64_t end = std::min(begin + kPackPiece, size);
+		auto segment = std::ranges::upper_bound(old_segments, begin, {}, &Segment::packed) - 1;
+		for (; segment != old_segments.end() && segment->packed < end; ++segment) {
+			const std::uint64_t first = segment->real;
+			const std::uint64_t last = segment->real + segment->length;
+			std::uint64_t at = first + (std::max(begin, segment->packed) - segment->packed);
+			const std::uint64_t stop =
+				first + (std::min(end, segment->packed + segment->length) - segment->packed);
+			for (; at + kBlock <= stop; at += kBlock) {
+				if (!starts_random(old_data.subspan(static_cast<std::size_t>(at))) ||
+				    shares(at - std::min(kMargin, at - first), std::min(at + kBlock + kMargin, last))) {
+					continue;
+				}
+				if (!found[piece].empty() && found[piece].back().second == at) {
+					found[piece].back().second += kBlock;
+				} else {
+					found[piece].emplace_back(at, at + kBlock);
+				}
+			}
+		}
+	});
+	Ranges ranges;
+	for (const Ranges &part : found) {
+		ranges.insert(ranges.end(), part.begin(), part.end());
+	}
+	return ranges;
+}
+
 // The aligned blocks of old inside runs of at least kLongRun equal blocks, all but the first and last of each run, as
 // ranges in order. A search finds anything they hold at the ends of their run, but a shorter run, such as the padding
 // between an executable's segments, often lies inside a copy that would break where it is left out.
-std::vector<std::pair<std::uint64_t, std::uint64_t>> repeated_blocks(std::span<const std::byte> old_data,
-								     Workers &workers)
+Ranges repeated_blocks(std::span<const std::byte> old_data, Workers &workers)
 {
 	const std::size_t count = old_data.size() / kBlockSize;
 	if (count < 3) {
@@ -347,7 +444,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> repeated_blocks(std::span<c
 		return std::memcmp(&old_data[a * kBlockSize], &old_data[(a + 1) * kBlockSize], kBlockSize) == 0;
 	};
 	const std::size_t groups = (count + kHashGroup - 1) / kHashGroup;
-	std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> found(groups);
+	std::vector<Ranges> found(groups);
 	workers.run(groups, [&](std::size_t group) {
 		const std::size_t first = std::max<std::size_t>(1, group * kHashGroup);
 		const std::size_t last = std::min(count - 1, (group + 1) * kHashGroup);
@@ -365,7 +462,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> repeated_blocks(std::span<c
 			}
 		}
 	});
-	std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+	Ranges ranges;
 	for (const auto &part : found) {
 		for (const auto &range : part) {
 			if (!ranges.empty() && ranges.back().second == range.first) {
@@ -424,51 +521,45 @@ Packed pack(std::span<const std::byte> old_data, std::span<const std::byte> new_
 		return old_size * (old_size <= std::uint64_t{std::numeric_limits<std::int32_t>::max()} ? 4U : 8U);
 	};
 	Packed packed;
-	std::vector<std::pair<std::uint64_t, std::uint64_t>> old_ranges = repeated_blocks(old_data, workers);
-	if (blocks.empty() && old_ranges.empty()) {
-		if (index_bytes(old_data.size()) <= most) {
-			packed.old_view = old_data;
-			packed.new_view = new_data;
-		}
-		return packed;
-	}
-	std::vector<std::pair<std::uint64_t, std::uint64_t>> new_ranges;
+	Ranges old_ranges = repeated_blocks(old_data, workers);
+	Ranges new_ranges;
 	for (const Copy &block : blocks) {
 		old_ranges.emplace_back(block.old_pos, block.old_pos + block.length);
 		new_ranges.emplace_back(block.new_pos, block.new_pos + block.length);
 	}
-	std::ranges::sort(old_ranges);
-	std::size_t kept = 0;
-	for (std::size_t i = 1; i < old_ranges.size(); ++i) {
-		if (old_ranges[i].first <= old_ranges[kept].second) {
-			old_ranges[kept].second = std::max(old_ranges[kept].second, old_ranges[i].second);
-		} else {
-			old_ranges[++kept] = old_ranges[i];
-		}
-	}
-	old_ranges.resize(kept + 1);
+	merge(old_ranges);
 	packed.old_segments = gaps(old_data.size(), old_ranges, kMinOldFragment);
-	if (!blocks.empty()) {
-		packed.new_segments = gaps(new_data.size(), new_ranges, 1);
-	}
-	const auto old_size = static_cast<std::size_t>(packed_size(packed.old_segments));
+	packed.new_segments = gaps(new_data.size(), new_ranges, 1);
 	const auto new_size = static_cast<std::size_t>(packed_size(packed.new_segments));
-	if (old_size + new_size + index_bytes(old_size) > most) {
+	const auto too_large = [&](std::uint64_t old_size) {
+		const std::uint64_t copied = (old_ranges.empty() ? 0 : old_size) + (blocks.empty() ? 0 : new_size);
+		return copied + index_bytes(old_size) > most;
+	};
+	if (too_large(packed_size(packed.old_segments))) {
 		return {};
 	}
-	packed.old_bytes = std::make_unique_for_overwrite<std::byte[]>(old_size);
-	packed.new_bytes = std::make_unique_for_overwrite<std::byte[]>(new_size);
-	const std::size_t old_pieces = (old_size + kPackPiece - 1) / kPackPiece;
-	const std::size_t new_pieces = (new_size + kPackPiece - 1) / kPackPiece;
-	workers.run(old_pieces + new_pieces, [&](std::size_t piece) {
-		if (piece < old_pieces) {
-			copy_piece(old_data, packed.old_segments, packed.old_bytes.get(), piece);
-		} else {
-			copy_piece(new_data, packed.new_segments, packed.new_bytes.get(), piece - old_pieces);
-		}
-	});
-	packed.old_view = {packed.old_bytes.get(), old_size};
-	packed.new_view = blocks.empty() ? new_data : std::span<const std::byte>{packed.new_bytes.get(), new_size};
+	const auto gather = [&](std::span<const std::byte> data, std::span<const Segment> segments,
+				std::unique_ptr<std::byte[]> &bytes) {
+		const auto size = static_cast<std::size_t>(packed_size(segments));
+		bytes = std::make_unique_for_overwrite<std::byte[]>(size);
+		workers.run((size + kPackPiece - 1) / kPackPiece,
+			    [&](std::size_t piece) { copy_piece(data, segments, bytes.get(), piece); });
+		return std::span<const std::byte>{bytes.get(), size};
+	};
+	packed.new_view = blocks.empty() ? new_data : gather(new_data, packed.new_segments, packed.new_bytes);
+	const Ranges unused = unused_noise(old_data, packed.old_segments, packed.new_view, workers);
+	if (!unused.empty()) {
+		old_ranges.insert(old_ranges.end(), unused.begin(), unused.end());
+		merge(old_ranges);
+		packed.old_segments = gaps(old_data.size(), old_ranges, kMinOldFragment);
+	}
+	packed.old_view = old_ranges.empty() ? old_data : gather(old_data, packed.old_segments, packed.old_bytes);
+	if (old_ranges.empty()) {
+		packed.old_segments.clear();
+	}
+	if (blocks.empty()) {
+		packed.new_segments.clear();
+	}
 	return packed;
 }
 

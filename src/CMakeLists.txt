@@ -21,6 +21,7 @@ add_library(weld STATIC
 	format/format.cpp
 	format/zstd_decoder.cpp
 	match/blocks.cpp
+	match/grams.cpp
 	match/matcher.cpp
 	match/suffix_array.cpp
 	exe/elements.cpp

@@ -1,5 +1,5 @@
 add_executable(weld_unit_tests apply_test.cpp blocks_test.cpp c_api_test.cpp data_test.cpp deflate_test.cpp elements_test.cpp
-	encoder_test.cpp exe_apply_test.cpp exe_cases_test.cpp exe_image_test.cpp exe_predict_test.cpp file_test.cpp hash_test.cpp inplace_test.cpp instructions_test.cpp
+	encoder_test.cpp exe_apply_test.cpp exe_cases_test.cpp exe_image_test.cpp exe_predict_test.cpp file_test.cpp grams_test.cpp hash_test.cpp inplace_test.cpp instructions_test.cpp
 	matcher_test.cpp parallel_test.cpp progress_test.cpp roundtrip_test.cpp
 	smoke_test.cpp suffix_array_test.cpp transform_test.cpp tree_test.cpp wasm_test.cpp x86_decode_test.cpp zstd_decoder_test.cpp)
 set_property(SOURCE zstd_decoder_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS _CRT_SECURE_NO_WARNINGS

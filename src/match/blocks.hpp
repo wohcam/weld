@@ -34,8 +34,8 @@ struct Segment {
 };
 
 // Both inputs with the bytes the block copies cover taken out, and old's runs of 4 MiB or more of equal aligned
-// blocks but for the first and last block of each, so the suffix array and the search only see what is left. Empty
-// segments mean the view is the input itself.
+// blocks but for the first and last block of each, and old's noise that new shares nothing with, so the suffix array
+// and the search only see what is left. Empty segments mean the view is the input itself.
 struct Packed {
 	std::unique_ptr<std::byte[]> old_bytes;
 	std::unique_ptr<std::byte[]> new_bytes;
