@@ -291,6 +291,33 @@ TEST(RoundTrip, FastProfileSamePatchForAnyThreadCount)
 	EXPECT_EQ(*rebuilt, new_data);
 }
 
+// Old is over a megabyte, from which the suffixes are sorted on several threads, and holds long repeats, short ones or
+// none, which take different paths through the sort.
+TEST(RoundTrip, SamePatchForAnyThreadCountInEveryProfile)
+{
+	constexpr std::size_t kSize = 1'300'000;
+	Bytes repeats = random_bytes(kSize, 61, 4);
+	for (std::size_t at = 5000; at + 400 < repeats.size(); at += 1000) {
+		std::copy_n(repeats.begin() + static_cast<std::ptrdiff_t>((at * 7919) % (at - 400)), 400,
+			    repeats.begin() + static_cast<std::ptrdiff_t>(at));
+	}
+	for (const Bytes &old_data : {repeats, random_bytes(kSize, 62, 8), random_bytes(kSize, 63)}) {
+		const Bytes new_data = weld_test::mutate(old_data, 64, 20);
+		for (const weld::Profile profile :
+		     {weld::Profile::kFast, weld::Profile::kBalanced, weld::Profile::kMax}) {
+			weld::DiffOptions options{.profile = profile, .level = 1, .threads = 1};
+			const auto one = weld::diff(old_data, new_data, options);
+			ASSERT_TRUE(one.has_value());
+			for (const int threads : {2, 3, 8, 20}) {
+				options.threads = threads;
+				const auto many = weld::diff(old_data, new_data, options);
+				ASSERT_TRUE(many.has_value());
+				EXPECT_EQ(*many, *one) << static_cast<int>(profile) << ' ' << threads;
+			}
+		}
+	}
+}
+
 TEST(RoundTrip, SamePatchForAnyMemoryBudget)
 {
 	const Bytes old_data = random_bytes(4'000'000, 54, 8);
