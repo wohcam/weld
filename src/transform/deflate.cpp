@@ -1,5 +1,6 @@
 #include "transform/deflate.hpp"
 
+#include "core/parallel.hpp"
 #include "core/types.hpp"
 #include "transform/deflate_codes.hpp"
 #include "transform/deflate_recipe.hpp"
@@ -13,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -38,6 +40,8 @@ constexpr std::uint32_t kLookahead = kMaxMatch + kMinMatch + 1;
 constexpr std::uint32_t kReach = kWindow - kLookahead;
 constexpr std::uint64_t kUnlimited = ~std::uint64_t{0};
 constexpr std::size_t kBuffer = 16384;
+// Bytes of plaintext between two checkpoints, and between two sections of a recording, at least.
+constexpr std::size_t kSpacing = 1U << 20;
 
 struct Level {
 	unsigned good;
@@ -174,6 +178,8 @@ struct Recording {
 	Recipe result;
 	std::size_t token = 0;
 	std::size_t block = 0;
+	// The token before which to stop.
+	std::size_t end = ~std::size_t{0};
 	bool limited = false;
 
 	bool begin(Override &change, std::uint64_t /*number*/) const
@@ -256,9 +262,7 @@ struct Recording {
 	}
 	bool checkpoint(const Checkpoint &point, std::size_t size)
 	{
-		constexpr std::size_t kSpacing = 1U << 20;
-		const auto previous = result.checkpoints.empty() ? 0 : result.checkpoints.back().position;
-		if (limit == kUnlimited && point.position - previous >= kSpacing && size - point.position >= kSpacing &&
+		if (limit == kUnlimited && size - point.position >= kSpacing &&
 		    point.position - point.block_start <= 1 && point.inserted - point.position <= 1 &&
 		    point.source <= point.position) {
 			result.checkpoints.push_back(point);
@@ -266,6 +270,7 @@ struct Recording {
 		return false;
 	}
 	static bool reached() noexcept { return false; }
+	bool ended() const noexcept { return token == end; }
 };
 
 template<class Value>
@@ -337,6 +342,7 @@ struct Replay {
 		return true;
 	}
 	bool reached() const noexcept { return matched; }
+	static bool ended() noexcept { return false; }
 };
 
 template<class Operation> class Predictor {
@@ -372,6 +378,22 @@ public:
 		}
 		return level_.slow ? lazy() : fast();
 	}
+
+	// Goes on at a slow level from inside a block, after tokens of it that end in a match.
+	bool resume(const Checkpoint &start, std::span<const Token> tokens)
+	{
+		point_ = start;
+		dictionary_.restore(point_);
+		auto pos = point_.block_start;
+		for (const auto token : tokens) {
+			frequencies_.add(token, plain_[pos]);
+			pos += width(token);
+		}
+		tokens_.assign(tokens.begin(), tokens.end());
+		return lazy();
+	}
+
+	const Checkpoint &point() const noexcept { return point_; }
 
 private:
 	bool begin()
@@ -525,6 +547,9 @@ private:
 					return operation_.reached();
 				}
 			}
+			if (operation_.ended()) {
+				return true;
+			}
 			if (!ready()) {
 				break;
 			}
@@ -585,6 +610,74 @@ struct Attempt {
 	std::uint64_t fixes = kUnlimited;
 };
 
+// A place in a stream where a recording at a slow level can start afresh: after a match, deflate holds back no literal
+// and has the last 32768 positions in its hash chains. The rest of its state follows from the stream, but for the
+// source of a match it dropped before.
+struct Section {
+	Checkpoint point;
+	std::size_t token = 0;
+	std::size_t block = 0;
+	std::size_t block_token = 0;
+};
+
+std::vector<Section> sections(const Stream &stream)
+{
+	std::vector<Section> result{{}};
+	std::size_t token = 0;
+	std::uint32_t position = 0;
+	for (std::size_t i = 0; i < stream.blocks.size(); ++i) {
+		const auto &block = stream.blocks[i];
+		if (block.type == kStored) {
+			position += static_cast<std::uint32_t>(block.count);
+			continue;
+		}
+		const auto start = position;
+		for (std::size_t k = 0; k < block.count; ++k) {
+			const auto length = stream.tokens[token + k].length;
+			position += width(stream.tokens[token + k]);
+			// A block that goes on past the tokens deflate buffers is already an override by then.
+			if (position - result.back().point.position < kSpacing || length == 0 || k + 1 == block.count ||
+			    k + 2 >= kBuffer || stream.plain.size() - position < kSpacing) {
+				continue;
+			}
+			// The window slides when deflate looks at a position this far into it, last at the one after the match began.
+			constexpr std::uint32_t kSlide = kWindow + kReach + 1;
+			const auto looked = position - length + 1;
+			const std::uint64_t base = looked < kSlide ? 0 : (((looked - kSlide) / kWindow) + 1) * kWindow;
+			result.push_back({.point = {.position = position,
+						    .block_start = start,
+						    .inserted = position,
+						    .base = base,
+						    .bit = block.bit,
+						    .blocks = i + 1},
+					  .token = token + k + 1,
+					  .block = i,
+					  .block_token = token});
+		}
+		token += block.count;
+	}
+	return result;
+}
+
+// Drops the checkpoints less than kSpacing after the one before.
+void space_out(std::vector<Checkpoint> &points)
+{
+	std::uint32_t last = 0;
+	std::erase_if(points, [&](const Checkpoint &point) {
+		if (point.position - last < kSpacing) {
+			return true;
+		}
+		last = point.position;
+		return false;
+	});
+}
+
+Attempt finished(Recipe &recipe)
+{
+	space_out(recipe.checkpoints);
+	return {.bytes = recipe::encode(recipe), .fixes = recipe.tokens.size()};
+}
+
 Attempt record(const Stream &stream, Bytes window, int level, std::uint64_t limit = kUnlimited)
 {
 	Recording operation{stream, limit, {}};
@@ -592,16 +685,82 @@ Attempt record(const Stream &stream, Bytes window, int level, std::uint64_t limi
 	operation.result.tail = stream.tail;
 	coding::BitSink output;
 	Predictor predictor(window, level, stream.tail, operation, output);
-	const bool complete = predictor.run();
-	if (!complete && !operation.limited) {
-		return {};
+	if (predictor.run()) {
+		return finished(operation.result);
 	}
-	Attempt attempt;
-	attempt.fixes = operation.result.tokens.size();
-	if (complete) {
-		attempt.bytes = recipe::encode(operation.result);
+	if (operation.limited) {
+		return {.bytes = std::nullopt, .fixes = operation.result.tokens.size()};
 	}
-	return attempt;
+	return {};
+}
+
+// As record, but in sections that run side by side.
+Attempt record(const Stream &stream, Bytes window, int level, std::span<const Section> parts, Workers *workers)
+{
+	if (parts.size() < 2 || !kLevels[static_cast<std::size_t>(level - 1)].slow) {
+		return record(stream, window, level);
+	}
+	struct Part {
+		Recipe recipe;
+		Checkpoint end;
+		bool complete = false;
+	};
+	std::vector<Part> made(parts.size());
+	const auto run = [&](std::size_t i) {
+		const auto &part = parts[i];
+		Recording operation{stream, kUnlimited, {}, part.token, part.block};
+		if (i + 1 < parts.size()) {
+			operation.end = parts[i + 1].token;
+		}
+		coding::BitSink output(part.point.bit);
+		Predictor predictor(window, level, stream.tail, operation, output);
+		made[i].complete =
+			i == 0 ? predictor.run()
+			       : predictor.resume(part.point,
+						  std::span(stream.tokens)
+							  .subspan(part.block_token, part.token - part.block_token));
+		made[i].recipe = std::move(operation.result);
+		made[i].end = predictor.point();
+	};
+	if (workers != nullptr) {
+		workers->run(parts.size(), run);
+	} else {
+		for (std::size_t i = 0; i < parts.size(); ++i) {
+			run(i);
+		}
+	}
+	Recipe whole;
+	whole.level = level;
+	whole.tail = stream.tail;
+	std::uint64_t emissions = 0;
+	std::uint32_t source = 0;
+	for (std::size_t i = 0; i < made.size(); ++i) {
+		auto &part = made[i];
+		if (!part.complete) {
+			return {};
+		}
+		for (const auto &change : part.recipe.tokens) {
+			whole.tokens.push_back({change.at + emissions, change.value});
+		}
+		std::ranges::move(part.recipe.blocks, std::back_inserter(whole.blocks));
+		// No match starts at 0, so there a section has found none yet.
+		for (auto point : part.recipe.checkpoints) {
+			point.emissions += emissions;
+			point.source = point.source == 0 ? source : point.source;
+			whole.checkpoints.push_back(point);
+		}
+		source = part.end.source == 0 ? source : part.end.source;
+		if (i + 1 < made.size()) {
+			auto expected = parts[i + 1].point;
+			expected.emissions = part.end.emissions;
+			expected.source = part.end.source;
+			if (part.end != expected) {
+				return record(stream, window, level);
+			}
+		}
+		emissions += part.end.emissions;
+	}
+	return finished(whole);
 }
 
 template<class Write> bool assemble(std::span<coding::Piece> pieces, const Write &write)
@@ -651,10 +810,10 @@ Result make_recipe(const Stream &stream, int level)
 	if (level < 1 || level > 9 || stream.plain.size() >= recipe::kPlainLimit) {
 		return std::nullopt;
 	}
-	return record(stream, padded(stream.plain), level).bytes;
+	return record(stream, padded(stream.plain), level, sections(stream), nullptr).bytes;
 }
 
-Result best_recipe(const Stream &stream)
+Result best_recipe(const Stream &stream, Workers *workers)
 {
 	if (stream.plain.size() >= recipe::kPlainLimit) {
 		return std::nullopt;
@@ -683,7 +842,8 @@ Result best_recipe(const Stream &stream)
 	if (whole) {
 		return bytes;
 	}
-	auto chosen = record(stream, window, kOrder[best]);
+	const auto parts = sections(stream);
+	auto chosen = record(stream, window, kOrder[best], parts, workers);
 	if (scores[best] == kUnlimited || (chosen.bytes && chosen.fixes == scores[best])) {
 		return std::move(chosen.bytes);
 	}
@@ -695,7 +855,7 @@ Result best_recipe(const Stream &stream)
 		if (i == best || scores[i] != scores[best]) {
 			continue;
 		}
-		auto other = record(stream, window, kOrder[i]);
+		auto other = record(stream, window, kOrder[i], parts, workers);
 		if (other.bytes && (!chosen.bytes || other.bytes->size() < chosen.bytes->size())) {
 			chosen = std::move(other);
 			if (chosen.fixes == scores[best]) {

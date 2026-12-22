@@ -137,7 +137,7 @@ struct Piece {
 class BitSink {
 public:
 	// Recording needs only the bit offset at each checkpoint. Replay retains the bytes as well.
-	BitSink() noexcept = default;
+	explicit BitSink(unsigned offset = 0) noexcept : pending_(offset) {}
 	BitSink(std::atomic<std::uint64_t> *budget, unsigned offset) noexcept
 		: budget_(budget), pending_(offset), measuring_(false)
 	{

@@ -15,6 +15,10 @@ import std;
 #include <vector>
 #endif
 
+namespace weld::detail {
+class Workers;
+}
+
 namespace weld::detail::deflate {
 
 // A literal (length 0, its byte taken from the plaintext) or a copy of length 3 to 258 bytes from distance 1 to 32768
@@ -38,6 +42,8 @@ struct Block {
 	// Tokens of a fixed or dynamic block; plaintext bytes of a stored one.
 	std::uint64_t count = 0;
 	std::vector<std::uint8_t> header;
+	// The bits before the block in the byte it starts in.
+	std::uint8_t bit = 0;
 
 	friend bool operator==(const Block &, const Block &) = default;
 };
@@ -124,7 +130,7 @@ private:
 
 // The recipe at the level of zlib's deflate whose choices of tokens a stream shares the most of in its first tokens,
 // or, when that level departs from the stream more after them, the smallest recipe of the levels that share as many;
-// nothing when no level describes the stream.
-std::optional<std::vector<std::byte>> best_recipe(const Stream &stream);
+// nothing when no level describes the stream. Workers share the work on a long stream and do not change its recipe.
+std::optional<std::vector<std::byte>> best_recipe(const Stream &stream, Workers *workers = nullptr);
 
 } // namespace weld::detail::deflate

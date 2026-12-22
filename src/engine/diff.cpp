@@ -1283,7 +1283,7 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 		return std::nullopt;
 	}
 	std::vector<std::optional<std::vector<std::byte>>> recipes(candidates.size());
-	const auto make = [&](std::size_t k) {
+	const auto make = [&](std::size_t k, Workers *team) {
 		if (options.stop.stop_requested()) {
 			return;
 		}
@@ -1293,16 +1293,15 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 		if (!stream) {
 			return;
 		}
-		std::optional<std::vector<std::byte>> recipe = deflate::best_recipe(*stream);
+		std::optional<std::vector<std::byte>> recipe = deflate::best_recipe(*stream, team);
 		if (!recipe) {
 			return;
 		}
 		// Long streams at slow levels have independently verifiable checkpoints.
-		// Only a single candidate owns the worker pool here.
 		const auto window = deflate::padded(stream->plain);
 		deflate::Rebuild job(window, *recipe);
-		if (candidates.size() == 1 && options.memory_budget == 0) {
-			workers.run(job.pieces(), [&](std::size_t piece) { job.run(piece); });
+		if (team != nullptr && options.memory_budget == 0) {
+			team->run(job.pieces(), [&](std::size_t piece) { job.run(piece); });
 		} else {
 			for (std::size_t piece = 0; piece < job.pieces(); ++piece) {
 				job.run(piece);
@@ -1315,12 +1314,20 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 			recipes[k] = std::move(recipe);
 		}
 	};
-	if (workers.count() > 1 && candidates.size() > 1) {
-		workers.run(candidates.size(), make);
-	} else {
-		for (std::size_t k = 0; k < candidates.size(); ++k) {
-			make(k);
-		}
+	// A stream that would keep one thread busy after the others run out of streams gets all of them to itself.
+	std::uint64_t candidate_plain = 0;
+	for (const std::size_t i : candidates) {
+		candidate_plain += news[i].plain;
+	}
+	std::vector<std::size_t> alone;
+	std::vector<std::size_t> together;
+	for (std::size_t k = 0; k < candidates.size(); ++k) {
+		const bool is_long = news[candidates[k]].plain > candidate_plain / workers.count();
+		(is_long ? alone : together).push_back(k);
+	}
+	workers.run(together.size(), [&](std::size_t i) { make(together[i], nullptr); });
+	for (const std::size_t k : alone) {
+		make(k, &workers);
 	}
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());

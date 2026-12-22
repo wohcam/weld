@@ -1,4 +1,5 @@
 #include "test_data.hpp"
+#include "core/parallel.hpp"
 #include "transform/deflate.hpp"
 #include "transform/transform.hpp"
 
@@ -205,6 +206,27 @@ TEST(Deflate, LongStreamsRebuildInPiecesInAnyOrder)
 	const std::optional<Bytes> rebuilt = rebuild.join();
 	ASSERT_TRUE(rebuilt.has_value());
 	EXPECT_EQ(rebuilt.value_or(Bytes{}), compressed);
+}
+
+// Recorded in sections that start inside blocks, some of them past stored blocks and overrides.
+TEST(Deflate, LongStreamsOfEveryKindComeBackWhateverRecordsThem)
+{
+	Bytes data = sample(1'000'000, 21);
+	const Bytes more = sample(1'200'000, 22);
+	data.insert(data.end(), more.begin(), more.end());
+	weld::detail::Workers workers(3);
+	for (const Bytes &compressed :
+	     {zlib_deflate(data, 6), zlib_deflate(data, 4, 9), zlib_deflate(data, 5, 8, Z_SYNC_FLUSH, 300'000),
+	      zlib_deflate(data, 5, 8, Z_NO_FLUSH, std::size_t{1} << 30, Z_FILTERED)}) {
+		const std::optional<deflate::Stream> stream = deflate::parse(compressed, std::uint64_t{1} << 32);
+		ASSERT_TRUE(stream.has_value());
+		if (!stream) {
+			return;
+		}
+		const Bytes recipe = deflate::best_recipe(*stream).value_or(Bytes{});
+		EXPECT_EQ(deflate::best_recipe(*stream, &workers), recipe);
+		EXPECT_TRUE(deflate::rebuild(stream->plain, recipe) == compressed);
+	}
 }
 
 // What a Contractor writes for new' in one piece, or its error.

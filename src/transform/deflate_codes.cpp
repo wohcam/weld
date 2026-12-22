@@ -122,6 +122,7 @@ public:
 	}
 	unsigned padding() noexcept { return peek(held_ % 8); }
 	std::size_t consumed() const noexcept { return next_ - (held_ / 8); }
+	unsigned bit() const noexcept { return (0U - held_) % 8; }
 	std::optional<Bytes> stored() noexcept
 	{
 		if (padding() != 0) {
@@ -506,11 +507,12 @@ public:
 		Tables<Decoder> tables;
 		bool last = false;
 		do {
+			Block block;
+			block.bit = static_cast<std::uint8_t>(in.bit());
 			const auto flags = in.read(3);
 			if (!flags || *flags >= 6) {
 				return false;
 			}
-			Block block;
 			block.type = static_cast<std::uint8_t>(*flags >> 1U);
 			last = (*flags & 1U) != 0;
 			block.last = last;
