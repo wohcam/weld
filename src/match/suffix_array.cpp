@@ -29,7 +29,7 @@ constexpr std::uint32_t kMaxWorkers = 8;
 constexpr std::size_t kParallelSize = 65536;
 constexpr std::size_t kMinBatch = 16384;
 constexpr std::size_t kAlphabet = 256;
-constexpr std::size_t kLookAhead = 32;
+constexpr std::size_t kLookAhead = 128;
 // The current suffix is S (high bit clear), its predecessor L (low bit set).
 constexpr std::size_t kLmsType = 1;
 
