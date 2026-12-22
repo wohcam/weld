@@ -930,7 +930,7 @@ void release(PreparedPatch &prepared) noexcept
 	release(prepared.chunks);
 }
 
-std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared, std::uint64_t old_size,
+std::expected<std::vector<std::byte>, Error> finish_patch(const PreparedPatch &prepared, std::uint64_t old_size,
 							  std::uint64_t new_size, const PatchHashes &hashes,
 							  const EncodeOptions &options, const ExeEncoding *exe,
 							  Workers *workers)
@@ -1127,7 +1127,7 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 						    std::span<const std::byte> new_data, std::span<const Copy> copies,
 						    const EncodeOptions &options, const ExeEncoding *exe)
 {
-	PreparedPatch prepared = prepare_patch(old_data, new_data, copies, options.chunk_size);
+	const PreparedPatch prepared = prepare_patch(old_data, new_data, copies, options.chunk_size);
 	PatchHashes hashes;
 	{
 		hashes.old_hash = exe != nullptr ? exe->old_hash : hash_of(old_data);
@@ -1136,7 +1136,7 @@ std::expected<std::vector<std::byte>, Error> encode(std::span<const std::byte> o
 	}
 	EncodeOptions with_copies = options;
 	with_copies.held += copies.size_bytes();
-	return finish_patch(std::move(prepared), old_data.size(), new_data.size(), hashes, with_copies, exe);
+	return finish_patch(prepared, old_data.size(), new_data.size(), hashes, with_copies, exe);
 }
 
 } // namespace weld::detail

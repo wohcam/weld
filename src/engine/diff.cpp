@@ -858,7 +858,8 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 		return std::unexpected(cancelled());
 	}
 	report(options.progress, Phase::kEncode, 0, new_data.size());
-	PreparedPatch prepared = prepare_patch(predicted->old_prime_span(), new_data, copies, chunk_size, &workers);
+	const PreparedPatch prepared =
+		prepare_patch(predicted->old_prime_span(), new_data, copies, chunk_size, &workers);
 	predicted->release_old_prime();
 	release(copies);
 	PatchHashes hashes;
@@ -868,8 +869,8 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 		hashes.chunks = hash_chunks(new_data, chunk_size, &workers);
 	}
 	const ExeEncoding exe{.group = predicted->group, .map = predicted->map_bytes, .old_hash = hashes.old_hash};
-	std::expected<std::vector<std::byte>, Error> patch = finish_patch(std::move(prepared), old_data.size(),
-									  new_data.size(), hashes,
+	std::expected<std::vector<std::byte>, Error> patch = finish_patch(prepared, old_data.size(), new_data.size(),
+									  hashes,
 									  {.level = options.level,
 									   .window_log = options.window_log,
 									   .codec = options.codec,
@@ -909,11 +910,12 @@ std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byt
 	}
 	report(options.progress, Phase::kEncode, 0, new_data.size());
 	HashJobs hash_jobs(old_data, new_data, chunk_size);
-	PreparedPatch prepared = prepare_patch(old_data, new_data, copies, chunk_size, &workers, nullptr, &hash_jobs);
+	const PreparedPatch prepared =
+		prepare_patch(old_data, new_data, copies, chunk_size, &workers, nullptr, &hash_jobs);
 	release(copies);
 	const PatchHashes hashes = hash_jobs.finish();
 	std::expected<std::vector<std::byte>, Error> patch =
-		finish_patch(std::move(prepared), old_data.size(), new_data.size(), hashes,
+		finish_patch(prepared, old_data.size(), new_data.size(), hashes,
 			     {.level = options.level,
 			      .window_log = options.window_log,
 			      .codec = options.codec,
@@ -935,16 +937,23 @@ std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byt
 	return patch;
 }
 
+// The chunks of a patch before they are compressed, with the map and the group of an executable-aware one.
+struct Body {
+	PreparedPatch prepared;
+	std::vector<std::byte> map_bytes;
+	std::optional<ExeGroup> group;
+};
+
 // Keeps the smallest of the general patch and, for executables, the executable-aware candidates, the earlier on a
 // tie. Each candidate's map comes from votes over the copies of the patch before it. A general patch under a
-// thousandth of new leaves too little to gain for the candidates' diffs to pay off; when the first executable
-// candidate's raw body beats a non-trivial general raw body, by more than five percent when the files are executables
-// themselves, compressing the general body is skipped.
+// thousandth of new leaves too little to gain for the candidates' diffs to pay off, and one whose body before
+// compression is over a twentieth larger than the first candidate's is out. Large bodies are told apart compressed at a
+// fast level, and only the smallest is compressed for real.
 std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byte> old_data,
 							std::span<const std::byte> new_data, const DiffOptions &options,
 							const DiffLayout &layout)
 {
-	// The max profile goes on until a map repeats the one before it.
+	// The max profile goes on until a map repeats the one before it or the patches no longer shrink.
 	const int candidates = options.profile == Profile::kMax ? 8 : 2;
 	constexpr std::uint64_t kSkipBelow = 1000;
 	constexpr std::uint64_t kFastCompressRawRatio = 150;
@@ -973,7 +982,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	const bool same_format = old_image && new_image && old_image->format == new_image->format;
 	const LiteralPricing pricing = same_format ? LiteralPricing::kPlain : LiteralPricing::kIndex;
 	std::vector<Copy> copies;
-	PreparedPatch c0_prep;
+	Body general;
 	std::uint64_t c0_raw = 0;
 	const auto prepare_general = [&] {
 		copies = find_copies(old_data, new_data, workers, options, defer_workers ? requested_workers : 1U,
@@ -982,8 +991,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			return;
 		}
 		report(options.progress, Phase::kEncode, 0, new_data.size());
-		c0_prep = prepare_patch(old_data, new_data, copies, chunk_size, &workers, layout.release);
-		c0_raw = prepared_size(c0_prep);
+		general.prepared = prepare_patch(old_data, new_data, copies, chunk_size, &workers, layout.release);
+		c0_raw = prepared_size(general.prepared);
 	};
 
 	// Where executables make up most of a large file, the copies a quick search finds between them predict them well
@@ -1028,19 +1037,27 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		hashes.chunks = hash_chunks(new_data, chunk_size, &workers, layout.release);
 	}
 
-	const auto compress_c0 = [&](std::uint64_t extra_held) -> std::expected<std::vector<std::byte>, Error> {
-		std::expected<std::vector<std::byte>, Error> res = finish_patch(std::move(c0_prep), old_data.size(),
-										new_data.size(), hashes,
-										{.level = options.level,
-										 .window_log = options.window_log,
-										 .codec = options.codec,
-										 .threads = workers.count(),
-										 .memory_budget = options.memory_budget,
-										 .held = inputs_held + extra_held,
-										 .chunk_size = chunk_size,
-										 .group_content = layout.group_content},
-										nullptr, &workers);
-		return res;
+	const auto finish = [&](const Body &body, std::uint64_t extra_held, int level, Codec codec) {
+		std::optional<ExeEncoding> exe;
+		if (body.group) {
+			exe = ExeEncoding{.group = *body.group, .map = body.map_bytes, .old_hash = hashes.old_hash};
+		}
+		return finish_patch(body.prepared, old_data.size(), new_data.size(), hashes,
+				    {.level = level,
+				     .window_log = options.window_log,
+				     .codec = codec,
+				     .threads = workers.count(),
+				     .memory_budget = options.memory_budget,
+				     .held = inputs_held + extra_held,
+				     .chunk_size = chunk_size,
+				     .group_content = layout.group_content},
+				    exe ? &*exe : nullptr, &workers);
+	};
+	const auto compress_general = [&](std::uint64_t extra_held) {
+		std::expected<std::vector<std::byte>, Error> patch =
+			finish(general, extra_held, options.level, options.codec);
+		general = {};
+		return patch;
 	};
 
 	const auto finalize = [&](std::vector<std::byte> winner) -> std::expected<std::vector<std::byte>, Error> {
@@ -1059,13 +1076,13 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 				    inputs_held + old_data.size() <= options.memory_budget;
 	if (!options.executable_aware || !old_prime_fits) {
 		release(copies);
-		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
+		std::expected<std::vector<std::byte>, Error> c0 = compress_general(0);
 		return c0 ? finalize(std::move(*c0)) : c0;
 	}
 
 	std::optional<std::vector<std::byte>> best;
 	if (!scouted && c0_raw < new_data.size() / kFastCompressRawRatio) {
-		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(copies.capacity() * sizeof(Copy));
+		std::expected<std::vector<std::byte>, Error> c0 = compress_general(copies.capacity() * sizeof(Copy));
 		if (!c0) {
 			return c0;
 		}
@@ -1088,7 +1105,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		if (best) {
 			return finalize(std::move(*best));
 		}
-		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
+		std::expected<std::vector<std::byte>, Error> c0 = compress_general(0);
 		return c0 ? finalize(std::move(*c0)) : c0;
 	}
 
@@ -1141,18 +1158,38 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 			if (best) {
 				return finalize(std::move(*best));
 			}
-			std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
+			std::expected<std::vector<std::byte>, Error> c0 = compress_general(0);
 			return c0 ? finalize(std::move(*c0)) : c0;
 		}
 	}
 
-	struct PendingCandidate {
-		PreparedPatch prepared;
-		std::vector<std::byte> map_bytes;
-		ExeGroup group;
-		unsigned slot = 0;
+	// The smallest body and its size while they are ranked at a fast level, which orders them much as the slow one would.
+	Body smallest;
+	std::uint64_t smallest_size = std::numeric_limits<std::uint64_t>::max();
+	bool rank = false;
+	// Keeps a body, or its patch when it is not ranked, if it is the smallest so far, and returns whether it is.
+	const auto consider = [&](Body body, std::uint64_t extra_held) -> std::expected<bool, Error> {
+		constexpr int kRankLevel = 3;
+		std::expected<std::vector<std::byte>, Error> patch =
+			rank ? finish(body, extra_held, kRankLevel, Codec::kZstd)
+			     : finish(body, extra_held, options.level, options.codec);
+		if (!patch) {
+			return std::unexpected(std::move(patch.error()));
+		}
+		if (patch->size() >= (best ? best->size() : smallest_size)) {
+			return false;
+		}
+		if (rank) {
+			smallest = std::move(body);
+			smallest_size = patch->size();
+		} else {
+			best = std::move(*patch);
+		}
+		return true;
 	};
-	std::vector<PendingCandidate> pending;
+	// The max profile goes on until this many candidates in a row are no smaller.
+	constexpr int kPatience = 2;
+	int worse = 0;
 	std::vector<std::vector<Block>> prev_maps;
 	// Candidate -1 is no patch, only the copies of another quick search, which vote for a better first map.
 	for (int candidate = scouted ? -1 : 0; candidate < candidates; ++candidate) {
@@ -1207,12 +1244,9 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
-		std::uint64_t pending_held = 0;
-		for (const PendingCandidate &p : pending) {
-			pending_held += prepared_capacity(p.prepared) + p.map_bytes.capacity();
-		}
-		const std::uint64_t retained =
-			(best ? best->capacity() : 0) + refs_held + prepared_capacity(c0_prep) + pending_held;
+		const std::uint64_t retained = (best ? best->capacity() : 0) + refs_held +
+					       prepared_capacity(general.prepared) +
+					       prepared_capacity(smallest.prepared);
 		copies = listed && (!scouted || candidate != 0)
 				 ? search_pairs(pairs, maps, predicted->old_prime_span(), new_data, copies, workers,
 						options, inputs_held + predicted->old_prime_size + retained,
@@ -1233,60 +1267,33 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		}
 		const std::uint64_t cand_raw = prepared_size(cand_prep) + predicted->map_bytes.size();
 
-		if (candidate == 0 && !best && !scouted) {
-			const std::uint64_t margin = listed ? 0 : c0_raw / 20;
-			if (c0_raw >= kSkipC0MinRaw && cand_raw < c0_raw - margin) {
-				release(c0_prep);
-			} else {
-				const std::uint64_t extra =
-					refs_held + (copies.capacity() * sizeof(Copy)) + prepared_capacity(cand_prep);
-				std::expected<std::vector<std::byte>, Error> c0 = compress_c0(extra);
-				if (!c0) {
-					return c0;
+		const std::uint64_t held = refs_held + (copies.capacity() * sizeof(Copy)) +
+					   prepared_capacity(cand_prep) + prepared_capacity(general.prepared) +
+					   prepared_capacity(smallest.prepared);
+		if (candidate == 0 && !best) {
+			// Bodies this small take little time at any level but LZMA2's slowest.
+			constexpr std::uint64_t kCompressAll = std::uint64_t{1} << 20;
+			rank = options.codec == Codec::kLzma2 || cand_raw > kCompressAll;
+			if (!scouted && (c0_raw < kSkipC0MinRaw || cand_raw >= c0_raw - (c0_raw / 20))) {
+				if (const std::expected<bool, Error> kept = consider(std::move(general), held); !kept) {
+					return std::unexpected(kept.error());
 				}
-				if (c0->size() * kSkipBelow < new_data.size()) {
-					return finalize(std::move(*c0));
+				if (best && best->size() * kSkipBelow < new_data.size()) {
+					return finalize(std::move(*best));
 				}
-				best = std::move(*c0);
 			}
+			general = {};
 		}
-
-		const bool defer_compress =
-			candidate + 1 == candidates ||
-			(workers.count() > 1 && (options.memory_budget == 0 || prepared_capacity(cand_prep) <= c0_raw));
-		if (defer_compress) {
-			pending.push_back({.prepared = std::move(cand_prep),
-					   .map_bytes = std::move(predicted->map_bytes),
-					   .group = predicted->group,
-					   .slot = static_cast<unsigned>(candidate + 1)});
-			continue;
+		const std::expected<bool, Error> smaller = consider({.prepared = std::move(cand_prep),
+								     .map_bytes = std::move(predicted->map_bytes),
+								     .group = predicted->group},
+								    held);
+		if (!smaller) {
+			return std::unexpected(smaller.error());
 		}
-		std::uint64_t images_held = 0;
-		for (const Pairing &pair : pairs) {
-			images_held += (pair.old_image.relocated.capacity() + pair.new_image.relocated.capacity()) *
-				       sizeof(std::uint64_t);
-		}
-		const std::uint64_t encode_held = inputs_held + images_held + (best ? best->capacity() : 0) +
-						  refs_held + (copies.capacity() * sizeof(Copy));
-		const ExeEncoding exe{.group = predicted->group,
-				      .map = predicted->map_bytes,
-				      .old_hash = hashes.old_hash};
-		std::expected<std::vector<std::byte>, Error> patch =
-			finish_patch(std::move(cand_prep), old_data.size(), new_data.size(), hashes,
-				     {.level = options.level,
-				      .window_log = options.window_log,
-				      .codec = options.codec,
-				      .threads = workers.count(),
-				      .memory_budget = options.memory_budget,
-				      .held = encode_held,
-				      .chunk_size = chunk_size,
-				      .group_content = layout.group_content},
-				     &exe, &workers);
-		if (!patch) {
-			return patch;
-		}
-		if (!best || patch->size() < best->size()) {
-			best = std::move(*patch);
+		worse = *smaller ? 0 : worse + 1;
+		if (worse == kPatience) {
+			break;
 		}
 	}
 	release(copies);
@@ -1294,146 +1301,26 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	pairs.clear();
 	old_image = std::unexpected(ImageError::kUnknownFormat);
 	new_image = std::unexpected(ImageError::kUnknownFormat);
-	if (!best && pending.empty()) {
+	if (rank) {
+		if (options.codec == Codec::kLzma2) {
+			workers.grow(requested_workers);
+		}
+		std::expected<std::vector<std::byte>, Error> patch =
+			finish(smallest, prepared_capacity(smallest.prepared), options.level, options.codec);
+		if (!patch) {
+			return patch;
+		}
+		best = std::move(*patch);
+	}
+	if (!best) {
 		if (scouted) {
 			prepare_general();
 			if (options.stop.stop_requested()) {
 				return std::unexpected(cancelled());
 			}
 		}
-		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
+		std::expected<std::vector<std::byte>, Error> c0 = compress_general(0);
 		return c0 ? finalize(std::move(*c0)) : c0;
-	}
-	// The smaller of two large bodies also compresses smaller, but for the slight differences that the max profile is after.
-	constexpr std::uint64_t kCompressBoth = std::uint64_t{1} << 20;
-	if (pending.size() == 2 && options.profile != Profile::kMax) {
-		const auto raw = [&](std::size_t i) {
-			return prepared_size(pending[i].prepared) + pending[i].map_bytes.size();
-		};
-		if (std::min(raw(0), raw(1)) > kCompressBoth) {
-			pending.erase(pending.begin() + (raw(1) < raw(0) ? 0 : 1));
-		}
-	}
-	if (!pending.empty()) {
-		if (options.stop.stop_requested()) {
-			return std::unexpected(cancelled());
-		}
-		std::size_t paired = 0;
-		unsigned w0 = 1;
-		unsigned w1 = 1;
-		if (pending.size() > 2 && options.codec == Codec::kLzma2 && options.memory_budget == 0 &&
-		    workers.count() > 1) {
-			// Each LZMA2 frame needs its own dictionary. Release at least half the bodies first,
-			// then run pairs of single-threaded encoders, keeping only the winner of each round.
-			paired = (pending.size() / 4) * 2;
-		} else if (pending.size() == 2 && workers.count() > 1) {
-			const std::uint64_t base_held = inputs_held + (best ? best->capacity() : 0);
-			const EncodeOptions probe{.level = options.level,
-						  .window_log = options.window_log,
-						  .codec = options.codec,
-						  .threads = workers.count(),
-						  .chunk_size = chunk_size,
-						  .group_content = layout.group_content};
-			const auto body0 = static_cast<std::size_t>(prepared_size(pending[0].prepared));
-			const auto body1 = static_cast<std::size_t>(prepared_size(pending[1].prepared));
-			const unsigned j0 = zstd_workers(body0, probe, 0);
-			const unsigned j1 = zstd_workers(body1, probe, 0);
-			// Each body's jobs run on its own workers. Splitting the threads between the bodies leaves one whose
-			// job count is not a multiple of its share with a last round of few jobs. When a quarter more workers
-			// than threads would run every job of both bodies at once, that costs less than the idle last round.
-			const unsigned total_t = workers.count();
-			w0 = j0;
-			w1 = j1;
-			if (w0 + w1 > total_t + (total_t / 4)) {
-				w0 = std::clamp<unsigned>(
-					static_cast<unsigned>((std::uint64_t{total_t} * j0) / (j0 + j1)), 1U,
-					std::min(j0, total_t - 1U));
-				w1 = std::min(j1, total_t - w0);
-			}
-			const std::uint64_t both_held =
-				base_held + prepared_capacity(pending[0].prepared) + pending[0].map_bytes.capacity() +
-				prepared_capacity(pending[1].prepared) + pending[1].map_bytes.capacity() +
-				ZSTD_compressBound(body0) + ZSTD_compressBound(body1);
-			paired = 2;
-			if (options.memory_budget != 0) {
-				while (both_held + zstd_memory(body0, probe, w0) + zstd_memory(body1, probe, w1) >
-				       options.memory_budget) {
-					if (w0 == 1 && w1 == 1) {
-						paired = 0;
-						break;
-					}
-					if (w0 >= w1 && w0 > 1) {
-						--w0;
-					} else {
-						--w1;
-					}
-				}
-			}
-			// Below a single zstd job, extra workers can code independent sections
-			// without changing the number of jobs in any frame.
-			if (options.memory_budget == 0 && std::max(body0, body1) <= (1U << 20)) {
-				w0 = total_t / 2;
-				w1 = total_t - w0;
-			}
-		}
-		const auto singles = pending.size() - paired;
-		for (std::size_t i = 0; i < singles; ++i) {
-			std::uint64_t rest_held = 0;
-			for (std::size_t j = i + 1; j < pending.size(); ++j) {
-				rest_held += prepared_capacity(pending[j].prepared) + pending[j].map_bytes.capacity();
-			}
-			const ExeEncoding exe{.group = pending[i].group,
-					      .map = pending[i].map_bytes,
-					      .old_hash = hashes.old_hash};
-			std::expected<std::vector<std::byte>, Error> patch =
-				finish_patch(std::move(pending[i].prepared), old_data.size(), new_data.size(), hashes,
-					     {.level = options.level,
-					      .window_log = options.window_log,
-					      .codec = options.codec,
-					      .threads = workers.count(),
-					      .memory_budget = options.memory_budget,
-					      .held = inputs_held + (best ? best->capacity() : 0) + rest_held,
-					      .chunk_size = chunk_size,
-					      .group_content = layout.group_content},
-					     &exe, &workers);
-			if (!patch) {
-				return patch;
-			}
-			if (!best || patch->size() < best->size()) {
-				best = std::move(*patch);
-			}
-		}
-		for (auto first = singles; first < pending.size(); first += 2) {
-			auto pair = std::span(pending).subspan(first, 2);
-			const std::array<unsigned, 2> slot_workers = {w0, w1};
-			std::array<std::expected<std::vector<std::byte>, Error>, 2> results = {
-				std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "")),
-				std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, ""))};
-			workers.run(2, [&](std::size_t i) {
-				const ExeEncoding exe{.group = pair[i].group,
-						      .map = pair[i].map_bytes,
-						      .old_hash = hashes.old_hash};
-				results[i] = finish_patch(std::move(pair[i].prepared), old_data.size(), new_data.size(),
-							  hashes,
-							  {.level = options.level,
-							   .window_log = options.window_log,
-							   .codec = options.codec,
-							   .threads = slot_workers[i],
-							   .memory_budget = 0,
-							   .held = 0,
-							   .chunk_size = chunk_size,
-							   .group_content = layout.group_content},
-							  &exe);
-			});
-			for (std::size_t i = 0; i < 2; ++i) {
-				if (!results[i]) {
-					return results[i];
-				}
-				if (!best || results[i]->size() < best->size()) {
-					best = std::move(*results[i]);
-				}
-			}
-		}
 	}
 	// NOLINTNEXTLINE(bugprone-unchecked-optional-access): the general patch or the first candidate set it.
 	return finalize(std::move(*best));
@@ -1587,11 +1474,11 @@ PieceCosts piece_costs(std::span<const std::byte> old_data, const Pieces &news, 
 					  .length = std::min(it->new_pos + it->length, end) - from});
 		}
 		const std::uint64_t chunk_size = chunk_size_for(lengths[i]);
-		PreparedPatch prepared = prepare_patch(old_data, news.piece(i), copies, chunk_size, team);
+		const PreparedPatch prepared = prepare_patch(old_data, news.piece(i), copies, chunk_size, team);
 		PatchHashes hashes;
 		hashes.chunks.resize(prepared.chunks.size());
 		const std::expected<std::vector<std::byte>, Error> patch =
-			finish_patch(std::move(prepared), old_data.size(), lengths[i], hashes,
+			finish_patch(prepared, old_data.size(), lengths[i], hashes,
 				     {.level = 3,
 				      .window_log = options.window_log,
 				      .codec = Codec::kZstd,

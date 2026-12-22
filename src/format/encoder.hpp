@@ -131,7 +131,7 @@ PreparedPatch prepare_patch(std::span<const std::byte> old_data, std::span<const
 // Groups the chunks into groups of about options.group_content bytes of sections, compresses each group's section
 // streams and any executable map in frames of their own, kept as they are where that is no larger, and writes the final
 // patch bytes. With workers, frames are compressed side by side on them.
-std::expected<std::vector<std::byte>, Error> finish_patch(PreparedPatch prepared, std::uint64_t old_size,
+std::expected<std::vector<std::byte>, Error> finish_patch(const PreparedPatch &prepared, std::uint64_t old_size,
 							  std::uint64_t new_size, const PatchHashes &hashes,
 							  const EncodeOptions &options,
 							  const ExeEncoding *exe = nullptr, Workers *workers = nullptr);
