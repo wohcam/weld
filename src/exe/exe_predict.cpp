@@ -318,7 +318,7 @@ std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> n
 	std::vector<Vote> collected;
 	// Not cleared before the pieces' votes are copied there.
 	std::unique_ptr<Vote[]> joined;
-	std::span<const Vote> votes;
+	std::span<Vote> votes;
 	if (workers != nullptr && workers->count() > 1 && copies.size() >= 2 && !old_refs.empty()) {
 		std::uint64_t total_bytes = 0;
 		for (const Copy &c : copies) {
@@ -354,13 +354,15 @@ std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> n
 				std::ranges::copy(local[p], all.subspan(offsets[p]).begin());
 				std::vector<Vote>{}.swap(local[p]);
 			});
-			sort_on(workers, all, [](const Vote &v) { return v; });
+			const std::size_t spare_size = all.size_bytes() + kSortCountBytes<Vote>;
+			const auto spare = std::make_unique_for_overwrite<std::byte[]>(spare_size);
+			sort_through(workers, all, {spare.get(), spare_size}, &Vote::old_target);
 			votes = all;
 		}
 	}
 	if (joined == nullptr) {
 		collect_votes(new_image, new_file, old_refs, copies, collected);
-		std::ranges::sort(collected);
+		std::ranges::sort(collected, {}, &Vote::old_target);
 		votes = collected;
 	}
 	struct Target {
@@ -369,15 +371,20 @@ std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> n
 		std::size_t count;
 	};
 	// The new target with the most votes for each old one in a part of the votes, the lowest on a tie.
-	const auto tally = [](std::span<const Vote> part) {
+	const auto tally = [](std::span<Vote> part) {
 		std::vector<Target> out;
 		for (std::size_t i = 0; i < part.size();) {
 			const std::uint64_t old_target = part[i].old_target;
+			std::size_t end = i + 1;
+			while (end < part.size() && part[end].old_target == old_target) {
+				++end;
+			}
+			std::ranges::sort(part.subspan(i, end - i), {}, &Vote::new_target);
 			std::uint64_t best = 0;
 			std::size_t best_count = 0;
-			while (i < part.size() && part[i].old_target == old_target) {
+			while (i < end) {
 				std::size_t j = i;
-				while (j < part.size() && part[j] == part[i]) {
+				while (j < end && part[j].new_target == part[i].new_target) {
 					++j;
 				}
 				if (j - i > best_count) {
