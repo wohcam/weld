@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -66,6 +67,14 @@ std::uint32_t width(Token token) noexcept
 	return token.length == 0 ? 1U : token.length;
 }
 
+std::uint32_t hash_at(Bytes window, std::uint32_t pos) noexcept
+{
+	const auto first = static_cast<std::uint32_t>(window[pos]);
+	const auto second = static_cast<std::uint32_t>(window[pos + 1]);
+	const auto third = static_cast<std::uint32_t>(window[pos + 2]);
+	return ((first << 10U) ^ (second << 5U) ^ third) % kWindow;
+}
+
 // Positions are absolute. A sliding base still matters for deciding whether an entire block can be stored.
 class Dictionary {
 public:
@@ -73,15 +82,9 @@ public:
 		: window_(window),
 		  size_(static_cast<std::uint32_t>(window.size() - kPadding)),
 		  level_(level),
-		  heads_(kWindow),
-		  links_(kWindow)
+		  heads_(level.slow ? 0 : kWindow),
+		  links_(level.slow ? 0 : kWindow)
 	{
-	}
-
-	void restore(const Checkpoint &point) noexcept
-	{
-		const auto begin = point.inserted > kWindow ? point.inserted - kWindow : 0;
-		insert_range(begin, point.inserted);
 	}
 
 	void insert_range(std::uint32_t first, std::uint32_t end) noexcept
@@ -134,21 +137,13 @@ public:
 				}
 			}
 		} while ((candidate = links_[candidate % kWindow]) > limit && --attempts != 0);
-		best = std::min(best, remaining);
-		if (level_.slow && best == kMinMatch && pos - point.source > 4096) {
-			return 2;
-		}
-		return best;
+		return std::min(best, remaining);
 	}
 
 private:
 	std::uint32_t insert(std::uint32_t pos) noexcept
 	{
-		const auto first = static_cast<std::uint32_t>(window_[pos]);
-		const auto second = static_cast<std::uint32_t>(window_[pos + 1]);
-		const auto third = static_cast<std::uint32_t>(window_[pos + 2]);
-		const auto hash = ((first << 10U) ^ (second << 5U) ^ third) % kWindow;
-		const auto previous = std::exchange(heads_[hash], pos);
+		const auto previous = std::exchange(heads_[hash_at(window_, pos)], pos);
 		links_[pos % kWindow] = previous;
 		return previous;
 	}
@@ -158,6 +153,206 @@ private:
 	Level level_;
 	std::vector<std::uint32_t> heads_;
 	std::vector<std::uint32_t> links_;
+};
+
+// The dictionary of the slow levels, which insert every position. The positions of one hash lie next to each other in
+// order, so a search reads them in a row, and can look for a longer match among the positions of the rarest of the
+// strings it must hold instead of those of its first.
+class SortedDictionary {
+public:
+	SortedDictionary(Bytes window, Level level)
+		: window_(window),
+		  size_(static_cast<std::uint32_t>(window.size() - kPadding)),
+		  level_(level),
+		  starts_(level.slow ? kWindow + 1 : 0),
+		  sorted_(level.slow ? 2 * std::size_t{kWindow} : 0),
+		  slots_(level.slow ? 2 * std::size_t{kWindow} : 0)
+	{
+	}
+
+	// The length of the longest match longer than previous among the level's number of positions with the hash of the one
+	// searched at, the nearest of the longest, or 2. Leaves its source in point.
+	unsigned search(Checkpoint &point, unsigned previous) noexcept
+	{
+		const auto pos = point.position;
+		const auto remaining = size_ - pos;
+		if (remaining < kMinMatch) {
+			return 2;
+		}
+		point.inserted = pos + 1;
+		if (previous >= level_.lazy) {
+			return 2;
+		}
+		if (pos - base_ >= count_) {
+			sort(pos);
+		}
+		// Positions from here on are relative to base_.
+		const auto at = pos - base_;
+		const unsigned slot = slots_[at];
+		const unsigned bucket = starts_[hash_at(window_, pos)];
+		if (slot == bucket) {
+			return 2;
+		}
+		const std::uint16_t *candidate = &sorted_[slot - 1];
+		// Position 0 is no source, and the nearest may lie as far back as kReach, the others not quite.
+		if (at - *candidate > kReach || base_ + *candidate == 0) {
+			return 2;
+		}
+		const unsigned attempts = previous >= level_.good ? level_.attempts / 4 : level_.attempts;
+		const std::uint16_t *const last = &sorted_[slot - std::min(slot - bucket, attempts)];
+		const std::uint32_t limit = pos > kReach ? pos - kReach - base_ : 0;
+		const auto nice = std::min(level_.nice, remaining);
+		const auto *const here = window_.data() + pos;
+		const auto *const base = window_.data() + base_;
+		const auto load = [](const std::byte *from) {
+			std::uint32_t value = 0;
+			std::memcpy(&value, from, sizeof(value));
+			return value;
+		};
+		const auto starts_alike = [&](std::uint32_t from) {
+			return ((load(base + from) ^ load(here)) & kFirstThree) == 0;
+		};
+		unsigned best = previous;
+		// The candidates down to stop hold a string of the match shift bytes from where it starts.
+		const std::uint16_t *stop = last;
+		std::uint32_t shift = 0;
+		// Goes on from a candidate for the start of a match, in the smallest bucket of the strings of a longer one.
+		const auto choose = [&](const std::uint16_t *start) {
+			candidate = start;
+			stop = last;
+			shift = 0;
+			constexpr std::uint32_t kFew = 128;
+			auto fewest = static_cast<std::uint32_t>(start - last) + 1;
+			if (fewest < kFew) {
+				return true;
+			}
+			std::uint32_t hash = 0;
+			for (std::uint32_t k = 1; k <= best - 2 && at + k < count_; ++k) {
+				const auto other = hash_at(window_, pos + k);
+				const auto size = starts_[other + 1] - starts_[other];
+				if (size < fewest) {
+					fewest = size;
+					shift = k;
+					hash = other;
+				}
+			}
+			if (shift == 0) {
+				return true;
+			}
+			stop = &sorted_[starts_[hash]];
+			const auto *const past = std::upper_bound(stop, stop + fewest, *start + shift);
+			if (past == stop || past[-1] <= limit + shift) {
+				return false;
+			}
+			candidate = past - 1;
+			return true;
+		};
+		// Moves candidate to the next that ends in the last four bytes of a longer match.
+		const auto find = [&] {
+			const auto *const ends = base + best - 3 - shift;
+			const auto wanted = load(here + best - 3);
+			for (;;) {
+				if (candidate - stop >= 4 && candidate[-4] > limit + shift) {
+					if (load(ends + candidate[0]) == wanted) {
+						return true;
+					}
+					if (load(ends + candidate[-1]) == wanted) {
+						candidate -= 1;
+						return true;
+					}
+					if (load(ends + candidate[-2]) == wanted) {
+						candidate -= 2;
+						return true;
+					}
+					if (load(ends + candidate[-3]) == wanted) {
+						candidate -= 3;
+						return true;
+					}
+					candidate -= 4;
+					continue;
+				}
+				if (load(ends + candidate[0]) == wanted) {
+					return true;
+				}
+				if (candidate == stop || candidate[-1] <= limit + shift) {
+					return false;
+				}
+				--candidate;
+			}
+		};
+		if (previous >= kMinMatch && !choose(candidate)) {
+			return 2;
+		}
+		for (;;) {
+			if (best >= kMinMatch && !find()) {
+				break;
+			}
+			const std::uint32_t from = *candidate - shift;
+			// Look into the zero padding as deflate does. Clamp only after choosing the winning source.
+			if (starts_alike(from)) {
+				const auto length =
+					kMinMatch +
+					static_cast<unsigned>(common_prefix(
+						window_.subspan(pos + kMinMatch, kMaxMatch - kMinMatch),
+						window_.subspan(base_ + from + kMinMatch, kMaxMatch - kMinMatch)));
+				if (length > best) {
+					const auto *const start = &sorted_[slots_[from]];
+					if (start < last) {
+						break;
+					}
+					best = length;
+					point.source = base_ + from;
+					if (best >= nice || start == last || start[-1] <= limit || !choose(start - 1)) {
+						break;
+					}
+					continue;
+				}
+			}
+			if (candidate == stop || candidate[-1] <= limit + shift) {
+				break;
+			}
+			--candidate;
+		}
+		best = std::min(best, remaining);
+		return best == kMinMatch && pos - point.source > 4096 ? 2 : best;
+	}
+
+private:
+	static constexpr std::uint32_t kFirstThree = std::endian::native == std::endian::big ? 0xFFFFFF00U
+											     : 0x00FFFFFFU;
+
+	// Sorts the positions of the kWindow bytes that pos lies in and of those before them.
+	void sort(std::uint32_t pos) noexcept
+	{
+		const auto block = pos / kWindow;
+		base_ = block == 0 ? 0 : (block - 1) * kWindow;
+		count_ = std::min((block + 1) * kWindow, size_ - kMinMatch + 1) - base_;
+		std::ranges::fill(starts_, 0);
+		for (std::uint32_t i = 0; i < count_; ++i) {
+			++starts_[hash_at(window_, base_ + i)];
+		}
+		std::uint32_t end = 0;
+		for (auto &start : starts_) {
+			end += start;
+			start = end;
+		}
+		for (std::uint32_t i = count_; i-- > 0;) {
+			const auto slot = --starts_[hash_at(window_, base_ + i)];
+			sorted_[slot] = static_cast<std::uint16_t>(i);
+			slots_[i] = static_cast<std::uint16_t>(slot);
+		}
+	}
+
+	Bytes window_;
+	std::uint32_t size_;
+	Level level_;
+	// The positions sorted: count_ from base_ on.
+	std::uint32_t base_ = 0;
+	std::uint32_t count_ = 0;
+	// Where each hash's positions start among sorted_, and where each position lies there.
+	std::vector<std::uint32_t> starts_;
+	std::vector<std::uint16_t> sorted_;
+	std::vector<std::uint16_t> slots_;
 };
 
 void set_boundary(Override &change, const Block &block) noexcept
@@ -351,6 +546,7 @@ public:
 		: plain_(window.first(window.size() - kPadding)),
 		  level_(kLevels[static_cast<std::size_t>(level - 1)]),
 		  dictionary_(window, level_),
+		  sorted_(window, level_),
 		  tail_(tail),
 		  operation_(operation),
 		  output_(output)
@@ -369,7 +565,6 @@ public:
 							    point_.position - 1 - point_.source > kReach))) {
 				return false;
 			}
-			dictionary_.restore(point_);
 			if (!operation_.begin(change_, point_.blocks - 1)) {
 				return false;
 			}
@@ -383,7 +578,6 @@ public:
 	bool resume(const Checkpoint &start, std::span<const Token> tokens)
 	{
 		point_ = start;
-		dictionary_.restore(point_);
 		auto pos = point_.block_start;
 		for (const auto token : tokens) {
 			frequencies_.add(token, plain_[pos]);
@@ -503,8 +697,8 @@ private:
 	void advance(std::uint32_t pos, Token token) noexcept
 	{
 		const auto next = pos + width(token);
-		if (level_.slow ||
-		    (token.length != 0 && token.length <= level_.lazy && plain_.size() - next >= kMinMatch)) {
+		if (!level_.slow && token.length != 0 && token.length <= level_.lazy &&
+		    plain_.size() - next >= kMinMatch) {
 			dictionary_.insert_range(point_.inserted, next);
 		}
 		point_.inserted = std::max(point_.inserted, next);
@@ -555,7 +749,7 @@ private:
 			}
 			const auto previous = point_.length;
 			const auto source = point_.source;
-			point_.length = dictionary_.search(point_, previous);
+			point_.length = sorted_.search(point_, previous);
 			const bool take = previous >= kMinMatch && point_.length <= previous;
 			if (!take && !point_.pending) {
 				point_.pending = true;
@@ -594,6 +788,7 @@ private:
 	Bytes plain_;
 	Level level_;
 	Dictionary dictionary_;
+	SortedDictionary sorted_;
 	unsigned tail_;
 	Operation &operation_;
 	coding::BitSink &output_;

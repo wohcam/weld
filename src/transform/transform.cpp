@@ -316,8 +316,8 @@ TransformMemory transform_memory(const Header &header, const TransformPlan &plan
 	// The recipes' frame and its decoder; then old's streams' bytes, and a piece of old to check its hash.
 	memory.setup = std::max(add(plan.recipe_frame.size, decoder_memory(plan.recipe_frame.codec, plan.window_log)),
 				add(old_compressed, kOldPiece));
-	// What a Contractor holds of streams and of the bytes between them, and per thread that rebuilds: hash chains of
-	// 256 KiB, an output chunk and the copy it is cut to, 4 KiB besides, and 4 bytes per token of a block. A stream's
+	// What a Contractor holds of streams and of the bytes between them, and per thread that rebuilds: a dictionary of
+	// 384 KiB, an output chunk and the copy it is cut to, 4 KiB besides, and 4 bytes per token of a block. A stream's
 	// pieces are at most 1 and its checkpoints, each of at least 8 bytes of recipe.
 	std::uint64_t most = 0;
 	std::uint64_t all = 0;
@@ -338,7 +338,7 @@ TransformMemory transform_memory(const Header &header, const TransformPlan &plan
 			? 0
 			: std::min<std::uint64_t>(kRebuildThreads, add(plan.news.size(), plan.recipe_size / 8));
 	const std::uint64_t tokens = std::min(deflate::kMaxBlockTokens, add(largest, 1));
-	const std::uint64_t thread = (std::uint64_t{256 + 4} << 10U) + (2 * deflate::kOutputChunk) + (4 * tokens);
+	const std::uint64_t thread = (std::uint64_t{384 + 4} << 10U) + (2 * deflate::kOutputChunk) + (4 * tokens);
 	memory.inner = add(pending, times(threads, thread));
 	return memory;
 }

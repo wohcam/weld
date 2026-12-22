@@ -334,7 +334,7 @@ for the reads zlib's matcher makes past its end), 32 bytes per byte of its recip
 written. weld keeps the streams not yet written within 256 MiB, or one stream's count when that is
 more, and the bytes of new it holds between them within 64 MiB, and counts the smaller of the first
 and the counts of every new stream, plus the smaller of 64 MiB and the bytes of new outside the new
-streams. Each thread that rebuilds counts 388 KiB plus 4 bytes for each token a block can hold
+streams. Each thread that rebuilds counts 516 KiB plus 4 bytes for each token a block can hold
 (65535, or the largest new stream's `plain_size` plus 1 when less), for at most 32 threads and at
 most the count of new streams plus an eighth of the recipes' bytes; the inner patch gets the limit
 less what is held throughout and these. It reports what it holds throughout plus the larger of the two as the patch's
