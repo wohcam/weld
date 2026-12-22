@@ -891,8 +891,8 @@ std::expected<std::vector<std::byte>, Error> fast_patch(std::span<const std::byt
 // Keeps the smallest of the general patch and, for executables, the executable-aware candidates, the earlier on a
 // tie. Each candidate's map comes from votes over the copies of the patch before it. A general patch under a
 // thousandth of new leaves too little to gain for the candidates' diffs to pay off; when the first executable
-// candidate's raw body beats a non-trivial general raw body by more than five percent, compressing the general body
-// is skipped.
+// candidate's raw body beats a non-trivial general raw body, by more than five percent when the files are executables
+// themselves, compressing the general body is skipped.
 std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byte> old_data,
 							std::span<const std::byte> new_data, const DiffOptions &options,
 							const DiffLayout &layout)
@@ -1164,7 +1164,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		const std::uint64_t cand_raw = prepared_size(cand_prep) + predicted->map_bytes.size();
 
 		if (candidate == 0 && !best) {
-			if (c0_raw >= kSkipC0MinRaw && cand_raw < c0_raw - (c0_raw / 20)) {
+			const std::uint64_t margin = listed ? 0 : c0_raw / 20;
+			if (c0_raw >= kSkipC0MinRaw && cand_raw < c0_raw - margin) {
 				release(c0_prep);
 			} else {
 				const std::uint64_t extra =
@@ -1226,6 +1227,16 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	if (!best && pending.empty()) {
 		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
 		return c0 ? finalize(std::move(*c0)) : c0;
+	}
+	// The smaller of two large bodies also compresses smaller, but for the slight differences that the max profile is after.
+	constexpr std::uint64_t kCompressBoth = std::uint64_t{1} << 20;
+	if (pending.size() == 2 && options.profile != Profile::kMax) {
+		const auto raw = [&](std::size_t i) {
+			return prepared_size(pending[i].prepared) + pending[i].map_bytes.size();
+		};
+		if (std::min(raw(0), raw(1)) > kCompressBoth) {
+			pending.erase(pending.begin() + (raw(1) < raw(0) ? 0 : 1));
+		}
 	}
 	if (!pending.empty()) {
 		if (options.stop.stop_requested()) {
