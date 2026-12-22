@@ -5,6 +5,7 @@
 #include "core/parallel.hpp"
 #include "core/progress.hpp"
 #include "core/types.hpp"
+#include "engine/chunk_reader.hpp"
 #include "engine/memory_io.hpp"
 #include "exe/elements.hpp"
 #include "exe/exe_image.hpp"
@@ -37,6 +38,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -385,13 +387,114 @@ std::vector<Copy> search_hashed(std::span<const std::byte> old_data, std::span<c
 	return copies;
 }
 
+// Whether a chunk's sections rebuild target, compared a stretch at a time so that nothing leaves the cache.
+bool rebuilds(std::span<const std::byte> old_data, const DecodedPatch &patch, std::size_t chunk,
+	      std::span<const std::byte> target)
+{
+	constexpr std::size_t kStretch = std::size_t{16} << 10;
+	const auto &[control, run_bytes, others, literals] = patch.sections[chunk];
+	if (check_sections(control, run_bytes, others, literals, old_data.size(), target.size(),
+			   patch.header.control_size) != nullptr) {
+		return false;
+	}
+	Runs runs(run_bytes);
+	Control entries(control, 0, old_data.size(), target.size());
+	std::array<std::byte, kStretch> stretch{};
+	std::size_t at = 0;
+	std::size_t other_at = 0;
+	std::size_t literal_at = 0;
+	std::size_t hint = 0;
+	while (!entries.at_end()) {
+		// NOLINTNEXTLINE(bugprone-unchecked-optional-access): check_sections has read every entry.
+		const Entry entry = *entries.next();
+		for (std::size_t done = 0; done < entry.copy;) {
+			const auto size =
+				static_cast<std::size_t>(std::min<std::uint64_t>(kStretch, entry.copy - done));
+			const std::span<std::byte> piece = std::span(stretch).first(size);
+			std::memcpy(piece.data(), &old_data[static_cast<std::size_t>(entry.old_pos) + done], size);
+			if (!patch.overlay.empty()) {
+				apply_overlay(patch.overlay, entry.old_pos + done, piece, hint);
+			}
+			runs.apply(piece, others, other_at);
+			if (std::memcmp(piece.data(), &target[at], size) != 0) {
+				return false;
+			}
+			at += size;
+			done += size;
+		}
+		const auto literal = static_cast<std::size_t>(entry.literal);
+		if (literal != 0 && std::memcmp(&literals[literal_at], &target[at], literal) != 0) {
+			return false;
+		}
+		literal_at += literal;
+		at += literal;
+	}
+	return true;
+}
+
+// Checks a patch of several chunks side by side.
+std::expected<void, Error> check_chunks(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+					std::span<const std::byte> patch, const DiffOptions &options, unsigned threads)
+{
+	ApplyOptions check;
+	check.memory_limit = std::numeric_limits<std::uint64_t>::max();
+	check.verify_old = false;
+	check.stop = options.stop;
+	const std::expected<DecodedPatch, Error> decoded = decode_patch(old_data, nullptr, patch, check, threads);
+	if (!decoded) {
+		return std::unexpected(decoded.error());
+	}
+	const Header &header = decoded->header;
+	const auto wrong = [] {
+		return std::unexpected(make_error(ErrorCode::kNewMismatch, 0, "a chunk is not rebuilt"));
+	};
+	if (header.new_size != new_data.size()) {
+		return wrong();
+	}
+	std::atomic<bool> failed{false};
+	std::mutex lock;
+	std::uint64_t done = 0;
+	Workers workers(std::min<unsigned>(threads, static_cast<unsigned>(decoded->chunks.size())));
+	workers.run(decoded->chunks.size(), [&](std::size_t c) {
+		if (failed.load(std::memory_order_relaxed) || options.stop.stop_requested()) {
+			return;
+		}
+		const auto length = static_cast<std::size_t>(header.chunk_length(c));
+		if (!rebuilds(old_data, *decoded, c,
+			      new_data.subspan(static_cast<std::size_t>(c * header.chunk_size), length))) {
+			failed.store(true, std::memory_order_relaxed);
+			return;
+		}
+		if (options.progress) {
+			const std::scoped_lock guard(lock);
+			done += length;
+			report(options.progress, Phase::kCheck, done, new_data.size());
+		}
+	});
+	if (options.stop.stop_requested()) {
+		return std::unexpected(cancelled());
+	}
+	if (failed.load(std::memory_order_relaxed)) {
+		return wrong();
+	}
+	return {};
+}
+
 std::expected<void, Error> check_patch(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
 				       std::span<const std::byte> patch, const DiffOptions &options,
-				       const DiffLayout &layout, unsigned requested_workers) noexcept
+				       const DiffLayout &layout, unsigned requested_workers,
+				       bool transformed = false) noexcept
 {
 	report(options.progress, Phase::kEncode, new_data.size(), new_data.size());
 	std::expected<void, Error> applied;
-	{
+	if (!transformed && !layout.check_buffers && options.memory_budget == 0 && requested_workers > 1 &&
+	    new_data.size() > chunk_size_for(new_data.size())) {
+		try {
+			applied = check_chunks(old_data, new_data, patch, options, requested_workers);
+		} catch (...) {
+			return std::unexpected(caught_error());
+		}
+	} else {
 		SpanSource source{patch};
 		Compare compare{.expected = new_data, .release = layout.release};
 		ApplyOptions check;
@@ -1790,9 +1893,9 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 			std::optional<std::expected<std::vector<std::byte>, Error>> transformed =
 				transformed_patch(old_data, new_data, chosen, layout.joined);
 			if (transformed && *transformed) {
-				if (std::expected<void, Error> checked = check_patch(old_data, new_data, **transformed,
-										     chosen, layout,
-										     thread_count(chosen.threads));
+				if (std::expected<void, Error> checked =
+					    check_patch(old_data, new_data, **transformed, chosen, layout,
+							thread_count(chosen.threads), true);
 				    !checked) {
 					*transformed = std::unexpected(std::move(checked.error()));
 				}
