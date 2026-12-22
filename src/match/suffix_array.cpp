@@ -130,12 +130,8 @@ template<class Index> struct alignas(64) Lane {
 	std::size_t lms_begin = 0;
 	std::size_t first = 0;
 	Index groups = 0;
-
-	struct Write {
-		Index bucket;
-		Index suffix;
-	};
-	std::span<Write> pending;
+	std::size_t used = 0;
+	std::span<Index> pending;
 };
 
 // Only the byte alphabet uses a team. Recursive levels borrow the unoccupied middle of the suffix array.
@@ -145,15 +141,16 @@ public:
 	{
 		if (size() > 1) {
 			// One overwrite allocation for all lanes. Each slice starts on a cache line.
-			using Write = Lane<Index>::Write;
 			constexpr std::size_t kAlignment = 64;
-			const auto bytes = batch_size() * sizeof(Write);
-			pending_ = std::make_unique_for_overwrite<Write[]>(batch_size() + (kAlignment / sizeof(Write)));
+			constexpr std::size_t kSlice = 2 * kSuffixBatch;
+			const auto bytes = size() * kSlice * sizeof(Index);
+			pending_ = std::make_unique_for_overwrite<Index[]>((size() * kSlice) +
+									   (kAlignment / sizeof(Index)));
 			void *start = pending_.get();
 			auto space = bytes + kAlignment;
 			std::align(kAlignment, bytes, start, space);
 			for (unsigned id = 0; id < size(); ++id) {
-				lanes_[id].pending = {static_cast<Write *>(start) + (id * kSuffixBatch), kSuffixBatch};
+				lanes_[id].pending = {static_cast<Index *>(start) + (id * kSlice), kSlice};
 			}
 		}
 	}
@@ -174,7 +171,7 @@ public:
 private:
 	Team *team_;
 	std::vector<Lane<Index>> lanes_;
-	std::unique_ptr<typename Lane<Index>::Write[]> pending_;
+	std::unique_ptr<Index[]> pending_;
 };
 
 template<class Index, class Symbol>
@@ -264,76 +261,37 @@ template<bool Forward, class Index> Index take_slot(Index &cursor) noexcept
 	}
 }
 
-template<bool Forward, class Index> Index &item(std::span<Index> block, std::size_t step) noexcept
-{
-	return block[Forward ? step : block.size() - 1 - step];
-}
+template<class Index> struct Write {
+	Index bucket;
+	Index suffix;
+};
 
 // A partial scan places predecessors into two sub-buckets per symbol, according to which pass will read
 // them next. A final scan uses one bucket and stores this information in the suffix itself.
 template<bool Forward, bool Partial, class Symbol, class Index>
-auto predecessor(std::span<const Symbol> text, Index position) noexcept
+Write<Index> predecessor(const Symbol *text, Index position) noexcept
 {
 	const Index before = position - 1;
 	const auto symbol = static_cast<Index>(text[before]);
 	const auto adjacent = static_cast<Index>(text[Partial ? before - 1 : before - static_cast<Index>(before != 0)]);
 	const bool large = Forward ? adjacent >= symbol : adjacent > symbol;
 	if constexpr (Partial) {
-		return typename Lane<Index>::Write{(2 * symbol) + static_cast<Index>(large), before};
+		return {(2 * symbol) + static_cast<Index>(large), before};
 	} else {
-		return typename Lane<Index>::Write{symbol, Entry<Index>::make(before, large != Forward)};
+		return {symbol, Entry<Index>::make(before, large != Forward)};
 	}
 }
 
-template<bool Forward, bool Partial, class Index, class Symbol, class Emit>
-auto visit_predecessors(std::span<const Symbol> text, std::span<Index> block, [[maybe_unused]] std::span<Index> cursors,
-			[[maybe_unused]] std::span<Index> last, const Emit &initial)
+// Fetches the two symbols before the suffix in an entry, which can lie on two cache lines. An entry that
+// induces nothing can give an address outside the text. A prefetch ignores that, and a check here costs time.
+template<bool Partial, class Symbol, class Index> void prefetch_before(const Symbol *text, Index entry) noexcept
 {
-	auto emit = initial;
-	using Slot = Entry<Index>;
-	const auto step = [&](std::size_t i) {
-		Index &source = item<Forward>(block, i);
-		const Index value = source;
-		if constexpr (Partial) {
-			emit(predecessor<Forward, true>(text, Slot::position(value)), Slot::marked(value));
-		} else {
-			source = Forward ? value ^ Slot::kMark : Slot::position(value);
-			if (value - 1 < Slot::kMark - 1) {
-				emit(predecessor<Forward, false>(text, value), Index{0});
-			}
-		}
-	};
-	std::size_t i = 0;
-	// Fetch the text before the dependent bucket lookup. Byte buckets already fit in L1.
-	constexpr std::size_t kDistance = sizeof(Symbol) == 1 ? kLookAhead : 2 * kLookAhead;
-	for (; i + kDistance + 4 <= block.size(); i += 4) {
-		for (std::size_t j = 0; j < 4; ++j) {
-			const Index value = item<Forward>(block, i + kDistance + j);
-			const Index ahead = Partial ? Slot::position(value) : value;
-			const Index pos = ahead - 2;
-			prefetch(&text[pos < Slot::kMark - 2 ? pos : 0]);
-			if constexpr (sizeof(Symbol) > 1) {
-				const auto near_value = item<Forward>(block, i + kLookAhead + j);
-				const auto near_position = Partial ? Slot::position(near_value) : near_value;
-				const auto valid = near_position - 1 < Slot::kMark - 1;
-				const auto symbol = text[valid ? near_position - 1 : 0];
-				if constexpr (Partial) {
-					prefetch_write(&cursors[2 * symbol]);
-					prefetch_write(&last[2 * symbol]);
-				} else {
-					prefetch_write(&cursors[symbol]);
-				}
-			}
-		}
-		step(i);
-		step(i + 1);
-		step(i + 2);
-		step(i + 3);
-	}
-	for (; i < block.size(); ++i) {
-		step(i);
-	}
-	return emit.finish();
+	const auto position = static_cast<std::uintptr_t>(Partial ? Entry<Index>::position(entry) : entry);
+	const auto address = reinterpret_cast<std::uintptr_t>(text) + (position * sizeof(Symbol));
+	// NOLINTBEGIN(performance-no-int-to-ptr): pointer arithmetic must not leave the text.
+	prefetch(reinterpret_cast<const void *>(address - sizeof(Symbol)));
+	prefetch(reinterpret_cast<const void *>(address - (2 * sizeof(Symbol))));
+	// NOLINTEND(performance-no-int-to-ptr)
 }
 
 template<bool Forward, bool Partial, class Index> struct Distribution {
@@ -342,101 +300,176 @@ template<bool Forward, bool Partial, class Index> struct Distribution {
 	std::span<Index> last;
 	Index group = 0;
 
-	void operator()(Lane<Index>::Write write, Index boundary) noexcept
+	using Slot = Entry<Index>;
+	static constexpr std::ptrdiff_t kStep = Forward ? 1 : -1;
+
+	void operator()(Write<Index> write, Index boundary) noexcept
 	{
 		const Index key = write.bucket;
 		if constexpr (Partial) {
 			group += boundary;
-			write.suffix = Entry<Index>::make(write.suffix, std::exchange(last[key], group) != group);
+			write.suffix = Slot::make(write.suffix, std::exchange(last[key], group) != group);
 		}
 		output[take_slot<Forward>(cursors[key])] = write.suffix;
 	}
 
-	Index finish() const noexcept { return group; }
-
-	// Prefix each bucket in scan order. A lane's last group is relative to its starting group, so that
-	// an equal substring spanning two lanes gets just one boundary marker.
-	void assign(Scans<Index> &scans, unsigned id) const noexcept
+	// Places the predecessor of every entry of block. Like gather and deliver it works on local copies of the
+	// pointers and counts, because MSVC reloads a member after every store.
+	template<class Symbol> void place(std::span<const Symbol> text, std::span<Index> block) noexcept
 	{
-		const auto keys = partition(cursors.size(), id, scans.size());
-		for (std::size_t key = keys.begin; key < keys.end; ++key) {
-			Index at = cursors[key];
-			Index base = group;
-			Index seen = Partial ? last[key] : 0;
-			for (unsigned part = 0; part < scans.size(); ++part) {
-				auto &lane = scans[part];
-				const Index count = std::exchange(lane.counts[key], at);
-				at = Forward ? at + count : at - count;
-				if constexpr (Partial) {
-					const Index local = std::exchange(lane.last[key], seen);
-					if (count != 0) {
-						seen = base + local;
-					}
-					base += lane.groups;
+		const Symbol *const symbols = text.data();
+		Index *const to = output.data();
+		Index *const cursor = cursors.data();
+		Index *const seen = last.data();
+		Index current = group;
+		const auto step = [&](Index &entry) {
+			const Index value = entry;
+			if constexpr (Partial) {
+				current += Slot::marked(value);
+				const auto write = predecessor<Forward, true>(symbols, Slot::position(value));
+				to[take_slot<Forward>(cursor[write.bucket])] =
+					Slot::make(write.suffix, seen[write.bucket] != current);
+				seen[write.bucket] = current;
+			} else {
+				entry = Forward ? value ^ Slot::kMark : Slot::position(value);
+				if (value - 1 < Slot::kMark - 1) {
+					const auto write = predecessor<Forward, false>(symbols, value);
+					to[take_slot<Forward>(cursor[write.bucket])] = write.suffix;
 				}
 			}
-			cursors[key] = at;
+		};
+		// Byte buckets fit in L1. The bucket of an integer symbol has to be fetched too, once the text is here.
+		constexpr std::size_t kDistance = sizeof(Symbol) == 1 ? kLookAhead : 2 * kLookAhead;
+		Index *entry = Forward ? block.data() : block.data() + block.size() - 1;
+		std::size_t left = block.size();
+		for (; left > kDistance; --left) {
+			prefetch_before<Partial>(symbols, entry[kStep * static_cast<std::ptrdiff_t>(kDistance)]);
+			if constexpr (sizeof(Symbol) > 1) {
+				const Index near = entry[kStep * static_cast<std::ptrdiff_t>(kLookAhead)];
+				const Index before = (Partial ? Slot::position(near) : near) - 1;
+				const auto symbol = symbols[before < Slot::kMark - 1 ? before : 0];
+				if constexpr (Partial) {
+					prefetch_write(&cursor[2 * symbol]);
+					prefetch_write(&seen[2 * symbol]);
+				} else {
+					prefetch_write(&cursor[symbol]);
+				}
+			}
+			step(*entry);
+			entry += kStep;
+		}
+		for (; left != 0; --left) {
+			step(*entry);
+			entry += kStep;
+		}
+		group = current;
+	}
+
+	// Counts the predecessors of part by bucket. A partial scan keeps just their buckets, since deliver can read
+	// the entries again. A final scan changes the entries, so it keeps the suffixes too.
+	static void gather(std::span<const std::byte> text, std::span<Index> part, Lane<Index> &lane) noexcept
+	{
+		const std::byte *const symbols = text.data();
+		Index *const counts = lane.counts.data();
+		Index *const seen = lane.last.data();
+		Index *const pending = lane.pending.data();
+		std::size_t used = 0;
+		Index current = 0;
+		const auto step = [&](Index &entry) {
+			const Index value = entry;
 			if constexpr (Partial) {
-				last[key] = seen;
+				current += Slot::marked(value);
+				const Index bucket = predecessor<Forward, true>(symbols, Slot::position(value)).bucket;
+				pending[used++] = bucket;
+				++counts[bucket];
+				seen[bucket] = current;
+			} else {
+				entry = Forward ? value ^ Slot::kMark : Slot::position(value);
+				if (value - 1 < Slot::kMark - 1) {
+					const auto write = predecessor<Forward, false>(symbols, value);
+					pending[used] = write.bucket;
+					pending[used + 1] = write.suffix;
+					used += 2;
+					++counts[write.bucket];
+				}
+			}
+		};
+		Index *entry = Forward ? part.data() : part.data() + part.size() - 1;
+		std::size_t left = part.size();
+		for (; left > kLookAhead; --left) {
+			prefetch_before<Partial>(symbols, entry[kStep * static_cast<std::ptrdiff_t>(kLookAhead)]);
+			step(*entry);
+			entry += kStep;
+		}
+		for (; left != 0; --left) {
+			step(*entry);
+			entry += kStep;
+		}
+		lane.groups = current;
+		lane.used = used;
+	}
+
+	// Places what gather found in part.
+	void deliver(std::span<const Index> part, const Lane<Index> &lane) noexcept
+	{
+		const Index *const pending = lane.pending.data();
+		const std::size_t used = lane.used;
+		Index *const to = output.data();
+		Index *const cursor = cursors.data();
+		if constexpr (Partial) {
+			Index *const seen = last.data();
+			const Index *entry = Forward ? part.data() : part.data() + part.size() - 1;
+			Index current = group;
+			for (std::size_t i = 0; i < used; ++i) {
+				const Index bucket = pending[i];
+				current += Slot::marked(*entry);
+				to[take_slot<Forward>(cursor[bucket])] =
+					Slot::make(Slot::position(*entry) - 1, seen[bucket] != current);
+				seen[bucket] = current;
+				entry += kStep;
+			}
+		} else {
+			for (std::size_t i = 0; i < used; i += 2) {
+				to[take_slot<Forward>(cursor[pending[i]])] = pending[i + 1];
 			}
 		}
 	}
 
-	struct Pending {
-		Lane<Index> &lane;
-		std::span<typename Lane<Index>::Write> writes;
-		std::size_t used = 0;
-		Index group = 0;
-		void operator()(Lane<Index>::Write write, [[maybe_unused]] Index boundary) noexcept
-		{
-			++lane.counts[write.bucket];
-			if constexpr (Partial) {
-				group += boundary;
-				lane.last[write.bucket] = group;
-				write.suffix = Entry<Index>::make(write.suffix, boundary != 0);
-			}
-			writes[used++] = write;
+	// Moves past the predecessors a lane gathered. Its last groups count from the group it started in, so that an
+	// equal substring spanning two lanes gets just one boundary marker.
+	void skip(const Lane<Index> &lane) noexcept
+	{
+		for (std::size_t key = 0; key < last.size(); ++key) {
+			last[key] = lane.counts[key] != 0 ? group + lane.last[key] : last[key];
 		}
-		std::size_t finish() const noexcept
-		{
-			lane.groups = group;
-			return used;
+		group += lane.groups;
+		for (std::size_t key = 0; key < cursors.size(); ++key) {
+			cursors[key] = Forward ? cursors[key] + lane.counts[key] : cursors[key] - lane.counts[key];
 		}
-	};
+	}
 
-	template<class Symbol> void batch(std::span<const Symbol> text, std::span<Index> block, Scans<Index> &scans)
+	void batch(std::span<const std::byte> text, std::span<Index> block, Scans<Index> &scans)
 	{
 		scans.run([&](unsigned id) {
 			auto &lane = scans[id];
 			const auto range = partition(block.size(), Forward ? id : scans.size() - 1 - id, scans.size());
+			const auto part = block.subspan(range.begin, range.end - range.begin);
 			std::fill_n(lane.counts.begin(), cursors.size(), Index{0});
-			const auto used = visit_predecessors<Forward, Partial>(
-				text, block.subspan(range.begin, range.end - range.begin), cursors, last,
-				Pending{lane, lane.pending.first(range.end - range.begin)});
+			std::array<Index, 2 * kAlphabet> own_cursors{};
+			std::array<Index, 2 * kAlphabet> own_last{};
+			std::ranges::copy(cursors, own_cursors.begin());
+			std::ranges::copy(last, own_last.begin());
+			Distribution own{output, std::span(own_cursors).first(cursors.size()),
+					 std::span(own_last).first(last.size()), group};
+			gather(text, part, lane);
 			scans.barrier();
-			assign(scans, id);
-			scans.barrier();
-			Distribution local{output, lane.counts, lane.last, group};
-			if constexpr (Partial) {
-				for (unsigned part = 0; part < id; ++part) {
-					local.group += scans[part].groups;
-				}
+			for (unsigned before = 0; before < id; ++before) {
+				own.skip(scans[before]);
 			}
-			for (std::size_t i = 0; i < used; ++i) {
-				auto write = lane.pending[i];
-				if constexpr (Partial) {
-					const Index boundary = Entry<Index>::marked(write.suffix);
-					write.suffix = Entry<Index>::position(write.suffix);
-					local(write, boundary);
-				} else {
-					local(write, 0);
-				}
-			}
+			own.deliver(part, lane);
 		});
-		if constexpr (Partial) {
-			for (unsigned id = 0; id < scans.size(); ++id) {
-				group += scans[id].groups;
-			}
+		for (unsigned id = 0; id < scans.size(); ++id) {
+			skip(scans[id]);
 		}
 	}
 
@@ -456,9 +489,6 @@ template<bool Forward, bool Partial, class Index> struct Distribution {
 
 	template<class Symbol> void scan(std::span<const Symbol> text, std::span<Index> block, Scans<Index> *scans)
 	{
-		const auto serial = [&](std::span<Index> part) {
-			group = visit_predecessors<Forward, Partial>(text, part, cursors, last, *this);
-		};
 		if constexpr (sizeof(Symbol) == 1) {
 			while (scans != nullptr && scans->size() > 1 && block.size() >= kMinBatch) {
 				const auto limit = std::min(block.size(), scans->batch_size());
@@ -471,12 +501,12 @@ template<bool Forward, bool Partial, class Index> struct Distribution {
 				if (length >= kMinBatch) {
 					batch(text, part, *scans);
 				} else {
-					serial(part);
+					place(text, part);
 				}
 				block = Forward ? block.subspan(count) : block.first(block.size() - count);
 			}
 		}
-		serial(block);
+		place(text, block);
 	}
 };
 
@@ -679,7 +709,7 @@ void order_substrings(std::span<const Symbol> text, std::span<Index> order, std:
 	auto backward = buckets.backward;
 	std::ranges::fill(last, Index{0});
 	Distribution<true, true, Index> ascending{order, buckets.forward, last};
-	ascending(predecessor<true, true>(text, static_cast<Index>(text.size())), 1);
+	ascending(predecessor<true, true>(text.data(), static_cast<Index>(text.size())), 1);
 	ascending.scan(text, order.first(buckets.left), scans);
 
 	if (buckets.storage != CursorStorage::kDirect) {
@@ -696,7 +726,7 @@ template<class Index, class Symbol>
 void induce_large(std::span<const Symbol> text, std::span<Index> order, std::span<Index> heads, Scans<Index> *scans)
 {
 	Distribution<true, false, Index> ascending{order, heads, {}};
-	ascending(predecessor<true, false>(text, static_cast<Index>(text.size())), 0);
+	ascending(predecessor<true, false>(text.data(), static_cast<Index>(text.size())), 0);
 	ascending.scan(text, order, scans);
 }
 
