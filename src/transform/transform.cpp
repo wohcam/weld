@@ -944,39 +944,63 @@ std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Worker
 std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain, Workers *workers,
 				      const std::stop_token &stop)
 {
-	return find_streams(data, stream_starts(data, workers), max_plain, workers, stop);
+	return find_streams(data, stream_starts(data, workers), {}, max_plain, workers, stop);
 }
 
 std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::span<const std::uint64_t> starts,
-				      std::uint64_t max_plain, Workers *workers, const std::stop_token &stop)
+				      std::vector<Stretch> skipped, std::uint64_t max_plain, Workers *workers,
+				      const std::stop_token &stop)
 {
-	// A stream's size is 0 when it was not parsed.
-	std::vector<FoundStream> parsed(starts.size());
-	const auto parse_one = [&](std::size_t i) {
-		if (stop.stop_requested()) {
-			return;
-		}
-		parsed[i].offset = starts[i];
-		parsed[i].size =
-			deflate::measure(data.subspan(static_cast<std::size_t>(starts[i])), max_plain, parsed[i].plain);
+	// Starts in one stretch, or one start outside them all.
+	struct Group {
+		std::size_t first = 0;
+		std::size_t last = 0;
+		std::uint64_t end = 0;
 	};
-	if (workers != nullptr && workers->count() > 1 && starts.size() > 1) {
-		workers->run(starts.size(), parse_one);
-	} else {
-		for (std::size_t i = 0; i < starts.size(); ++i) {
-			parse_one(i);
+	std::ranges::sort(skipped, {}, &Stretch::begin);
+	std::vector<Group> groups;
+	auto stretch = skipped.begin();
+	std::uint64_t reach = 0;
+	for (std::size_t i = 0; i < starts.size(); ++i) {
+		for (; stretch != skipped.end() && stretch->begin <= starts[i]; ++stretch) {
+			reach = std::max(reach, stretch->end);
+		}
+		if (reach > starts[i] && !groups.empty() && groups.back().end == reach) {
+			groups.back().last = i + 1;
+		} else {
+			groups.push_back({.first = i, .last = i + 1, .end = reach > starts[i] ? reach : 0});
 		}
 	}
-	std::vector<FoundStream> out;
+	// A stream's size is 0 when it was not parsed. Only the last stream that starts in a stretch can go on past it, and
+	// any later start there is bytes of that stream that look like a header, so parse from the last start back to the
+	// first that holds a stream.
+	std::vector<FoundStream> parsed(starts.size());
+	const auto parse_group = [&](std::size_t g) {
+		for (std::size_t i = groups[g].last; i-- > groups[g].first && !stop.stop_requested();) {
+			parsed[i].offset = starts[i];
+			parsed[i].size = deflate::measure(data.subspan(static_cast<std::size_t>(starts[i])), max_plain,
+							  parsed[i].plain);
+			if (parsed[i].size != 0) {
+				return;
+			}
+		}
+	};
+	if (workers != nullptr && workers->count() > 1 && groups.size() > 1) {
+		workers->run(groups.size(), parse_group);
+	} else {
+		for (std::size_t g = 0; g < groups.size(); ++g) {
+			parse_group(g);
+		}
+	}
 	std::uint64_t end = 0;
-	for (const FoundStream &found : parsed) {
+	std::erase_if(parsed, [&](const FoundStream &found) {
 		if (found.size == 0 || found.offset < end) {
-			continue;
+			return true;
 		}
 		end = found.offset + found.size;
-		out.push_back(found);
-	}
-	return out;
+		return false;
+	});
+	return parsed;
 }
 
 } // namespace weld::detail

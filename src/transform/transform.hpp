@@ -201,8 +201,16 @@ std::vector<std::uint64_t> stream_starts(std::span<const std::byte> data, Worker
 std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::uint64_t max_plain,
 				      Workers *workers = nullptr, const std::stop_token &stop = {});
 
-// As above, using the result of stream_starts for this file.
+// The bytes from begin to end of a file.
+struct Stretch {
+	std::uint64_t begin = 0;
+	std::uint64_t end = 0;
+};
+
+// As above, using the result of stream_starts for this file, but without the streams that lie whole inside one of the
+// stretches. Finding that out does not inflate them, but for the last one inside each.
 std::vector<FoundStream> find_streams(std::span<const std::byte> data, std::span<const std::uint64_t> starts,
-				      std::uint64_t max_plain, Workers *workers, const std::stop_token &stop);
+				      std::vector<Stretch> skipped, std::uint64_t max_plain, Workers *workers,
+				      const std::stop_token &stop);
 
 } // namespace weld::detail

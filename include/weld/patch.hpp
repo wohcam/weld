@@ -147,9 +147,9 @@ WELD_EXPORT struct DiffOptions {
 	// their address fields are too few to save a 64th of the general patch. Patches of files that hold no such
 	// executables are the same either way.
 	bool executable_aware = true;
-	// For new files that hold the DEFLATE streams of zip or gzip members, the balanced and max profiles also code those
-	// streams inflated, each with a recipe that rebuilds its bytes, and keep the smaller patch, when the streams that
-	// changed add up to at least a 64th of the general patch.
+	// For new files that hold the DEFLATE streams of zip or gzip members, the balanced and max profiles code the streams
+	// that changed inflated, each with a recipe that rebuilds its bytes, where a quick diff of the streams alone says
+	// that this makes the patch smaller.
 	bool transform_streams = true;
 	// NOLINTNEXTLINE(readability-redundant-member-init): spares designated initializers a missing-field warning.
 	std::stop_token stop{};

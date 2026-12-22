@@ -34,7 +34,9 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <stop_token>
 #include <utility>
@@ -1199,44 +1201,256 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	return finalize(std::move(*best));
 }
 
-// file with each of the streams, in order, inflated in its place; nothing when one does not inflate to its plain size
-// or stop is requested.
-std::optional<std::vector<std::byte>> inflated(std::span<const std::byte> file, std::vector<OldStream> streams,
-					       Workers &workers, const std::stop_token &stop)
+// Runs job(i, workers) for each size: side by side with no workers of its own, but one after another with all of them
+// for a size that would keep one thread busy after the others are done.
+template<class Job> void run_by_size(std::span<const std::uint64_t> sizes, Workers &workers, const Job &job)
 {
-	TransformPlan plan;
-	plan.old_plain_size = file.size();
-	for (const OldStream &s : streams) {
-		plan.old_plain_size = plan.old_plain_size - s.compressed + s.plain;
+	const std::uint64_t share = std::accumulate(sizes.begin(), sizes.end(), std::uint64_t{0}) / workers.count();
+	std::vector<std::size_t> alone;
+	std::vector<std::size_t> together;
+	for (std::size_t i = 0; i < sizes.size(); ++i) {
+		(sizes[i] > share ? alone : together).push_back(i);
 	}
-	plan.olds = std::move(streams);
-	std::vector<std::byte> out(static_cast<std::size_t>(plan.old_plain_size));
-	if (!expand(file, plan, out, &workers, stop)) {
-		return std::nullopt;
+	workers.run(together.size(), [&](std::size_t i) { job(together[i], nullptr); });
+	for (const std::size_t i : alone) {
+		job(i, &workers);
+	}
+}
+
+// Pieces of a file one after another, and where each ends.
+struct Pieces {
+	std::vector<std::byte> bytes;
+	std::vector<std::size_t> ends;
+
+	std::size_t begin(std::size_t i) const noexcept { return i == 0 ? 0 : ends[i - 1]; }
+	std::span<const std::byte> piece(std::size_t i) const noexcept
+	{
+		return std::span(bytes).subspan(begin(i), ends[i] - begin(i));
+	}
+	// The piece that holds a byte.
+	std::size_t at(std::uint64_t offset) const noexcept
+	{
+		return static_cast<std::size_t>(std::ranges::upper_bound(ends, offset) - ends.begin());
+	}
+};
+
+Pieces compressed_streams(std::span<const std::byte> file, std::span<const FoundStream> streams)
+{
+	Pieces out;
+	for (const FoundStream &s : streams) {
+		const auto bytes = file.subspan(static_cast<std::size_t>(s.offset), static_cast<std::size_t>(s.size));
+		out.bytes.insert(out.bytes.end(), bytes.begin(), bytes.end());
+		out.ends.push_back(out.bytes.size());
 	}
 	return out;
 }
 
-// Between files that hold the DEFLATE streams of zip or gzip members, codes the streams of new whose bytes old does
-// not hold inflated, each with the recipe that deflates it again, against old with its other streams inflated. No
-// patch when new has no such stream that a recipe rebuilds, or when such streams hold too few bytes to make the
-// general patch of general_size bytes smaller by much.
+Pieces inflated_streams(std::span<const std::byte> file, std::span<const FoundStream> streams, Workers &workers,
+			const std::stop_token &stop)
+{
+	Pieces out;
+	std::size_t size = 0;
+	for (const FoundStream &s : streams) {
+		size += static_cast<std::size_t>(s.plain);
+		out.ends.push_back(size);
+	}
+	out.bytes.resize(size);
+	workers.run(streams.size(), [&](std::size_t i) {
+		const FoundStream &s = streams[i];
+		if (!stop.stop_requested()) {
+			// It inflated when it was found.
+			static_cast<void>(deflate::inflate(
+				file.subspan(static_cast<std::size_t>(s.offset), static_cast<std::size_t>(s.size)),
+				std::span(out.bytes).subspan(out.begin(i), static_cast<std::size_t>(s.plain))));
+		}
+	});
+	return out;
+}
+
+// file with each of the streams, in order, replaced by the piece of plains that which names.
+std::vector<std::byte> with_plains(std::span<const std::byte> file, std::span<const OldStream> streams,
+				   const Pieces &plains, std::span<const std::size_t> which, Workers &workers)
+{
+	std::vector<std::uint64_t> to(streams.size() + 1);
+	std::uint64_t from = 0;
+	std::uint64_t size = 0;
+	for (std::size_t i = 0; i < streams.size(); ++i) {
+		size += streams[i].offset - from;
+		from = streams[i].offset + streams[i].compressed;
+		to[i] = size;
+		size += streams[i].plain;
+	}
+	to.back() = size + file.size() - from;
+	std::vector<std::byte> out(static_cast<std::size_t>(to.back()));
+	// Job i copies stream i and the bytes of file before it.
+	workers.run(streams.size() + 1, [&](std::size_t i) {
+		const bool last = i == streams.size();
+		const std::uint64_t begin = i == 0 ? 0 : streams[i - 1].offset + streams[i - 1].compressed;
+		const std::uint64_t end = last ? file.size() : streams[i].offset;
+		std::ranges::copy(file.subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)),
+				  out.begin() + static_cast<std::ptrdiff_t>(to[i] - (end - begin)));
+		if (!last) {
+			std::ranges::copy(plains.piece(which[i]), out.begin() + static_cast<std::ptrdiff_t>(to[i]));
+		}
+	});
+	return out;
+}
+
+// About how large the patch will be, from the bytes of new between the runs that old holds too: random ones stay as
+// large as they are, and others usually take under an eighth of that.
+std::uint64_t likely_size(std::span<const std::byte> new_data, std::span<const Copy> runs, Workers &workers)
+{
+	constexpr std::uint64_t kSample = 1024;
+	std::atomic<std::uint64_t> total{0};
+	workers.run(runs.size() + 1, [&](std::size_t i) {
+		std::uint64_t at = i == 0 ? 0 : runs[i - 1].new_pos + runs[i - 1].length;
+		const std::uint64_t end = i == runs.size() ? new_data.size() : runs[i].new_pos;
+		std::uint64_t size = 0;
+		while (at < end) {
+			const std::uint64_t length = std::min<std::uint64_t>(kNoiseBlock, end - at);
+			const auto sample = new_data.subspan(static_cast<std::size_t>(at),
+							     static_cast<std::size_t>(std::min(kSample, length)));
+			size += looks_random(sample) ? length : length / 8;
+			at += length;
+		}
+		total.fetch_add(size, std::memory_order_relaxed);
+	});
+	return total.load();
+}
+
+// The copies that make new_data's pieces from old_data, found and coded as the fast profile does, and what each piece
+// then takes in a patch.
+struct PieceCosts {
+	std::vector<Copy> copies;
+	std::vector<std::uint64_t> sizes;
+};
+
+PieceCosts piece_costs(std::span<const std::byte> old_data, const Pieces &news, Workers &workers,
+		       const DiffOptions &options)
+{
+	DiffOptions quiet = options;
+	quiet.progress = {};
+	PieceCosts out;
+	if (!old_data.empty()) {
+		out.copies = std::max(old_data.size(), news.bytes.size()) < std::numeric_limits<std::uint32_t>::max()
+				     ? search_hashed<std::uint32_t>(old_data, news.bytes, workers, quiet)
+				     : search_hashed<std::uint64_t>(old_data, news.bytes, workers, quiet);
+	}
+	std::vector<std::uint64_t> lengths(news.ends.size());
+	for (std::size_t i = 0; i < lengths.size(); ++i) {
+		lengths[i] = news.piece(i).size();
+	}
+	out.sizes = lengths;
+	run_by_size(lengths, workers, [&](std::size_t i, Workers *team) {
+		const std::uint64_t begin = news.begin(i);
+		const std::uint64_t end = news.ends[i];
+		std::vector<Copy> copies;
+		for (auto it = std::ranges::upper_bound(out.copies, begin, {},
+							[](const Copy &copy) { return copy.new_pos + copy.length; });
+		     it != out.copies.end() && it->new_pos < end; ++it) {
+			const std::uint64_t from = std::max(it->new_pos, begin);
+			copies.push_back({.new_pos = from - begin,
+					  .old_pos = it->old_pos + (from - it->new_pos),
+					  .length = std::min(it->new_pos + it->length, end) - from});
+		}
+		const std::uint64_t chunk_size = chunk_size_for(lengths[i]);
+		PreparedPatch prepared = prepare_patch(old_data, news.piece(i), copies, chunk_size, team);
+		PatchHashes hashes;
+		hashes.chunks.resize(prepared.chunks.size());
+		const std::expected<std::vector<std::byte>, Error> patch =
+			finish_patch(std::move(prepared), old_data.size(), lengths[i], hashes,
+				     {.level = 3,
+				      .window_log = options.window_log,
+				      .codec = Codec::kZstd,
+				      .threads = team != nullptr ? team->count() : 1U,
+				      .chunk_size = chunk_size,
+				      .raw_noise = true},
+				     nullptr, team);
+		if (patch) {
+			out.sizes[i] = patch->size();
+		}
+	});
+	return out;
+}
+
+// The streams that new holds and old does not, and those of old that new does not.
+struct ChangedStreams {
+	std::vector<FoundStream> news;
+	std::vector<FoundStream> olds;
+};
+
+ChangedStreams changed_streams(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+			       std::span<const std::uint64_t> new_starts, const std::vector<Copy> &runs,
+			       Workers &workers, const std::stop_token &stop)
+{
+	constexpr std::uint64_t kMaxPlain = std::uint64_t{1} << 30;
+	const auto covered = [&](std::uint64_t Copy::*side) {
+		std::vector<Stretch> out;
+		out.reserve(runs.size());
+		for (const Copy &run : runs) {
+			out.push_back({.begin = run.*side, .end = run.*side + run.length});
+		}
+		return out;
+	};
+	ChangedStreams out;
+	std::vector<FoundStream> found =
+		find_streams(new_data, new_starts, covered(&Copy::new_pos), kMaxPlain, &workers, stop);
+	if (found.empty()) {
+		return out;
+	}
+	using Prefix = std::array<std::byte, 16>;
+	const auto prefix_at = [](std::span<const std::byte> file, std::uint64_t offset) {
+		const auto bytes = file.subspan(static_cast<std::size_t>(offset));
+		Prefix prefix{};
+		std::ranges::copy(bytes.first(std::min(bytes.size(), prefix.size())), prefix.begin());
+		return prefix;
+	};
+	const std::vector<std::uint64_t> old_starts = stream_starts(old_data, &workers);
+	std::multimap<Prefix, std::uint64_t> prefixes;
+	for (const std::uint64_t start : old_starts) {
+		prefixes.emplace(prefix_at(old_data, start), start);
+	}
+	std::set<std::uint64_t> kept;
+	for (const FoundStream &s : found) {
+		const auto bytes =
+			new_data.subspan(static_cast<std::size_t>(s.offset), static_cast<std::size_t>(s.size));
+		const auto [first, last] = prefixes.equal_range(prefix_at(new_data, s.offset));
+		const auto same = std::find_if(first, last, [&](const auto &entry) {
+			const auto from = old_data.subspan(static_cast<std::size_t>(entry.second));
+			return from.size() >= bytes.size() && std::ranges::equal(from.first(bytes.size()), bytes);
+		});
+		if (same == last) {
+			out.news.push_back(s);
+		} else {
+			kept.insert(same->second);
+		}
+	}
+	if (!out.news.empty()) {
+		out.olds = find_streams(old_data, old_starts, covered(&Copy::old_pos), kMaxPlain, &workers, stop);
+		std::erase_if(out.olds, [&](const FoundStream &s) { return kept.contains(s.offset); });
+	}
+	return out;
+}
+
+// Between files that hold the DEFLATE streams of zip or gzip members, codes the streams of new that then take fewer
+// bytes inflated, each with the recipe that deflates it again, against old with the streams they copy from inflated. No
+// patch when there are none, or when they would save next to nothing.
 std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(std::span<const std::byte> old_data,
 									      std::span<const std::byte> new_data,
-									      const DiffOptions &options, bool joined,
-									      std::uint64_t general_size)
+									      const DiffOptions &options, bool joined)
 {
-	// Coding a stream inflated saves at most about its bytes, and a transformed patch costs its applier inflating
-	// old's streams and rebuilding new's: not worth it for a 64th of the general patch.
-	constexpr std::uint64_t kLeastShare = 64;
-	constexpr std::uint64_t kMaxPlain = std::uint64_t{1} << 30;
 	// Starting the threads costs more than scanning a smaller file for streams on this one.
 	constexpr std::uint64_t kScanAlone = std::uint64_t{16} << 20;
+	// Diffing and applying take longer with streams to inflate, so they must save these shares of what the streams that
+	// changed take as they are and of the patch.
+	constexpr std::uint64_t kStreamShare = 64;
+	constexpr std::uint64_t kPatchShare = 256;
+
 	std::optional<Workers> pool;
 	if (new_data.size() > kScanAlone) {
 		pool.emplace(thread_count(options.threads));
 	}
-	const auto starts = stream_starts(new_data, pool ? &*pool : nullptr);
+	const std::vector<std::uint64_t> starts = stream_starts(new_data, pool ? &*pool : nullptr);
 	if (starts.empty()) {
 		return std::nullopt;
 	}
@@ -1244,57 +1458,62 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 		pool.emplace(thread_count(options.threads));
 	}
 	Workers &workers = *pool;
-	std::vector<FoundStream> news = find_streams(new_data, starts, kMaxPlain, &workers, options.stop);
+	const std::vector<Copy> runs = match_blocks(old_data, new_data, workers);
+
+	const auto [news, olds] = changed_streams(old_data, new_data, starts, runs, workers, options.stop);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
 	if (news.empty()) {
 		return std::nullopt;
 	}
-	std::vector<FoundStream> olds = find_streams(old_data, kMaxPlain, &workers, options.stop);
+
+	const Pieces old_packed = compressed_streams(old_data, olds);
+	const Pieces new_packed = compressed_streams(new_data, news);
+	const PieceCosts packed = piece_costs(old_packed.bytes, new_packed, workers, options);
+	const Pieces old_plains = inflated_streams(old_data, olds, workers, options.stop);
+	const Pieces new_plains = inflated_streams(new_data, news, workers, options.stop);
+	const PieceCosts plain = piece_costs(old_plains.bytes, new_plains, workers, options);
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	using Key = std::pair<std::uint64_t, ChunkHash>;
-	const auto key = [](std::span<const std::byte> file, const FoundStream &f) {
-		const std::span<const std::byte> bytes =
-			file.subspan(static_cast<std::size_t>(f.offset), static_cast<std::size_t>(f.size));
-		return Key{bytes.size(), chunk_hash(0, bytes)};
-	};
-	std::map<Key, std::size_t> old_keys;
-	for (std::size_t i = 0; i < olds.size(); ++i) {
-		old_keys.emplace(key(old_data, olds[i]), i);
-	}
-	std::vector<char> kept(olds.size(), 0);
-	std::vector<std::size_t> candidates;
+	std::uint64_t packed_size = 0;
+	std::uint64_t saved = 0;
 	for (std::size_t i = 0; i < news.size(); ++i) {
-		const auto it = old_keys.find(key(new_data, news[i]));
-		if (it != old_keys.end()) {
-			kept[it->second] = 1;
-		} else {
-			candidates.push_back(i);
-		}
+		packed_size += packed.sizes[i];
+		saved += packed.sizes[i] - std::min(packed.sizes[i], plain.sizes[i]);
 	}
-	std::uint64_t candidate_bytes = 0;
-	for (const std::size_t i : candidates) {
-		candidate_bytes += news[i].size;
-	}
-	if (candidate_bytes == 0 || candidate_bytes < general_size / kLeastShare) {
+	if (saved <= std::max(packed_size / kStreamShare, likely_size(new_data, runs, workers) / kPatchShare)) {
 		return std::nullopt;
 	}
-	std::vector<std::optional<std::vector<std::byte>>> recipes(candidates.size());
-	const auto make = [&](std::size_t k, Workers *team) {
+	// The suffix search finds far more in plaintext than the fast one, and nothing in compressed bytes, so a stream is
+	// left as it is only when it looks twice as large inflated, or holds its bytes uncompressed. Its recipe is
+	// compressed too.
+	const auto pays = [&](std::size_t i, std::uint64_t recipe) {
+		return news[i].plain > news[i].size && (plain.sizes[i] + recipe) / 2 < packed.sizes[i];
+	};
+	std::vector<std::size_t> picked;
+	std::vector<std::uint64_t> picked_sizes;
+	for (std::size_t i = 0; i < news.size(); ++i) {
+		if (pays(i, 0)) {
+			picked.push_back(i);
+			picked_sizes.push_back(news[i].plain);
+		}
+	}
+	std::vector<std::optional<std::vector<std::byte>>> recipes(picked.size());
+	run_by_size(picked_sizes, workers, [&](std::size_t k, Workers *team) {
 		if (options.stop.stop_requested()) {
 			return;
 		}
-		const FoundStream &f = news[candidates[k]];
-		const std::optional<deflate::Stream> stream =
-			deflate::parse(new_data.subspan(static_cast<std::size_t>(f.offset)), kMaxPlain);
+		const FoundStream &f = news[picked[k]];
+		const std::span<const std::byte> bytes =
+			new_data.subspan(static_cast<std::size_t>(f.offset), static_cast<std::size_t>(f.size));
+		const std::optional<deflate::Stream> stream = deflate::parse(bytes, f.plain);
 		if (!stream) {
 			return;
 		}
 		std::optional<std::vector<std::byte>> recipe = deflate::best_recipe(*stream, team);
-		if (!recipe) {
+		if (!recipe || !pays(picked[k], recipe->size())) {
 			return;
 		}
 		// Long streams at slow levels have independently verifiable checkpoints.
@@ -1308,27 +1527,10 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 			}
 		}
 		const auto rebuilt = job.join();
-		const std::span<const std::byte> bytes =
-			new_data.subspan(static_cast<std::size_t>(f.offset), static_cast<std::size_t>(f.size));
 		if (rebuilt && std::ranges::equal(*rebuilt, bytes)) {
 			recipes[k] = std::move(recipe);
 		}
-	};
-	// A stream that would keep one thread busy after the others run out of streams gets all of them to itself.
-	std::uint64_t candidate_plain = 0;
-	for (const std::size_t i : candidates) {
-		candidate_plain += news[i].plain;
-	}
-	std::vector<std::size_t> alone;
-	std::vector<std::size_t> together;
-	for (std::size_t k = 0; k < candidates.size(); ++k) {
-		const bool is_long = news[candidates[k]].plain > candidate_plain / workers.count();
-		(is_long ? alone : together).push_back(k);
-	}
-	workers.run(together.size(), [&](std::size_t i) { make(together[i], nullptr); });
-	for (const std::size_t k : alone) {
-		make(k, &workers);
-	}
+	});
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
@@ -1336,42 +1538,69 @@ std::optional<std::expected<std::vector<std::byte>, Error>> transformed_patch(st
 	plan.window_log = static_cast<std::uint64_t>(options.window_log);
 	std::vector<std::byte> recipe_bytes;
 	std::vector<OldStream> rebuilt;
-	for (std::size_t k = 0; k < candidates.size(); ++k) {
+	std::vector<std::size_t> rebuilt_plains;
+	// Compressed bytes that the streams of new that stay as they are copy from each stream of old, less those that the
+	// inflated ones do, taken at the size they deflate to.
+	std::vector<double> wanted(olds.size(), 0);
+	const auto want = [&](const PieceCosts &costs, const Pieces &from, const Pieces &to, std::size_t i,
+			      bool inflate) {
+		for (auto it = std::ranges::upper_bound(costs.copies, to.begin(i), {},
+							[](const Copy &copy) { return copy.new_pos + copy.length; });
+		     it != costs.copies.end() && it->new_pos < to.ends[i]; ++it) {
+			const std::uint64_t end = it->old_pos + it->length;
+			for (std::size_t old = from.at(it->old_pos); old < olds.size() && from.begin(old) < end;
+			     ++old) {
+				const auto length =
+					static_cast<double>(std::min<std::uint64_t>(end, from.ends[old]) -
+							    std::max<std::uint64_t>(it->old_pos, from.begin(old)));
+				wanted[old] += inflate ? -length * static_cast<double>(olds[old].size) /
+								 static_cast<double>(olds[old].plain)
+						       : length;
+			}
+		}
+	};
+	std::vector<char> inflates(news.size(), 0);
+	for (std::size_t k = 0; k < picked.size(); ++k) {
 		const std::optional<std::vector<std::byte>> &recipe = recipes[k];
 		if (!recipe) {
 			continue;
 		}
-		const FoundStream &f = news[candidates[k]];
+		const std::size_t i = picked[k];
+		const FoundStream &f = news[i];
 		plan.news.push_back(
 			{.offset = f.offset, .compressed = f.size, .plain = f.plain, .recipe = recipe->size()});
 		rebuilt.push_back({.offset = f.offset, .compressed = f.size, .plain = f.plain});
+		rebuilt_plains.push_back(i);
 		recipe_bytes.insert(recipe_bytes.end(), recipe->begin(), recipe->end());
+		inflates[i] = 1;
 	}
 	if (plan.news.empty()) {
 		return std::nullopt;
 	}
+	for (std::size_t i = 0; i < news.size(); ++i) {
+		if (inflates[i] != 0) {
+			want(plain, old_plains, new_plains, i, true);
+		} else {
+			want(packed, old_packed, new_packed, i, false);
+		}
+	}
+	std::vector<std::size_t> copied_plains;
 	for (std::size_t i = 0; i < olds.size(); ++i) {
-		if (kept[i] == 0) {
+		if (wanted[i] < 0) {
 			plan.olds.push_back(
 				{.offset = olds[i].offset, .compressed = olds[i].size, .plain = olds[i].plain});
+			copied_plains.push_back(i);
 		}
 	}
-	const std::optional<std::vector<std::byte>> new_plain =
-		inflated(new_data, std::move(rebuilt), workers, options.stop);
-	const std::optional<std::vector<std::byte>> old_plain = inflated(old_data, plan.olds, workers, options.stop);
-	if (!new_plain || !old_plain) {
-		if (options.stop.stop_requested()) {
-			return std::unexpected(cancelled());
-		}
-		return std::nullopt;
-	}
+	const std::vector<std::byte> new_plain = with_plains(new_data, rebuilt, new_plains, rebuilt_plains, workers);
+	const std::vector<std::byte> old_plain = with_plains(old_data, plan.olds, old_plains, copied_plains, workers);
 
 	DiffOptions inner_options = options;
 	inner_options.transform_streams = false;
 	DiffLayout inner_layout;
 	inner_layout.joined = joined;
 	std::expected<std::vector<std::byte>, Error> inner =
-		best_patch(*old_plain, *new_plain, inner_options, inner_layout);
+		best_patch(old_plain, new_plain, inner_options, inner_layout);
 	if (!inner) {
 		return inner;
 	}
@@ -1431,30 +1660,22 @@ std::expected<std::vector<std::byte>, Error> diff(std::span<const std::byte> old
 		if (chosen.profile == Profile::kFast && !layout.bounded) {
 			return fast_patch(old_data, new_data, chosen, layout);
 		}
-		std::expected<std::vector<std::byte>, Error> plain = best_patch(old_data, new_data, chosen, layout);
-		// As for executables, a general patch under a thousandth of new leaves too little to gain.
-		constexpr std::uint64_t kSkipBelow = 1000;
-		if (!plain || !chosen.transform_streams || layout.bounded ||
-		    plain->size() * kSkipBelow < new_data.size()) {
-			return plain;
-		}
-		std::optional<std::expected<std::vector<std::byte>, Error>> transformed =
-			transformed_patch(old_data, new_data, chosen, layout.joined, plain->size());
-		if (!transformed || !*transformed) {
-			if (transformed && transformed->error().code == ErrorCode::kCancelled) {
+		if (chosen.transform_streams && !layout.bounded) {
+			std::optional<std::expected<std::vector<std::byte>, Error>> transformed =
+				transformed_patch(old_data, new_data, chosen, layout.joined);
+			if (transformed && *transformed) {
+				if (std::expected<void, Error> checked = check_patch(old_data, new_data, **transformed,
+										     chosen, layout,
+										     thread_count(chosen.threads));
+				    !checked) {
+					return std::unexpected(std::move(checked.error()));
+				}
+			}
+			if (transformed && (*transformed || transformed->error().code == ErrorCode::kCancelled)) {
 				return std::move(*transformed);
 			}
-			return plain;
 		}
-		if ((*transformed)->size() >= plain->size()) {
-			return plain;
-		}
-		if (std::expected<void, Error> checked = check_patch(old_data, new_data, **transformed, chosen, layout,
-								     thread_count(chosen.threads));
-		    !checked) {
-			return std::unexpected(std::move(checked.error()));
-		}
-		return std::move(*transformed);
+		return best_patch(old_data, new_data, chosen, layout);
 	} catch (...) {
 		return std::unexpected(caught_error());
 	}

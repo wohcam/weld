@@ -94,8 +94,8 @@ again.
   file's streams inflated and writes the new file as it rebuilds its streams, holding up to 256 MiB of them unless one
   is larger and 64 MiB of the bytes between them, rather than holding both files.
   Executables inside the streams get their own executable-aware coding.
-- `diff` tries this patch when the changed streams' bytes add up to at least a 64th of the general patch, and keeps it
-  only when it is smaller. `DiffOptions::transform_streams` and `weld diff --no-streams` turn it off, and
+- `diff` compares the changed streams on their own first and makes this patch only when it would be smaller.
+  `DiffOptions::transform_streams` and `weld diff --no-streams` turn it off, and
   `PatchInfo::compressed_streams` and `weld info` report the streams apply rebuilds.
 
 ### Folders

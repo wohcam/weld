@@ -25,6 +25,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -216,29 +217,51 @@ TEST(Transform, GzipMembersAreRebuiltToo)
 	EXPECT_EQ(*rebuilt, new_data);
 }
 
-// A gzip member after random bytes, whose general patch is those bytes, with a byte of the member's text changed.
-Pair noise_then_gzip(std::size_t noise)
+// Each new member differs from the old one in all of its compressed bytes after the first few. The first holds the same
+// text but for a byte, and the second holds other bytes altogether, which take as many bytes inflated.
+TEST(Transform, OnlyStreamsThatSaveBytesAreCodedInflated)
 {
 	const Bytes data = text(20'000, 6);
 	Bytes edited = data;
 	edited[10'000] = std::byte{'#'};
-	Pair pair{weld_test::random_bytes(noise, 7), weld_test::random_bytes(noise, 8)};
-	const Bytes old_member = gzip_of(data, 9);
-	const Bytes new_member = gzip_of(edited, 9);
-	pair.old_data.insert(pair.old_data.end(), old_member.begin(), old_member.end());
-	pair.new_data.insert(pair.new_data.end(), new_member.begin(), new_member.end());
-	return pair;
+	const std::array old_members{gzip_of(data, 9), gzip_of(weld_test::random_bytes(20'000, 7), 9)};
+	const std::array new_members{gzip_of(edited, 9), gzip_of(weld_test::random_bytes(20'000, 8), 9)};
+	for (const auto &[first, last, streams] :
+	     {std::tuple<std::size_t, std::size_t, std::uint64_t>{0, 1, 1}, {0, 2, 1}, {1, 2, 0}}) {
+		Bytes old_data = weld_test::random_bytes(100'000, 9);
+		Bytes new_data = weld_test::random_bytes(100'000, 10);
+		for (std::size_t i = first; i < last; ++i) {
+			old_data.insert(old_data.end(), old_members[i].begin(), old_members[i].end());
+			new_data.insert(new_data.end(), new_members[i].begin(), new_members[i].end());
+		}
+		const std::expected<Bytes, weld::Error> patch = weld::diff(old_data, new_data, {});
+		ASSERT_TRUE(patch.has_value()) << first << last;
+		EXPECT_EQ(weld::inspect(*patch)->compressed_streams, streams) << first << last;
+		EXPECT_EQ(weld::apply(old_data, *patch), new_data) << first << last;
+	}
 }
 
-TEST(Transform, NotTriedWhenTheChangedStreamsAreUnderA64thOfTheGeneralPatch)
+// Old holds the member that new repeats, at another place and with another copy of it changed.
+TEST(Transform, AStreamThatOldHoldsAnywhereStaysAsItIs)
 {
-	for (const auto &[noise, streams] : {std::pair<std::size_t, std::uint64_t>{20'000, 1}, {2'000'000, 0}}) {
-		const Pair pair = noise_then_gzip(noise);
-		const std::expected<Bytes, weld::Error> patch = weld::diff(pair.old_data, pair.new_data, {});
-		ASSERT_TRUE(patch.has_value()) << noise;
-		EXPECT_EQ(weld::inspect(*patch)->compressed_streams, streams) << noise;
-		EXPECT_EQ(weld::apply(pair.old_data, *patch), pair.new_data) << noise;
+	const Bytes data = text(30'000, 6);
+	Bytes edited = data;
+	edited[10'000] = std::byte{'#'};
+	const Bytes same = gzip_of(data, 9);
+	const Bytes changed = gzip_of(edited, 9);
+	const Bytes other = gzip_of(text(500, 7), 9);
+	Bytes old_data = weld_test::random_bytes(10'000, 11);
+	Bytes new_data = weld_test::random_bytes(20'000, 12);
+	for (const Bytes &member : {other, same}) {
+		old_data.insert(old_data.end(), member.begin(), member.end());
 	}
+	for (const Bytes &member : {same, changed, other}) {
+		new_data.insert(new_data.end(), member.begin(), member.end());
+	}
+	const std::expected<Bytes, weld::Error> patch = weld::diff(old_data, new_data, {});
+	ASSERT_TRUE(patch.has_value());
+	EXPECT_LE(weld::inspect(*patch)->compressed_streams, 1U);
+	EXPECT_EQ(weld::apply(old_data, *patch), new_data);
 }
 
 TEST(Transform, FoundStreamsStateTheirBytesAndWhatTheyInflateTo)
@@ -260,6 +283,36 @@ TEST(Transform, FoundStreamsStateTheirBytesAndWhatTheyInflateTo)
 		EXPECT_EQ(stream->size, found[i].size) << i;
 		EXPECT_EQ(stream->plain, i == 0 ? notes : same) << i;
 	}
+}
+
+// Skipping a stretch leaves out the streams whole inside it but the last, and never the one that goes on after it, even
+// when bytes of that one inside the stretch look like the start of another.
+TEST(Transform, StreamsInsideSkippedStretchesAreLeftOut)
+{
+	Bytes stored = weld_test::random_bytes(3000, 13);
+	const Bytes header = gzip_of({}, 6);
+	std::ranges::copy(std::span(header).first(18), stored.begin() + 500);
+	Bytes archive;
+	std::vector<std::uint64_t> ends;
+	for (const Bytes &member : {gzip_of(text(2000, 1), 6), gzip_of(text(2000, 2), 6), gzip_of(stored, 6)}) {
+		archive.insert(archive.end(), member.begin(), member.end());
+		ends.push_back(archive.size());
+	}
+	const std::vector<std::uint64_t> starts = weld::detail::stream_starts(archive);
+	ASSERT_EQ(starts.size(), 4U);
+	const auto found = [&](std::uint64_t begin, std::uint64_t end) {
+		std::vector<std::uint64_t> offsets;
+		for (const weld::detail::FoundStream &s : weld::detail::find_streams(
+			     archive, starts, {{.begin = begin, .end = end}}, 1U << 20U, nullptr, {})) {
+			offsets.push_back(s.offset);
+		}
+		return offsets;
+	};
+	const std::vector<std::uint64_t> all = found(0, 0);
+	ASSERT_EQ(all.size(), 3U);
+	EXPECT_EQ(found(0, ends[2] - 100), std::vector<std::uint64_t>{all[2]});
+	EXPECT_EQ(found(0, ends[1]), (std::vector<std::uint64_t>{all[1], all[2]}));
+	EXPECT_EQ(found(all[0] + 1, ends[1]), all);
 }
 
 TEST(Transform, HeadersAreFoundAtEveryOffsetAndAcrossScanPieces)
