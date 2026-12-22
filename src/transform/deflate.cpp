@@ -375,6 +375,8 @@ struct Recording {
 	std::size_t block = 0;
 	// The token before which to stop.
 	std::size_t end = ~std::size_t{0};
+	// The most departures of tokens to record. One more fails.
+	std::uint64_t most = kUnlimited;
 	bool limited = false;
 
 	bool begin(Override &change, std::uint64_t /*number*/) const
@@ -410,6 +412,9 @@ struct Recording {
 		}
 		const auto actual = stream.tokens[token++];
 		if (actual != proposal) {
+			if (result.tokens.size() == most) {
+				return std::nullopt;
+			}
 			result.tokens.push_back({number, actual});
 		}
 		return actual;
@@ -873,9 +878,10 @@ Attempt finished(Recipe &recipe)
 	return {.bytes = recipe::encode(recipe), .fixes = recipe.tokens.size()};
 }
 
-Attempt record(const Stream &stream, Bytes window, int level, std::uint64_t limit = kUnlimited)
+Attempt record(const Stream &stream, Bytes window, int level, std::uint64_t limit = kUnlimited,
+	       std::uint64_t most = kUnlimited)
 {
-	Recording operation{stream, limit, {}};
+	Recording operation{.stream = stream, .limit = limit, .result = {}, .most = most};
 	operation.result.level = level;
 	operation.result.tail = stream.tail;
 	coding::BitSink output;
@@ -1024,7 +1030,8 @@ Result best_recipe(const Stream &stream, Workers *workers)
 	std::size_t tested = 0;
 	while (tested < kOrder.size()) {
 		const auto i = tested++;
-		auto trial = record(stream, window, kOrder[i], whole ? kUnlimited : kBuffer);
+		auto trial = record(stream, window, kOrder[i], whole ? kUnlimited : kBuffer,
+				    i == 0 ? kUnlimited : scores[best]);
 		scores[i] = trial.fixes;
 		if (i == 0 || scores[i] < scores[best]) {
 			best = i;
@@ -1045,7 +1052,7 @@ Result best_recipe(const Stream &stream, Workers *workers)
 	// Levels may agree on the probe but diverge later. Only ties compete on complete recipe size.
 	for (std::size_t i = 0; i < kOrder.size(); ++i) {
 		if (i >= tested) {
-			scores[i] = record(stream, window, kOrder[i], kBuffer).fixes;
+			scores[i] = record(stream, window, kOrder[i], kBuffer, scores[best]).fixes;
 		}
 		if (i == best || scores[i] != scores[best]) {
 			continue;
