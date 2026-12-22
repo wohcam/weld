@@ -1,3 +1,7 @@
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 #include "match/suffix_array.hpp"
 
 #include "core/parallel.hpp"
@@ -13,6 +17,8 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
+#include <numeric>
 #include <span>
 #include <utility>
 #include <vector>
@@ -288,10 +294,8 @@ template<bool Partial, class Symbol, class Index> void prefetch_before(const Sym
 {
 	const auto position = static_cast<std::uintptr_t>(Partial ? Entry<Index>::position(entry) : entry);
 	const auto address = reinterpret_cast<std::uintptr_t>(text) + (position * sizeof(Symbol));
-	// NOLINTBEGIN(performance-no-int-to-ptr): pointer arithmetic must not leave the text.
 	prefetch(reinterpret_cast<const void *>(address - sizeof(Symbol)));
 	prefetch(reinterpret_cast<const void *>(address - (2 * sizeof(Symbol))));
-	// NOLINTEND(performance-no-int-to-ptr)
 }
 
 template<bool Forward, bool Partial, class Index> struct Distribution {
@@ -1078,129 +1082,337 @@ void sort_reduced(std::span<const Index> text, std::span<Index> workspace, std::
 	buckets.finish(text, order, count);
 }
 
-// Splits each group of equal LMS substrings by the next kPrefix bytes of its suffixes. Suffixes that still tie keep
-// one name, and the recursion orders them by the names that follow, as it does for equal substrings: equal LMS
-// substrings have equal lengths. The finer names leave the recursion less to do. Returns false, with order unchanged,
-// when the groups are too repetitive to repay the comparisons.
-template<class Index>
-bool refine(std::span<const std::byte> text, std::span<Index> order, std::size_t count, std::span<Index> local,
-	    Scans<Index> &scans)
+// Names every sorted LMS substring by one more than the index of its group's first member, in the slot of half its
+// position. A mark says that the group has no other member.
+template<class Index> void name_ranks(std::span<const Index> sorted, std::span<Index> names, Scans<Index> &scans)
 {
-	if (scans.size() < 3 || count < kParallelSize) {
-		return false;
+	using Slot = Entry<Index>;
+	scans.run([&](unsigned id) {
+		const auto range = partition(sorted.size(), id, scans.size());
+		const Index *const entries = sorted.data();
+		Index *const to = names.data();
+		std::size_t start = range.begin;
+		while (start != 0 && Slot::marked(entries[start - 1]) == 0) {
+			--start;
+		}
+		auto name = static_cast<Index>(start + 1);
+		bool first = start == range.begin;
+		for (std::size_t i = range.begin; i < range.end; ++i) {
+			if (i + kLookAhead < range.end) {
+				prefetch_write(&to[Slot::position(entries[i + kLookAhead]) / 2]);
+			}
+			const bool last = Slot::marked(entries[i]) != 0;
+			to[Slot::position(entries[i]) / 2] = Slot::make(name, first && last);
+			name = last ? static_cast<Index>(i + 2) : name;
+			first = last;
+		}
+	});
+}
+
+template<class Index> struct Tie {
+	std::uint64_t key = 0;
+	Index position = 0;
+	Index next = 0;
+};
+
+#if defined(__x86_64__) || defined(_M_X64)
+// A bit for each of eight slots, set where it holds a name.
+unsigned filled_slots(const std::uint32_t *slots) noexcept
+{
+	const auto empty = [](const std::uint32_t *from) {
+		const __m128i values = _mm_loadu_si128(reinterpret_cast<const __m128i *>(from));
+		return static_cast<unsigned>(
+			_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(values, _mm_setzero_si128()))));
+	};
+	return (empty(slots) | (empty(slots + 4) << 4U)) ^ 0xffU;
+}
+#endif
+
+// The first slot from at on that holds a name, or the number of slots. Long runs of one byte leave long gaps.
+template<class Index> std::size_t next_name(std::span<const Index> names, std::size_t at) noexcept
+{
+#if defined(__x86_64__) || defined(_M_X64)
+	if constexpr (sizeof(Index) == 4) {
+		for (; at + 8 <= names.size(); at += 8) {
+			if (const unsigned filled = filled_slots(&names[at]); filled != 0) {
+				return at + static_cast<std::size_t>(std::countr_zero(filled));
+			}
+		}
 	}
+#endif
+	while (at < names.size() && names[at] == 0) {
+		++at;
+	}
+	return at;
+}
+
+// Reads the names from tie.next on into a key that orders as they do: two names, or one of 64 bits. An absent name
+// counts as zero.
+template<class Index> void read_names(std::span<const Index> names, Tie<Index> &tie) noexcept
+{
+	const auto name = [&](std::size_t at) -> std::uint64_t {
+		return at < names.size() ? Entry<Index>::position(names[at]) : 0;
+	};
+	std::size_t at = tie.next;
+	if constexpr (sizeof(Index) == 4) {
+#if defined(__x86_64__) || defined(_M_X64)
+		if (at + 8 <= names.size()) {
+			const unsigned filled = filled_slots(&names[at]);
+			if (const unsigned rest = filled & (filled - 1); rest != 0) {
+				const auto second = at + static_cast<std::size_t>(std::countr_zero(rest));
+				tie.key = (name(at + static_cast<std::size_t>(std::countr_zero(filled))) << 32U) |
+					  name(second);
+				tie.next = static_cast<Index>(second + 1);
+				return;
+			}
+		}
+#endif
+		const std::size_t first = next_name(names, at);
+		at = next_name(names, std::min(first + 1, names.size()));
+		tie.key = (name(first) << 32U) | name(at);
+	} else {
+		at = next_name(names, at);
+		tie.key = name(at);
+	}
+	tie.next = static_cast<Index>(std::min(at + 1, names.size()));
+}
+
+// Sorts ties, whose keys are set, by their keys and then by up to rounds more keys of the names that follow. Writes
+// their positions to sorted, with a mark at the end of each group that is still tied.
+template<class Index>
+void sort_ties(std::span<const Index> names, std::span<Tie<Index>> ties, std::span<Index> sorted, int rounds)
+{
+	std::ranges::sort(ties, {}, &Tie<Index>::key);
+	for (std::size_t i = 0; i < ties.size();) {
+		std::size_t end = i + 1;
+		while (end < ties.size() && ties[end].key == ties[i].key) {
+			++end;
+		}
+		const auto group = ties.subspan(i, end - i);
+		// A large group that no key splits is a long repeat, which the recursion orders faster.
+		constexpr std::size_t kRepeat = 4096;
+		if (group.size() > 1 && rounds != 0 && (group.size() < ties.size() || group.size() < kRepeat)) {
+			constexpr std::size_t kAhead = 24;
+			for (std::size_t k = 0; k < group.size(); ++k) {
+				if (k + kAhead < group.size()) {
+					prefetch(&names[group[k + kAhead].next - 1]);
+				}
+				read_names(names, group[k]);
+			}
+			sort_ties(names, group, sorted.subspan(i, group.size()), rounds - 1);
+		} else {
+			std::ranges::transform(group, sorted.begin() + static_cast<std::ptrdiff_t>(i),
+					       &Tie<Index>::position);
+			sorted[end - 1] |= Entry<Index>::kMark;
+		}
+		i = end;
+	}
+}
+
+// Splits each group of equal LMS substrings by the names of the substrings that follow its members in the text, which
+// is the order the recursion would give them.
+template<class Index> void split_groups(std::span<const Index> names, std::span<Index> sorted, Scans<Index> &scans)
+{
 	using Slot = Entry<Index>;
 	constexpr std::size_t kPiece = 4096;
-	constexpr std::size_t kPrefix = 96;
-	// Ordinary inputs take about 7 to 12 comparisons per LMS suffix.
-	constexpr std::uint64_t kComparisons = 24;
-	const auto sorted = order.first(count);
-	const auto output = order.subspan(count, count);
-	const auto tied = [&](Index a, Index b) {
-		return text.size() - std::max(a, b) >= kPrefix && std::memcmp(&text[a], &text[b], kPrefix) == 0;
-	};
-	const auto less = [&](Index a, Index b) {
-		const auto left = text.size() - std::max(a, b);
-		const auto n = std::min(left, kPrefix);
-		if (n >= 8) {
-			std::uint64_t u = 0;
-			std::uint64_t v = 0;
-			std::memcpy(&u, &text[a], 8);
-			std::memcpy(&v, &text[b], 8);
-			if (u != v) {
-				if constexpr (std::endian::native == std::endian::little) {
-					return std::byteswap(u) < std::byteswap(v);
-				} else {
-					return u < v;
-				}
-			}
-		}
-		if (const int sign = std::memcmp(&text[a], &text[b], n); sign != 0) {
-			return sign < 0;
-		}
-		// A suffix that ends within the prefix is a prefix of the other and sorts first.
-		return left < kPrefix && a > b;
-	};
-	// In repetitive text most groups still tie after the prefix, and refining costs more than it saves.
-	std::size_t sampled = 0;
-	std::size_t tied_samples = 0;
-	for (std::size_t k = 0; k + 1 < count; k += 997) {
-		if (Slot::marked(sorted[k]) == 0) {
-			++sampled;
-			tied_samples += static_cast<std::size_t>(
-				tied(Slot::position(sorted[k]), Slot::position(sorted[k + 1])));
-		}
-	}
-	if (4 * tied_samples > sampled) {
-		return false;
-	}
-	std::atomic<std::size_t> next{0};
-	std::atomic<std::size_t> ties{0};
-	std::atomic<std::uint64_t> spent{0};
-	std::atomic<bool> abandoned{false};
-	scans.run([&](unsigned) {
-		std::size_t unresolved = 0;
-		for (;;) {
-			auto i = next.fetch_add(kPiece, std::memory_order_relaxed);
-			if (i >= count || abandoned.load(std::memory_order_relaxed)) {
-				break;
-			}
-			const auto end = std::min(count, i + kPiece);
-			// A group belongs to the lane that claimed its first position.
-			while (i < end && i != 0 && Slot::marked(sorted[i - 1]) == 0) {
+	constexpr int kRounds = 15;
+	// A group belongs to the piece it starts in. Find the starts before any lane adds marks.
+	const std::size_t pieces = (sorted.size() + kPiece - 1) / kPiece;
+	std::vector<std::size_t> starts(pieces + 1, sorted.size());
+	scans.run([&](unsigned id) {
+		const auto range = partition(pieces, id, scans.size());
+		for (std::size_t piece = range.begin; piece < range.end; ++piece) {
+			const std::size_t end = std::min(sorted.size(), (piece + 1) * kPiece);
+			std::size_t i = piece * kPiece;
+			while (i != 0 && i < end && Slot::marked(sorted[i - 1]) == 0) {
 				++i;
 			}
-			while (i < end) {
-				auto j = i;
-				do {
-					output[j] = Slot::position(sorted[j]);
-					++j;
-				} while (j < count && Slot::marked(sorted[j - 1]) == 0);
-				const auto group = std::span(output).subspan(i, j - i);
-				i = j;
-				if (group.size() < 2) {
-					continue;
+			starts[piece] = i < end ? i : sorted.size();
+		}
+	});
+	for (std::size_t piece = pieces; piece-- > 0;) {
+		starts[piece] = std::min(starts[piece], starts[piece + 1]);
+	}
+	std::atomic<std::size_t> next{0};
+	scans.run([&](unsigned) {
+		std::vector<Tie<Index>> ties;
+		// An exception must not leave a lane. The recursion orders the groups that stay whole.
+		const auto make_room = [&](std::size_t size) noexcept {
+			try {
+				ties.resize(std::max(ties.size(), size));
+				return true;
+			} catch (const std::bad_alloc &) {
+				return false;
+			}
+		};
+		for (;;) {
+			const auto piece = next.fetch_add(1, std::memory_order_relaxed);
+			if (piece >= pieces) {
+				return;
+			}
+			const std::size_t end = starts[piece + 1];
+			for (std::size_t i = starts[piece]; i < end;) {
+				std::size_t size = 1;
+				while (Slot::marked(sorted[i + size - 1]) == 0) {
+					++size;
 				}
-				if (spent.fetch_add(group.size(), std::memory_order_relaxed) > kComparisons * count) {
-					abandoned.store(true, std::memory_order_relaxed);
-					break;
-				}
-				if (std::ranges::all_of(group.subspan(1),
-							[&](Index b) { return tied(group.front(), b); })) {
-					// A mark here means the suffix ties the next one.
-					for (auto &pos : group.first(group.size() - 1)) {
-						pos |= Slot::kMark;
+				const auto group = sorted.subspan(i, size);
+				const bool split = size > 1 && size <= kMaxTies && make_room(size);
+				for (std::size_t k = 0; k < size; ++k) {
+					if (const std::size_t ahead = i + k + (kLookAhead / 2); ahead < end) {
+						// The first few keys usually fit in two cache lines.
+						const Index *const line = &names[Slot::position(sorted[ahead]) / 2];
+						prefetch(line);
+						prefetch(line + (64 / sizeof(Index)));
 					}
-					unresolved += group.size() - 1;
-					continue;
-				}
-				spent.fetch_add(group.size() * static_cast<std::size_t>(std::bit_width(group.size())),
-						std::memory_order_relaxed);
-				std::sort(group.begin(), group.end(), less);
-				for (std::size_t k = 0; k + 1 < group.size(); ++k) {
-					if (!less(group[k], group[k + 1])) {
-						group[k] |= Slot::kMark;
-						++unresolved;
+					if (split) {
+						ties[k].position = Slot::position(group[k]);
+						ties[k].next = (ties[k].position / 2) + 1;
+						read_names(names, ties[k]);
 					}
+				}
+				if (split) {
+					sort_ties<Index>(names, std::span(ties).first(size), group, kRounds);
+				}
+				i += size;
+			}
+		}
+	});
+}
+
+// Whether splitting groups by the names that follow is faster than leaving them all to the recursion, which mostly
+// runs on one thread. It is less work the more substrings are unique. The marks say how many are.
+template<class Index> bool worth_splitting(std::span<const Index> sorted, unsigned lanes) noexcept
+{
+	if (lanes < 3 || sorted.size() < kParallelSize) {
+		return false;
+	}
+	std::size_t groups = 0;
+	std::size_t sampled = 0;
+	for (std::size_t i = 0; i < sorted.size(); i += 997) {
+		groups += static_cast<std::size_t>(Entry<Index>::marked(sorted[i]));
+		++sampled;
+	}
+	return lanes >= 6 || 5 * groups > sampled;
+}
+
+// Orders the LMS suffixes by splitting groups and leaving to the recursion those still tied. A unique name fixes its
+// rank, so the recursion keeps it only as a terminator after a repeated name. Returns false, with sorted in groups
+// that are still right, if the names left over do not fit beside the sparse names.
+template<class Index>
+bool reduce_groups(std::span<const std::byte> text, std::span<Index> workspace, std::size_t count,
+		   std::span<Index> local, Scans<Index> &scans)
+{
+	using Slot = Entry<Index>;
+	const auto sorted = workspace.first(count);
+	const auto names = workspace.subspan(count, text.size() / 2);
+	const unsigned lanes = scans.size();
+	scans.run([&](unsigned id) {
+		const auto part = partition(names.size(), id, lanes);
+		std::fill(names.begin() + static_cast<std::ptrdiff_t>(part.begin),
+			  names.begin() + static_cast<std::ptrdiff_t>(part.end), Index{0});
+	});
+	name_ranks<Index>(sorted, names, scans);
+	split_groups<Index>(names, sorted, scans);
+	name_ranks<Index>(sorted, names, scans);
+
+	const auto visit_kept = [&](unsigned id, const auto &visit) {
+		const auto part = partition(names.size(), id, lanes);
+		std::size_t before = part.begin;
+		while (before != 0 && names[before - 1] == 0) {
+			--before;
+		}
+		bool unique = before == 0 || Slot::marked(names[before - 1]) != 0;
+		for (std::size_t i = part.begin; i < part.end; ++i) {
+			if (const Index name = names[i]; name != 0) {
+				const bool follows_unique = std::exchange(unique, Slot::marked(name) != 0);
+				if (!unique || !follows_unique) {
+					visit(i, static_cast<std::size_t>(Slot::position(name)));
 				}
 			}
 		}
-		ties.fetch_add(unresolved, std::memory_order_relaxed);
+	};
+	// A bit per name that is kept, and how many kept names come before each word of them.
+	constexpr std::size_t kBits = 64;
+	std::vector<std::uint64_t> used((count / kBits) + 1);
+	std::vector<Index> below(used.size() + 1);
+	std::array<std::size_t, kMaxWorkers + 1> kept{};
+	scans.run([&](unsigned id) {
+		std::size_t total = 0;
+		visit_kept(id, [&](std::size_t, std::size_t name) {
+			++total;
+			std::atomic_ref<std::uint64_t> word(used[name / kBits]);
+			const std::uint64_t bit = std::uint64_t{1} << (name % kBits);
+			if ((word.load(std::memory_order_relaxed) & bit) == 0) {
+				word.fetch_or(bit, std::memory_order_relaxed);
+			}
+		});
+		kept[id + 1] = total;
 	});
-	if (abandoned.load()) {
+	std::partial_sum(kept.begin(), kept.end(), kept.begin());
+	const std::size_t remaining = kept[lanes];
+	if (2 * remaining > workspace.size() - count - names.size()) {
 		return false;
 	}
-	if (ties.load() == 0) {
-		std::ranges::copy(output, sorted.begin());
-		return true;
+	if (remaining != 0) {
+		for (std::size_t word = 0; word < used.size(); ++word) {
+			below[word + 1] = below[word] + static_cast<Index>(std::popcount(used[word]));
+		}
+		const auto dense = workspace.last(remaining);
+		const auto positions = workspace.subspan(workspace.size() - (2 * remaining), remaining);
+		scans.run([&](unsigned id) {
+			std::size_t written = kept[id];
+			visit_kept(id, [&](std::size_t i, std::size_t name) {
+				// Only one member of a pair can be LMS. An odd LMS is preceded by a strict descent.
+				const std::size_t pos = 2 * i;
+				positions[written] =
+					static_cast<Index>(pos + static_cast<std::size_t>(text[pos] > text[pos + 1]));
+				const std::uint64_t lower = (std::uint64_t{1} << (name % kBits)) - 1;
+				dense[written] = below[name / kBits] +
+						 static_cast<Index>(std::popcount(used[name / kBits] & lower));
+				++written;
+			});
+		});
+		const auto child = workspace.subspan(count, workspace.size() - count - (2 * remaining));
+		sort_reduced<Index>(dense, child, below.back(), local);
+		// The recursion gives the kept suffixes in order. Those of a kept name fill the slots of its group.
+		std::array<std::size_t, kMaxWorkers + 1> ranks{};
+		scans.run([&](unsigned id) {
+			const auto words = partition(used.size(), id, lanes);
+			const auto visit_groups = [&](const auto &visit) {
+				for (std::size_t word = words.begin; word < words.end; ++word) {
+					for (std::uint64_t bits = used[word]; bits != 0; bits &= bits - 1) {
+						const auto name = (word * kBits) +
+								  static_cast<std::size_t>(std::countr_zero(bits));
+						std::size_t size = 1;
+						while (Slot::marked(sorted[name + size - 2]) == 0) {
+							++size;
+						}
+						visit(sorted.subspan(name - 1, size));
+					}
+				}
+			};
+			std::size_t total = 0;
+			visit_groups([&](std::span<Index> group) { total += group.size(); });
+			ranks[id + 1] = total;
+			scans.barrier();
+			auto rank = std::accumulate(ranks.begin(), ranks.begin() + id + 1, std::size_t{0});
+			visit_groups([&](std::span<Index> group) {
+				for (Index &position : group) {
+					if (rank + (kLookAhead / 4) < remaining) {
+						prefetch(&positions[child[rank + (kLookAhead / 4)]]);
+					}
+					position = positions[child[rank++]];
+				}
+			});
+		});
 	}
-	// The marks now end groups, as the reductions expect.
-	for (std::size_t i = 0; i < count; ++i) {
-		sorted[i] = output[i] ^ Slot::kMark;
-	}
-	if (!reduce_distinct(text, order, count, local)) {
-		reduce<Index>(text, order, count, local, &scans);
-	}
+	scans.run([&](unsigned id) {
+		const auto part = partition(count, id, lanes);
+		for (std::size_t i = part.begin; i < part.end; ++i) {
+			sorted[i] = Slot::position(sorted[i]);
+		}
+	});
 	return true;
 }
 
@@ -1218,7 +1430,8 @@ template<class Index> void build(std::span<const std::byte> text, std::span<Inde
 	if (buckets.count > 1) {
 		order_substrings<Index>(text, order, space, kAlphabet, buckets.first, &scans);
 		std::array<Index, 2000> local{};
-		if (!refine<Index>(text, order, buckets.count, local, scans)) {
+		if (!worth_splitting<Index>(order.first(buckets.count), scans.size()) ||
+		    !reduce_groups<Index>(text, order, buckets.count, local, scans)) {
 			reduce<Index>(text, order, buckets.count, local, &scans);
 		}
 	} else if (buckets.count == 1) {

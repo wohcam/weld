@@ -110,9 +110,10 @@ std::vector<Copy> search_copies(const Packed &packed, std::uint64_t held, Worker
 	const std::span<Index> sa(storage.get(), packed.old_view.size());
 	{
 		if (packed.old_view.size() >= kParallelIndex) {
-			// Pending writes, counts, group boundaries, and the aligned lane's bookkeeping.
+			// Pending writes, counts, group boundaries, ties, and the aligned lane's bookkeeping.
 			constexpr std::uint64_t kSaThreadMemory =
-				(((2 * kSuffixBatch) + (6 * std::uint64_t{256})) * sizeof(Index)) + 128;
+				(((2 * kSuffixBatch) + (6 * std::uint64_t{256})) * sizeof(Index)) +
+				(kMaxTies * (8 + (2 * sizeof(Index)))) + 128;
 			const unsigned sa_threads = threads_within(options.memory_budget,
 								   held + (sa.size() * sizeof(Index)), kSaThreadMemory,
 								   workers.count());

@@ -16,6 +16,8 @@ namespace weld::detail {
 
 // Each parallel lane queues at most this many bucket/suffix pairs between barriers.
 inline constexpr std::size_t kSuffixBatch = 49152;
+// Each parallel lane splits groups of at most this many equal substrings, with two indexes and 8 bytes for each member.
+inline constexpr std::size_t kMaxTies = std::size_t{1} << 18U;
 
 // sa.size() must equal text.size(), which must not exceed the largest signed value of Index's width.
 template<class Index> void build_suffix_array(std::span<const std::byte> text, std::span<Index> sa);

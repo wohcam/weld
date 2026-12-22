@@ -160,6 +160,8 @@ TYPED_TEST(SuffixArray, ThreadsBuildTheSameArray)
 	texts.push_back(periodic_with_mutations(250000, 3, 5));
 	texts.push_back(periodic_with_mutations(250000, 1000, 6));
 	texts.push_back(fibonacci_word(200000));
+	// Over a million equal LMS substrings.
+	texts.push_back(periodic_with_mutations(2200000, 2, 7));
 	// Copied blocks leave some suffixes tied past their LMS substrings. With alternating high and low bytes nearly
 	// every other suffix is LMS, which leaves the least room beside the names.
 	for (const bool alternating : {false, true}) {
