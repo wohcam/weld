@@ -437,28 +437,33 @@ struct Pairing {
 	// The table units of old's headers, which the applier counts before those of its fields.
 	std::uint64_t parse_units = 0;
 	std::vector<Reference> refs;
+	// What finding refs left, to predict from them again. Incomplete when it was not kept.
+	ReferenceState state;
 };
 
 // Predicts each pairing's old bytes with its map. Listed patches name each pairing's old bytes as an element; the
 // others read old as one executable, the only pairing's.
 std::expected<Predicted, Error> build_predicted(std::span<const Pairing> pairs,
 						std::span<const std::vector<Block>> maps,
-						std::span<const std::byte> old_data, bool listed, Workers &workers,
-						const ReferenceState *state = nullptr)
+						std::span<const std::byte> old_data, bool listed, Workers &workers)
 {
 	std::vector<OverlayField> overlay;
 	std::vector<std::byte> map_bytes;
 	std::vector<ExeElement> elements;
 	{
 		for (std::size_t e = 0; e < pairs.size(); ++e) {
+			// A listed executable whose map is empty would be predicted as it is.
+			if (listed && maps[e].empty()) {
+				continue;
+			}
 			const Pairing &pair = pairs[e];
 			const std::span<const std::byte> bytes = old_data.subspan(
 				static_cast<std::size_t>(pair.old_offset), static_cast<std::size_t>(pair.old_length));
 			ExeFile old_file(bytes);
 			TableBudget budget;
 			std::vector<OverlayField> part;
-			if (state != nullptr && state->complete) {
-				if (!predict(pair.old_image, old_file, maps[e], pair.refs, *state, budget, part,
+			if (pair.state.complete) {
+				if (!predict(pair.old_image, old_file, maps[e], pair.refs, pair.state, budget, part,
 					     workers)) {
 					return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 				}
@@ -638,7 +643,8 @@ std::vector<Pairing> pair_elements(std::span<const std::byte> old_data, std::spa
 				 .old_image = std::move(*old_image),
 				 .new_image = std::move(*new_image),
 				 .parse_units = budget.used(),
-				 .refs = {}});
+				 .refs = {},
+				 .state = ReferenceState()});
 	}
 	return pairs;
 }
@@ -741,9 +747,10 @@ void join(std::vector<std::pair<std::uint64_t, std::uint64_t>> &ranges)
 // The copies again with old as predicted, which differs from old only inside the pairs' executables. The search covers
 // just those of new and whatever else reads old's, in old's and wherever else the copies already read for them. The
 // rest of new keeps its copies.
-std::vector<Copy> search_pairs(std::span<const Pairing> pairs, std::span<const std::byte> old_prime,
-			       std::span<const std::byte> new_data, std::span<const Copy> copies, Workers &workers,
-			       const DiffOptions &options, std::uint64_t held, bool bounded)
+std::vector<Copy> search_pairs(std::span<const Pairing> pairs, std::span<const std::vector<Block>> maps,
+			       std::span<const std::byte> old_prime, std::span<const std::byte> new_data,
+			       std::span<const Copy> copies, Workers &workers, const DiffOptions &options,
+			       std::uint64_t held, bool bounded)
 {
 	const auto around = [](std::uint64_t begin, std::uint64_t end, std::uint64_t size) {
 		// Copies end where bytes differ, and a longer one may go on past that.
@@ -752,9 +759,12 @@ std::vector<Copy> search_pairs(std::span<const Pairing> pairs, std::span<const s
 	};
 	std::vector<std::pair<std::uint64_t, std::uint64_t>> new_ranges;
 	std::vector<std::pair<std::uint64_t, std::uint64_t>> old_ranges;
-	for (const Pairing &pair : pairs) {
-		new_ranges.emplace_back(pair.new_offset, pair.new_offset + pair.new_length);
-		old_ranges.emplace_back(pair.old_offset, pair.old_offset + pair.old_length);
+	for (std::size_t e = 0; e < pairs.size(); ++e) {
+		if (!maps[e].empty()) {
+			const Pairing &pair = pairs[e];
+			new_ranges.emplace_back(pair.new_offset, pair.new_offset + pair.new_length);
+			old_ranges.emplace_back(pair.old_offset, pair.old_offset + pair.old_length);
+		}
 	}
 	join(old_ranges);
 	for (const Copy &copy : copies) {
@@ -831,7 +841,8 @@ std::expected<std::vector<std::byte>, Error> executable_patch(std::span<const st
 						   .old_image = std::move(*image),
 						   .new_image = {},
 						   .parse_units = parse_budget.used(),
-						   .refs = {}}};
+						   .refs = {},
+						   .state = ReferenceState()}};
 	const std::array<std::vector<Block>, 1> maps{std::vector<Block>(map.begin(), map.end())};
 	std::expected<Predicted, Error> predicted = build_predicted(pairs, maps, old_data, false, workers);
 	if (!predicted) {
@@ -1092,25 +1103,25 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 				 .old_image = std::move(*old_image),
 				 .new_image = std::move(*new_image),
 				 .parse_units = old_parse_budget.used(),
-				 .refs = {}});
+				 .refs = {},
+				 .state = ReferenceState()});
 	}
-	ReferenceState state;
-	auto *reuse = same_format && options.memory_budget == 0 ? &state : nullptr;
+	const bool reuse = options.memory_budget == 0;
 	std::uint64_t refs_held = 0;
 	{
 		for (Pairing &pair : pairs) {
 			pair.refs = find_references(pair.old_image,
 						    old_data.subspan(static_cast<std::size_t>(pair.old_offset),
 								     static_cast<std::size_t>(pair.old_length)),
-						    &workers, reuse);
+						    &workers, reuse ? &pair.state : nullptr);
 			refs_held += pair.refs.capacity() * sizeof(Reference);
 		}
 	}
 	const auto release_refs = [&] {
 		for (Pairing &pair : pairs) {
 			release(pair.refs);
+			pair.state = ReferenceState();
 		}
-		release(state.taken);
 		refs_held = 0;
 	};
 	if (listed && !scouted) {
@@ -1167,41 +1178,18 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		if (!listed) {
 			release(copies);
 		}
-		if (candidate + 1 == candidates && reuse == nullptr) {
+		if (candidate + 1 == candidates && !reuse) {
 			release_refs();
 		}
 		if (candidate > 0 && maps == prev_maps) {
 			break;
 		}
 		prev_maps = maps;
-		// A listed executable whose map is empty would be predicted as it is.
-		std::vector<Pairing> kept_pairs;
-		std::vector<std::vector<Block>> kept_maps;
-		std::span<const Pairing> used_pairs = pairs;
-		std::span<const std::vector<Block>> used_maps = maps;
-		if (listed) {
-			for (std::size_t e = 0; e < pairs.size(); ++e) {
-				if (!maps[e].empty()) {
-					kept_pairs.push_back({.old_offset = pairs[e].old_offset,
-							      .old_length = pairs[e].old_length,
-							      .new_offset = pairs[e].new_offset,
-							      .new_length = pairs[e].new_length,
-							      .old_image = pairs[e].old_image,
-							      .new_image = {},
-							      .parse_units = pairs[e].parse_units,
-							      .refs = {}});
-					kept_maps.push_back(maps[e]);
-				}
-			}
-			if (kept_pairs.empty()) {
-				break;
-			}
-			used_pairs = kept_pairs;
-			used_maps = kept_maps;
+		if (listed && std::ranges::all_of(maps, &std::vector<Block>::empty)) {
+			break;
 		}
-		std::expected<Predicted, Error> predicted =
-			build_predicted(used_pairs, used_maps, old_data, listed, workers, reuse);
-		if (candidate + 1 == candidates && reuse != nullptr) {
+		std::expected<Predicted, Error> predicted = build_predicted(pairs, maps, old_data, listed, workers);
+		if (candidate + 1 == candidates && reuse) {
 			release_refs();
 		}
 		if (!predicted) {
@@ -1226,7 +1214,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		const std::uint64_t retained =
 			(best ? best->capacity() : 0) + refs_held + prepared_capacity(c0_prep) + pending_held;
 		copies = listed && (!scouted || candidate != 0)
-				 ? search_pairs(used_pairs, predicted->old_prime_span(), new_data, copies, workers,
+				 ? search_pairs(pairs, maps, predicted->old_prime_span(), new_data, copies, workers,
 						options, inputs_held + predicted->old_prime_size + retained,
 						layout.bounded)
 				 : find_copies(predicted->old_prime_span(), new_data, workers, options,

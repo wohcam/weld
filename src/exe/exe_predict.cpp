@@ -26,6 +26,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 #endif
 
@@ -314,7 +315,10 @@ std::vector<Copy> entry_copies(std::span<const Copy> copies, std::uint64_t chunk
 std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> new_file,
 			    std::span<const Reference> old_refs, std::span<const Copy> copies, Workers *workers)
 {
-	std::vector<Vote> votes;
+	std::vector<Vote> collected;
+	// Not cleared before the pieces' votes are copied there.
+	std::unique_ptr<Vote[]> joined;
+	std::span<const Vote> votes;
 	if (workers != nullptr && workers->count() > 1 && copies.size() >= 2 && !old_refs.empty()) {
 		std::uint64_t total_bytes = 0;
 		for (const Copy &c : copies) {
@@ -344,45 +348,72 @@ std::vector<Block> vote_map(const Image &new_image, std::span<const std::byte> n
 			for (std::size_t p = 0; p < pieces; ++p) {
 				offsets[p + 1] = offsets[p] + local[p].size();
 			}
-			votes.resize(offsets[pieces]);
+			joined = std::make_unique_for_overwrite<Vote[]>(offsets[pieces]);
+			const std::span<Vote> all(joined.get(), offsets[pieces]);
 			workers->run(pieces, [&](std::size_t p) {
-				if (!local[p].empty()) {
-					std::ranges::copy(local[p],
-							  votes.begin() + static_cast<std::ptrdiff_t>(offsets[p]));
-				}
+				std::ranges::copy(local[p], all.subspan(offsets[p]).begin());
 				std::vector<Vote>{}.swap(local[p]);
 			});
-			sort_on(workers, std::span(votes), [](const Vote &v) { return v; });
-		} else {
-			collect_votes(new_image, new_file, old_refs, copies, votes);
-			std::ranges::sort(votes);
+			sort_on(workers, all, [](const Vote &v) { return v; });
+			votes = all;
 		}
-	} else {
-		collect_votes(new_image, new_file, old_refs, copies, votes);
-		std::ranges::sort(votes);
+	}
+	if (joined == nullptr) {
+		collect_votes(new_image, new_file, old_refs, copies, collected);
+		std::ranges::sort(collected);
+		votes = collected;
 	}
 	struct Target {
 		std::uint64_t old_target;
 		std::uint64_t new_target;
 		std::size_t count;
 	};
-	std::vector<Target> targets;
-	for (std::size_t i = 0; i < votes.size();) {
-		const std::uint64_t old_target = votes[i].old_target;
-		std::uint64_t best = 0;
-		std::size_t best_count = 0;
-		while (i < votes.size() && votes[i].old_target == old_target) {
-			std::size_t j = i;
-			while (j < votes.size() && votes[j] == votes[i]) {
-				++j;
+	// The new target with the most votes for each old one in a part of the votes, the lowest on a tie.
+	const auto tally = [](std::span<const Vote> part) {
+		std::vector<Target> out;
+		for (std::size_t i = 0; i < part.size();) {
+			const std::uint64_t old_target = part[i].old_target;
+			std::uint64_t best = 0;
+			std::size_t best_count = 0;
+			while (i < part.size() && part[i].old_target == old_target) {
+				std::size_t j = i;
+				while (j < part.size() && part[j] == part[i]) {
+					++j;
+				}
+				if (j - i > best_count) {
+					best_count = j - i;
+					best = part[i].new_target;
+				}
+				i = j;
 			}
-			if (j - i > best_count) {
-				best_count = j - i;
-				best = votes[i].new_target;
-			}
-			i = j;
+			out.push_back({.old_target = old_target, .new_target = best, .count = best_count});
 		}
-		targets.push_back({.old_target = old_target, .new_target = best, .count = best_count});
+		return out;
+	};
+	constexpr std::size_t kLeastPart = std::size_t{1} << 16;
+	const std::size_t parts = workers == nullptr ? 1
+						     : std::clamp<std::size_t>(votes.size() / kLeastPart, 1,
+									       std::size_t{4} * workers->count());
+	std::vector<std::vector<Target>> counted(parts);
+	const auto part_start = [&](std::size_t p) {
+		std::size_t at = p * votes.size() / parts;
+		while (at != 0 && at < votes.size() && votes[at].old_target == votes[at - 1].old_target) {
+			++at;
+		}
+		return at;
+	};
+	const auto count_part = [&](std::size_t p) {
+		const std::size_t begin = part_start(p);
+		counted[p] = tally(votes.subspan(begin, part_start(p + 1) - begin));
+	};
+	if (parts == 1) {
+		count_part(0);
+	} else {
+		workers->run(parts, count_part);
+	}
+	std::vector<Target> targets = std::move(counted.front());
+	for (const std::vector<Target> &part : std::span(counted).subspan(1)) {
+		targets.insert(targets.end(), part.begin(), part.end());
 	}
 	const std::vector<std::uint64_t> starts = space_starts(new_image);
 	std::size_t next_start = 0;

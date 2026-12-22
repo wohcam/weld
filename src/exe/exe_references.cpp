@@ -3554,6 +3554,8 @@ std::vector<Reference> find_references(const Image &image, std::span<const std::
 				       ReferenceState *state)
 {
 	std::vector<Reference> refs;
+	// Code holds about this many. Growing them stops every thread.
+	refs.reserve(file.size() / 16);
 	std::mutex mutex;
 	ExeFile view(file);
 	std::vector<std::byte> taken(static_cast<std::size_t>(taken_bytes(file.size())));
