@@ -557,16 +557,9 @@ std::vector<Copy> pair_copies(std::span<const Copy> copies, const Pairing &pair)
 // Pairs each executable inside new with the one inside old of its format that its copies take the most bytes from,
 // and each executable of old with at most one of new, the one that takes the most from it.
 std::vector<Pairing> pair_elements(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
-				   std::span<const Copy> copies, Workers &workers)
+				   std::span<const Element> olds, std::span<const Element> news,
+				   std::span<const Copy> copies)
 {
-	const std::vector<Element> olds = find_elements(old_data, &workers);
-	if (olds.empty()) {
-		return {};
-	}
-	const std::vector<Element> news = find_elements(new_data, &workers);
-	if (news.empty()) {
-		return {};
-	}
 	const auto holding = [](std::span<const Element> elements, std::uint64_t pos) -> std::optional<std::size_t> {
 		const auto it = std::ranges::upper_bound(elements, pos, {}, &Element::offset);
 		if (it == elements.begin() || pos >= std::prev(it)->offset + std::prev(it)->length) {
@@ -678,6 +671,57 @@ private:
 	std::vector<std::uint64_t> begins_;
 };
 
+// Adds copies between stretches as copies between the files the stretches are of.
+void place_copies(std::span<const Copy> copies, const Stretches &olds, const Stretches &news, std::vector<Copy> &out)
+{
+	for (Copy copy : copies) {
+		while (copy.length != 0) {
+			const auto [new_pos, new_left] = news.place(copy.new_pos);
+			const auto [old_pos, old_left] = olds.place(copy.old_pos);
+			const std::uint64_t length = std::min({copy.length, new_left, old_left});
+			out.push_back({.new_pos = new_pos, .old_pos = old_pos, .length = length});
+			copy.new_pos += length;
+			copy.old_pos += length;
+			copy.length -= length;
+		}
+	}
+}
+
+std::uint64_t total_length(std::span<const Element> elements) noexcept
+{
+	return std::accumulate(elements.begin(), elements.end(), std::uint64_t{0},
+			       [](std::uint64_t sum, const Element &e) { return sum + e.length; });
+}
+
+// The copies between two files, or between the executables inside them when there are any, found as the fast profile
+// finds them.
+std::vector<Copy> scout_copies(std::span<const std::byte> old_data, std::span<const std::byte> new_data,
+			       std::span<const Element> olds, std::span<const Element> news, Workers &workers,
+			       const DiffOptions &options)
+{
+	DiffOptions quiet = options;
+	quiet.progress = {};
+	const auto search = [&](std::span<const std::byte> from, std::span<const std::byte> to) {
+		return from.size() < std::numeric_limits<std::uint32_t>::max()
+			       ? search_hashed<std::uint32_t>(from, to, workers, quiet)
+			       : search_hashed<std::uint64_t>(from, to, workers, quiet);
+	};
+	if (news.empty()) {
+		return search(old_data, new_data);
+	}
+	Stretches in_old(old_data);
+	Stretches in_new(new_data);
+	for (const Element &e : olds) {
+		in_old.add(e.offset, e.offset + e.length);
+	}
+	for (const Element &e : news) {
+		in_new.add(e.offset, e.offset + e.length);
+	}
+	std::vector<Copy> out;
+	place_copies(search(in_old.bytes(), in_new.bytes()), in_old, in_new, out);
+	return out;
+}
+
 // Sorts ranges and joins those that touch.
 void join(std::vector<std::pair<std::uint64_t, std::uint64_t>> &ranges)
 {
@@ -751,18 +795,9 @@ std::vector<Copy> search_pairs(std::span<const Pairing> pairs, std::span<const s
 	for (const auto &[begin, end] : new_ranges) {
 		news.add(begin, end);
 	}
-	for (Copy copy :
-	     find_copies(olds.bytes(), news.bytes(), workers, options, 1U, held, LiteralPricing::kIndex, bounded)) {
-		while (copy.length != 0) {
-			const auto [new_pos, new_left] = news.place(copy.new_pos);
-			const auto [old_pos, old_left] = olds.place(copy.old_pos);
-			const std::uint64_t length = std::min({copy.length, new_left, old_left});
-			out.push_back({.new_pos = new_pos, .old_pos = old_pos, .length = length});
-			copy.new_pos += length;
-			copy.old_pos += length;
-			copy.length -= length;
-		}
-	}
+	place_copies(find_copies(olds.bytes(), news.bytes(), workers, options, 1U, held, LiteralPricing::kIndex,
+				 bounded),
+		     olds, news, out);
 	std::ranges::sort(out, {}, &Copy::new_pos);
 	link_collinear(out, old_prime, new_data);
 	return out;
@@ -924,16 +959,55 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	// average. The inputs alone decide, so the general patch is the same whether or not executable-aware candidates
 	// follow it.
 	const bool same_format = old_image && new_image && old_image->format == new_image->format;
-	std::vector<Copy> copies = find_copies(old_data, new_data, workers, options,
-					       defer_workers ? requested_workers : 1U, inputs_held,
-					       same_format ? LiteralPricing::kPlain : LiteralPricing::kIndex,
-					       layout.bounded, layout.release);
+	const LiteralPricing pricing = same_format ? LiteralPricing::kPlain : LiteralPricing::kIndex;
+	std::vector<Copy> copies;
+	PreparedPatch c0_prep;
+	std::uint64_t c0_raw = 0;
+	const auto prepare_general = [&] {
+		copies = find_copies(old_data, new_data, workers, options, defer_workers ? requested_workers : 1U,
+				     inputs_held, pricing, layout.bounded, layout.release);
+		if (options.stop.stop_requested()) {
+			return;
+		}
+		report(options.progress, Phase::kEncode, 0, new_data.size());
+		c0_prep = prepare_patch(old_data, new_data, copies, chunk_size, &workers, layout.release);
+		c0_raw = prepared_size(c0_prep);
+	};
+
+	// Where executables make up most of a large file, the copies a quick search finds between them predict them well
+	// enough for the first candidate, and there is no general patch to compare it with, whose search would take longer
+	// than the candidate's own.
+	constexpr std::size_t kScoutFrom = std::size_t{16} << 20;
+	std::vector<Element> olds;
+	std::vector<Element> news;
+	auto find_executables = [&, found = false] mutable {
+		if (!std::exchange(found, true)) {
+			olds = find_elements(old_data, &workers);
+			news = olds.empty() ? std::vector<Element>{} : find_elements(new_data, &workers);
+		}
+	};
+	std::vector<Pairing> pairs;
+	bool scouted = false;
+	if (options.executable_aware && !layout.bounded && std::min(old_data.size(), new_data.size()) >= kScoutFrom) {
+		if (same_format) {
+			copies = scout_copies(old_data, new_data, {}, {}, workers, options);
+			scouted = prepared_size(prepare_patch(old_data, new_data, copies, chunk_size, &workers)) >=
+				  new_data.size() / kFastCompressRawRatio;
+		} else {
+			find_executables();
+			if (!news.empty() && total_length(news) >= new_data.size() / 2) {
+				copies = scout_copies(old_data, new_data, olds, news, workers, options);
+				pairs = pair_elements(old_data, new_data, olds, news, copies);
+				scouted = !pairs.empty();
+			}
+		}
+	}
+	if (!scouted) {
+		prepare_general();
+	}
 	if (options.stop.stop_requested()) {
 		return std::unexpected(cancelled());
 	}
-	report(options.progress, Phase::kEncode, 0, new_data.size());
-	PreparedPatch c0_prep = prepare_patch(old_data, new_data, copies, chunk_size, &workers, layout.release);
-	const std::uint64_t c0_raw = prepared_size(c0_prep);
 
 	PatchHashes hashes;
 	{
@@ -975,7 +1049,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	}
 
 	std::optional<std::vector<std::byte>> best;
-	if (c0_raw < new_data.size() / kFastCompressRawRatio) {
+	if (!scouted && c0_raw < new_data.size() / kFastCompressRawRatio) {
 		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(copies.capacity() * sizeof(Copy));
 		if (!c0) {
 			return c0;
@@ -989,9 +1063,9 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 
 	// Between files that are not executables of one format, the executables inside them are paired and each pair
 	// predicted with its own map.
-	std::vector<Pairing> pairs;
-	if (!same_format) {
-		pairs = pair_elements(old_data, new_data, copies, workers);
+	if (!same_format && !scouted) {
+		find_executables();
+		pairs = pair_elements(old_data, new_data, olds, news, copies);
 	}
 	const bool listed = !same_format;
 	if (!same_format && pairs.empty()) {
@@ -1035,7 +1109,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		release(state.taken);
 		refs_held = 0;
 	};
-	if (listed) {
+	if (listed && !scouted) {
 		// An executable-aware patch differs from the general one only where old's reference fields change, so it
 		// saves at most about their bytes. Under a 256th of the general patch's sections, a 64th even if those
 		// compress fourfold, executables inside the files are left to the general patch.
@@ -1065,8 +1139,8 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	};
 	std::vector<PendingCandidate> pending;
 	std::vector<std::vector<Block>> prev_maps;
-	bool have_prev_maps = false;
-	for (int candidate = 0; candidate < candidates; ++candidate) {
+	// Candidate -1 is no patch, only the copies of another quick search, which vote for a better first map.
+	for (int candidate = scouted ? -1 : 0; candidate < candidates; ++candidate) {
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
@@ -1092,11 +1166,10 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		if (candidate + 1 == candidates && reuse == nullptr) {
 			release_refs();
 		}
-		if (have_prev_maps && maps == prev_maps) {
+		if (candidate > 0 && maps == prev_maps) {
 			break;
 		}
 		prev_maps = maps;
-		have_prev_maps = true;
 		// A listed executable whose map is empty would be predicted as it is.
 		std::vector<Pairing> kept_pairs;
 		std::vector<std::vector<Block>> kept_maps;
@@ -1132,8 +1205,12 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		}
 		// A first candidate whose maps change no field reads old as it is: it would find the general patch's
 		// copies again and only add its maps, so it cannot win.
-		if (candidate == 0 && predicted->group.overlay_fields == 0) {
+		if (candidate <= 0 && predicted->group.overlay_fields == 0) {
 			break;
+		}
+		if (candidate < 0) {
+			copies = scout_copies(predicted->old_prime_span(), new_data, olds, news, workers, options);
+			continue;
 		}
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
@@ -1144,13 +1221,14 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		}
 		const std::uint64_t retained =
 			(best ? best->capacity() : 0) + refs_held + prepared_capacity(c0_prep) + pending_held;
-		copies = listed ? search_pairs(used_pairs, predicted->old_prime_span(), new_data, copies, workers,
-					       options, inputs_held + predicted->old_prime_size + retained,
-					       layout.bounded)
-				: find_copies(predicted->old_prime_span(), new_data, workers, options,
-					      defer_workers ? requested_workers : 1U,
-					      inputs_held + predicted->old_prime_size + retained,
-					      LiteralPricing::kPlain, layout.bounded);
+		copies = listed && (!scouted || candidate != 0)
+				 ? search_pairs(used_pairs, predicted->old_prime_span(), new_data, copies, workers,
+						options, inputs_held + predicted->old_prime_size + retained,
+						layout.bounded)
+				 : find_copies(predicted->old_prime_span(), new_data, workers, options,
+					       defer_workers ? requested_workers : 1U,
+					       inputs_held + predicted->old_prime_size + retained, pricing,
+					       layout.bounded);
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
@@ -1163,7 +1241,7 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 		}
 		const std::uint64_t cand_raw = prepared_size(cand_prep) + predicted->map_bytes.size();
 
-		if (candidate == 0 && !best) {
+		if (candidate == 0 && !best && !scouted) {
 			const std::uint64_t margin = listed ? 0 : c0_raw / 20;
 			if (c0_raw >= kSkipC0MinRaw && cand_raw < c0_raw - margin) {
 				release(c0_prep);
@@ -1225,6 +1303,12 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	old_image = std::unexpected(ImageError::kUnknownFormat);
 	new_image = std::unexpected(ImageError::kUnknownFormat);
 	if (!best && pending.empty()) {
+		if (scouted) {
+			prepare_general();
+			if (options.stop.stop_requested()) {
+				return std::unexpected(cancelled());
+			}
+		}
 		std::expected<std::vector<std::byte>, Error> c0 = compress_c0(0);
 		return c0 ? finalize(std::move(*c0)) : c0;
 	}
