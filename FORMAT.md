@@ -366,7 +366,7 @@ a reference field of old other than a RISC-V `cj` and the bytes at the same plac
 and a new target; each
 old target moves to the new target named most often, targets in a row that move alike form a block,
 and a block named fewer than twice is left out. With `DiffOptions::profile` set to fast it finds
-copies through a hash index of old and writes the general patch only; set to max, it writes
+copies at a sample of the positions of old and new and writes the general patch only; set to max, it writes
 executable-aware patches until a map repeats the one before it, up to eight. With a memory budget
 smaller than old and new together, `diff_file` cuts smaller chunks and may leave out the search or
 the executable-aware patches. None of this is part of the format: an applier accepts any

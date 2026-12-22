@@ -39,7 +39,7 @@ constexpr std::string_view kHelp = R"(Usage:
 
 Options:
   --force           replace an existing output file
-  --fast            diff quickly through a hash index, for a larger patch
+  --fast            diff quickly at a sample of the files' positions, for a larger patch
   --max             diff slowly for the smallest patch
   --codec NAME      how diff compresses: zstd, lzma2, lz4 or raw (default lzma2 with --max, else zstd)
   --level N         compression level for diff, 1 to 22 (default 3 with --fast, 22 with --max, else 19)

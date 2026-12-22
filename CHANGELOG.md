@@ -32,12 +32,12 @@ again.
 - The balanced profile, the default, sets aside the runs both files share, the inside of the old file's runs of 4 MiB
   or more of equal 1 KiB blocks, its random-looking bytes that share nothing with the new file, and what the rest
   repeats when that is much of it, builds a suffix array of the rest of the old file by induced sorting on every core,
-  searches the rest of the new file with a cover search that tries the continuation of the last copy first and,
-  outside executables, prices literals by what zstd can match among them, and compresses at level 19 in jobs on up to
-  32 workers.
-- The fast profile (`DiffOptions::profile`, `weld diff --fast`) finds copies through a hash index of the old file,
-  compresses at level 3, and stores stretches of the new file that look random and match nothing uncompressed: it
-  diffs the 80 MB `node.exe` in about 0.3 s on four cores. The max profile (`--max`) codes executables against the old
+  searches the rest of the new file for the longest matches nearest to where the old file goes on after the last copy
+  or run, weighs copies against literals by how far the bytes around compress and, outside executables, by what zstd
+  can match among the literals, and compresses at level 19 in jobs on up to 32 workers.
+- The fast profile (`DiffOptions::profile`, `weld diff --fast`) finds copies at a sample of both files' positions, first
+  the long runs they share and then what lies between, and compresses at level 3, small parts at up to level 12: it diffs
+  two 900 MB Linux source tarballs in about 0.6 s on ten cores. The max profile (`--max`) codes executables against the old
   file as predicted until the patches no longer shrink, at level 22, with LZMA2 as its default codec, in parts on
   every thread.
 - The patch does not depend on the thread count (`DiffOptions::threads`, `--threads`; every core by default).

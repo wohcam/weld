@@ -21,10 +21,10 @@ anywhere on the line; one that does not concern the command is ignored.
 | Option | Commands | Effect |
 |---|---|---|
 | `--force` | diff, apply, tree-diff | Replace an existing output file |
-| `--fast` | diff, tree-diff | Find copies through a hash index of the old file instead of a suffix array, and code executables and compressed streams the general way: a larger patch in a fraction of the time |
+| `--fast` | diff, tree-diff | Look for copies at a sample of both files' positions instead of through a suffix array, and code executables and compressed streams the general way: a larger patch in a fraction of the time |
 | `--max` | diff, tree-diff | Code executables against the old file as predicted until the patches no longer shrink, with LZMA2: the smallest patch, in up to a few times the time |
 | `--codec NAME` | diff, tree-diff | `zstd` (the default), `lzma2` (smaller, slower; the default with `--max`), `lz4` (larger, faster to apply) or `raw` |
-| `--level N` | diff, tree-diff | Compression level, 1 to 22 (default 19; 3 with `--fast`, 22 with `--max`) |
+| `--level N` | diff, tree-diff | Compression level, 1 to 22 (default 19; with `--fast` 3, and up to 12 for small parts of a patch; 22 with `--max`) |
 | `--window-log N` | diff, tree-diff | The window or dictionary, as a power of two from 10 to 31 (default 23) |
 | `--threads N` | every diff, apply and verify command | Threads, 0 for every core (the default). The patch and the new file are the same for any count |
 | `--memory MIB` | every diff, apply and verify command | For diff a target it aims for but may exceed; for apply a limit: a patch that needs more is refused before anything is allocated. 0 is the default (no budget for diff, a safe share of physical memory for apply) |

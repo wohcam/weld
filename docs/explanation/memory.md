@@ -33,8 +33,15 @@ but the first and last block of each run of 4 MiB or more of equal 1 KiB blocks 
 array of what is left of the old file (4 bytes per byte, 8 when that is 2 GiB or more) and searches what is left of the
 new file. So it needs the two files plus the parts that differ, copied, plus the suffix array of the differing part of
 the old file: about 6 bytes per byte of the old file plus twice the new file when nothing is shared, and much less for
-similar files. Where those parts look random, as compressed data does, it also holds a filter of the strings of the new
-file's before it sorts and one of the old file's while it searches, of up to 2 bytes per byte.
+similar files. The samples it finds the runs by take up to a tenth of the old file's size, and are gone before the
+suffix array is built. The bytes at the ends of the runs that it leaves in add up to an eighth to the differing part of
+the old file, or 128 KiB when that is more; the max profile leaves in up to 512 MiB of them. Where the parts that differ
+look random, as compressed data does, it also holds a filter of the strings of the new file's before it sorts and one of
+the old file's while it searches, of up to 2 bytes per byte.
+
+The fast profile holds no copies of the files and no suffix array, only its samples: up to 12 bytes for each while it
+indexes them, of which there are up to 20 million, or one per 64 bytes of what the files do not share when that is more,
+and up to 64 MiB to find them by.
 
 While it compresses, it holds the uncompressed patch and the patch instead, each at most about the size of the new
 file, plus a zstd context per worker: up to 32 workers, one per job of 2 MiB (fewer for patches under 8 MiB), each
@@ -44,14 +51,15 @@ bytes each), a copy of old with them rewritten, and the smallest patch so far wh
 archives it first holds the changed streams of both files, as they are and inflated, and one parsed stream on each
 thread to find its recipe, then copies of both files with those streams inflated, which it diffs instead.
 
-With `memory_budget` set, `diff` estimates these needs and runs fewer search threads (about 2 MiB each) and zstd
-workers or LZMA2 threads, down to one each, to stay within the budget; the patch is the same. The budget is a target,
-not a ceiling: below what one thread and one worker need, and where the estimates fall short, `diff` uses more.
+With `memory_budget` set, `diff` estimates these needs and runs fewer search threads (about 3 MiB each) and zstd
+workers or LZMA2 threads, down to one each, to stay within the budget; the patch is the same, but for the max
+profile's, whose search then sees as little of the shared runs as the balanced profile's. The budget is a target, not a
+ceiling: below what one thread and one worker need, and where the estimates fall short, `diff` uses more.
 
 `diff_file` with a budget maps the two files without reading them ahead and drops their pages from memory as each pass
 reads them, so they count for little. When the two files are larger together than the budget, it also cuts the new
 file into chunks of a 256th of the budget (2 MiB at least), leaves to the literals what a suffix search that would not
-fit would have searched, does without those filters when they would not fit, codes compressed streams as they are, and
-codes executables the general way when a copy of the old file would not fit; the patch then depends on the budget. Two
-structured 2 GiB files diff within 72 MiB at `--memory 512`. The uncompressed and compressed patch are still held
-whole.
+fit would have searched, looks for the runs without samples and leaves none of their ends in, does without those
+filters when they would not fit, codes compressed streams as they are, and codes executables the general way when a copy
+of the old file would not fit; the patch then depends on the budget. Two structured 2 GiB files diff within 72 MiB at
+`--memory 512`. The uncompressed and compressed patch are still held whole.

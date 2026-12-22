@@ -53,8 +53,8 @@ failure. An output that is one of the inputs is refused.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `profile` | `Profile::kBalanced` | `kFast` finds copies through a hash index and codes every file the general way; `kMax` codes executables as predicted until the patches no longer shrink, with LZMA2 |
-| `level` | 0: 19, 3 for `kFast`, 22 for `kMax` | 1 to 22 for every codec; LZMA2 maps it onto xz's presets 0 to 9 (extreme from 19), and LZ4 runs fast below 3 and high-compression from it |
+| `profile` | `Profile::kBalanced` | `kFast` looks for copies at a sample of both files' positions and codes every file the general way; `kMax` codes executables as predicted until the patches no longer shrink, with LZMA2 |
+| `level` | 0: 19, 3 to 12 for `kFast`, 22 for `kMax` | 1 to 22 for every codec; LZMA2 maps it onto xz's presets 0 to 9 (extreme from 19), and LZ4 runs fast below 3 and high-compression from it |
 | `window_log` | 0: 23 | zstd's window or LZMA2's dictionary, a power of two from 10 to 31 |
 | `codec` | `Codec::kDefault`: LZMA2 for `kMax`, else zstd | `kZstd`, `kLzma2`, `kLz4` or `kRaw`; a frame the codec does not shrink is stored as it is |
 | `threads` | 0: every core | The patch does not depend on it |
