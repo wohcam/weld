@@ -1266,8 +1266,9 @@ std::expected<std::vector<std::byte>, Error> best_patch(std::span<const std::byt
 	constexpr int kPatience = 2;
 	int worse = 0;
 	std::vector<std::vector<Block>> prev_maps;
-	// Candidate -1 is no patch, only the copies of another quick search, which vote for a better first map.
-	for (int candidate = scouted ? -1 : 0; candidate < candidates; ++candidate) {
+	// Candidates below 0 are no patches, only the copies of one more quick search each, which vote for a better map.
+	const int quick_searches = options.profile == Profile::kMax ? 3 : 1;
+	for (int candidate = scouted ? -quick_searches : 0; candidate < candidates; ++candidate) {
 		if (options.stop.stop_requested()) {
 			return std::unexpected(cancelled());
 		}
