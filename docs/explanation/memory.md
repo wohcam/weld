@@ -37,15 +37,16 @@ similar files. Where those parts look random, as compressed data does, it also h
 file's before it sorts and one of the old file's while it searches, of up to 2 bytes per byte.
 
 While it compresses, it holds the uncompressed patch and the patch instead, each at most about the size of the new
-file, plus a zstd context per worker: up to 32 workers, one per job of 2 MiB (fewer for patches under 8 MiB), each about
-85 MB at level 19 and less for small patches. For executables it also holds old's reference fields (40 bytes each), a
-copy of old with them rewritten, and the smallest patch so far while it codes the next. For compressed archives it
-first holds the changed streams of both files, as they are and inflated, and one parsed stream on each thread to find
-its recipe, then copies of both files with those streams inflated, which it diffs instead.
+file, plus a zstd context per worker: up to 32 workers, one per job of 2 MiB (fewer for patches under 8 MiB), each
+about 85 MB at level 19 and less for small patches. LZMA2 frames are made in parts of 2 or 4 MiB instead, one per
+thread at a time, each about 100 MB at level 13 or more. For executables it also holds old's reference fields (40
+bytes each), a copy of old with them rewritten, and the smallest patch so far while it codes the next. For compressed
+archives it first holds the changed streams of both files, as they are and inflated, and one parsed stream on each
+thread to find its recipe, then copies of both files with those streams inflated, which it diffs instead.
 
 With `memory_budget` set, `diff` estimates these needs and runs fewer search threads (about 2 MiB each) and zstd
-workers, down to one each, to stay within the budget; the patch is the same. The budget is a target, not a ceiling:
-below what one thread and one worker need, and where the estimates fall short, `diff` uses more.
+workers or LZMA2 threads, down to one each, to stay within the budget; the patch is the same. The budget is a target,
+not a ceiling: below what one thread and one worker need, and where the estimates fall short, `diff` uses more.
 
 `diff_file` with a budget maps the two files without reading them ahead and drops their pages from memory as each pass
 reads them, so they count for little. When the two files are larger together than the budget, it also cuts the new

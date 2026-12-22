@@ -22,7 +22,7 @@ anywhere on the line; one that does not concern the command is ignored.
 |---|---|---|
 | `--force` | diff, apply, tree-diff | Replace an existing output file |
 | `--fast` | diff, tree-diff | Find copies through a hash index of the old file instead of a suffix array, and code executables and compressed streams the general way: a larger patch in a fraction of the time |
-| `--max` | diff, tree-diff | Code executables against the old file as predicted until the prediction settles, with LZMA2: the smallest patch, in a few times the time |
+| `--max` | diff, tree-diff | Code executables against the old file as predicted until the patches no longer shrink, with LZMA2: the smallest patch, in up to a few times the time |
 | `--codec NAME` | diff, tree-diff | `zstd` (the default), `lzma2` (smaller, slower; the default with `--max`), `lz4` (larger, faster to apply) or `raw` |
 | `--level N` | diff, tree-diff | Compression level, 1 to 22 (default 19; 3 with `--fast`, 22 with `--max`) |
 | `--window-log N` | diff, tree-diff | The window or dictionary, as a power of two from 10 to 31 (default 23) |

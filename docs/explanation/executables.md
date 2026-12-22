@@ -36,12 +36,13 @@ copies most from, and gives each pair an address map of its own, so a bundle cos
 alone. It leaves them to the general coding when their address fields could not save a 64th of the patch, as for the
 few executables of a disk image whose patch is mostly new compressed data.
 
-`diff` keeps the smaller of the two patches, telling large ones apart by their size before compression, and does not try
-when the general patch is under 0.1% of the new file. Where executables are at least half of a file of 16 MiB or more,
-it makes no general patch: a quick search, as the fast profile's, finds copies enough for the first address map.
-Patches of other files are the same either way. `DiffOptions::executable_aware = false` and `weld diff --no-exe` select
-the general coding only. The max profile goes on coding executables against old as predicted until the prediction
-settles, for a smaller patch in more time.
+`diff` keeps the smaller of the two patches, telling large ones apart by what they take at a fast compression level,
+and does not try when the general patch is under 0.1% of the new file. Where executables are at least half of a file
+of 16 MiB or more, it makes no general patch: a quick search, as the fast profile's, finds copies enough for the first
+address map. Patches of other files are the same either way. `DiffOptions::executable_aware = false` and
+`weld diff --no-exe` select the general coding only. The max profile goes on coding executables against old as
+predicted until a map repeats the one before it or two patches in a row are no smaller, for a smaller patch in more
+time.
 
 ## What it costs and gains
 

@@ -40,9 +40,10 @@ The balanced profile, the default:
 4. compresses the sections at level 19, in jobs on up to 32 workers.
 
 The fast profile finds copies through a hash index of the old file instead, at level 3, and stores stretches of the
-new file that look random and match nothing as they are. The max profile goes further on executables, at level 22 with
-LZMA2. Whatever the profile, `diff` applies its own patch and compares the result before it returns, and the patch
-does not depend on the thread count, the system or the compiler.
+new file that look random and match nothing as they are. The max profile makes patch after patch of executables, each
+predicted from the copies of the one before it, until two in a row are no smaller, and compresses the smallest at
+level 22 with LZMA2. Whatever the profile, `diff` applies its own patch and compares the result before it returns, and
+the patch does not depend on the thread count, the system or the compiler.
 
 Two kinds of files get more than that:
 

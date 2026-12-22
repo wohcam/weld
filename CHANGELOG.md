@@ -37,8 +37,9 @@ again.
   32 workers.
 - The fast profile (`DiffOptions::profile`, `weld diff --fast`) finds copies through a hash index of the old file,
   compresses at level 3, and stores stretches of the new file that look random and match nothing uncompressed: it
-  diffs the 80 MB `node.exe` in about 0.3 s on four cores. The max profile (`--max`) codes executables against the
-  old file as predicted until the prediction settles, at level 22, with LZMA2 as its default codec.
+  diffs the 80 MB `node.exe` in about 0.3 s on four cores. The max profile (`--max`) codes executables against the old
+  file as predicted until the patches no longer shrink, at level 22, with LZMA2 as its default codec, in parts on
+  every thread.
 - The patch does not depend on the thread count (`DiffOptions::threads`, `--threads`; every core by default).
 - `DiffOptions::memory_budget` (`--memory`) runs fewer threads and zstd workers to stay within a budget; `diff_file`
   drops the files' pages as it reads them and, for files larger together than the budget, cuts smaller chunks and
