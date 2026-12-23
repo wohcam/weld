@@ -108,7 +108,8 @@ again.
   with permissions or Windows attributes, links that stay inside the folder, the holes of sparse files on Linux and
   Windows and, when asked, modification times.
 - The update is built and checked in `<folder>/.weld-update-<id>` before anything moves, goes on after a crash, can
-  be rolled back, keeps what it replaced with `TreeOptions::backup`, and never follows a link out of the folder.
+  be rolled back, keeps what it replaced with `TreeOptions::backup`, and never follows a link out of the folder. The old
+  files it reads count against the memory limit.
 
 ### Interfaces
 

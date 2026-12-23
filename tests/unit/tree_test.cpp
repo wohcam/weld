@@ -497,6 +497,27 @@ TEST_F(Trees, KeepsTheHolesOfSparseFiles)
 	EXPECT_EQ(weld::detail::file_holes(work() / "sparse.bin").value(), *made);
 }
 
+// An update holds the old files it reads beside what the inner patch's apply allocates.
+TEST_F(Trees, OldFilesCountAgainstTheMemoryLimit)
+{
+	copy_tree(old_tree(), work());
+	const std::expected<weld::TreeInfo, weld::Error> info = weld::inspect_tree(patch());
+	ASSERT_TRUE(info);
+	const weld::ApplyOptions less{.memory_limit = info->patch.old_size + info->patch.memory - 1};
+	const std::expected<void, weld::Error> refused = weld::apply_tree(work(), patch(), less);
+	ASSERT_FALSE(refused);
+	EXPECT_EQ(refused.error().code, ErrorCode::kLimits);
+	EXPECT_EQ(snapshot(work()), old_);
+	const std::expected<weld::TreeInfo, weld::Error> unchecked = weld::verify_tree(patch(), old_tree(), less);
+	ASSERT_FALSE(unchecked);
+	EXPECT_EQ(unchecked.error().code, ErrorCode::kLimits);
+	const weld::ApplyOptions enough{.memory_limit = info->patch.old_size +
+							std::max(info->patch.memory, info->patch.new_size + 1)};
+	EXPECT_TRUE(weld::verify_tree(patch(), old_tree(), enough));
+	ASSERT_TRUE(weld::apply_tree(work(), patch(), enough));
+	EXPECT_EQ(snapshot(work()), new_);
+}
+
 TEST(TreeExecutables, AreReadInsideTheJoinedFiles)
 {
 	const fs::path folder =

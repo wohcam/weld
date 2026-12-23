@@ -25,7 +25,8 @@ away and the new ones into place, recording each phase there. Should it stop, ca
 on, but once a rollback has begun only `rollback_tree` can finish it. `rollback_tree` undoes it as long as it has not
 begun moving entries without a backup; with `backup` (`--backup`) it keeps what was replaced until `rollback_tree`
 undoes the update or the update's folder is deleted, and refuses another update until then. With `flush` each step
-reaches the disk before the next.
+reaches the disk before the next. The update holds the old files it reads in memory, within
+`ApplyOptions::memory_limit` (`--memory`).
 
 The update never follows a link or a Windows junction inside the folder and refuses paths that would leave it, and
 `diff_tree` refuses links whose target leaves the tree.

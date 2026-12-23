@@ -547,6 +547,19 @@ std::expected<TreePatch, Error> read_tree_patch(const fs::path &path, const Appl
 	return parse_tree_patch(std::move(bytes), memory_limit(options));
 }
 
+// The options of the inner patch's apply, whose limit is what the old files it reads leave of the update's.
+std::expected<ApplyOptions, Error> inner_options(const TreePatch &patch, const ApplyOptions &options)
+{
+	const std::uint64_t limit = memory_limit(options);
+	if (patch.inner_info.old_size >= limit) {
+		return std::unexpected(
+			make_error(ErrorCode::kLimits, 0, "the old files need more memory than the limit allows"));
+	}
+	ApplyOptions inner = options;
+	inner.memory_limit = limit - patch.inner_info.old_size;
+	return inner;
+}
+
 TreeInfo info_of(const TreePatch &patch) noexcept
 {
 	TreeInfo info;
@@ -835,12 +848,16 @@ public:
 				sizes.push_back(entry.size);
 			}
 		}
+		const std::expected<ApplyOptions, Error> inner = inner_options(patch, options);
+		if (!inner) {
+			return std::unexpected(inner.error());
+		}
 		std::vector<std::byte> old_files(static_cast<std::size_t>(patch.inner_info.old_size));
 		if (std::expected<void, Error> read = read_files(donors, sizes, old_files, workers, options.stop);
 		    !read) {
 			return read;
 		}
-		std::expected<std::vector<std::byte>, Error> new_files = weld::apply(old_files, patch.inner, options);
+		std::expected<std::vector<std::byte>, Error> new_files = weld::apply(old_files, patch.inner, *inner);
 		if (!new_files) {
 			return std::unexpected(std::move(new_files.error()));
 		}
@@ -1536,13 +1553,16 @@ std::expected<void, Error> check_old_tree(const TreePatch &patch, const fs::path
 	if (std::expected<void, Error> checked = check_removed_folders(manifest, places); !checked) {
 		return checked;
 	}
+	std::expected<ApplyOptions, Error> inner = inner_options(patch, options);
+	if (!inner) {
+		return std::unexpected(std::move(inner.error()));
+	}
+	inner->verify_old = true;
 	std::vector<std::byte> old_files(static_cast<std::size_t>(patch.inner_info.old_size));
 	if (std::expected<void, Error> read = read_files(donors, sizes, old_files, workers, options.stop); !read) {
 		return read;
 	}
-	ApplyOptions checked = options;
-	checked.verify_old = true;
-	if (std::expected<std::vector<std::byte>, Error> applied = weld::apply(old_files, patch.inner, checked);
+	if (std::expected<std::vector<std::byte>, Error> applied = weld::apply(old_files, patch.inner, *inner);
 	    !applied) {
 		return std::unexpected(std::move(applied.error()));
 	}

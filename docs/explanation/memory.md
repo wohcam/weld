@@ -29,6 +29,10 @@ patch that states more than `memory_limit` is refused with `kLimits` before the 
 default the limit is three quarters of physical memory, or of the control group's limit on Linux when that is lower, and
 at least 64 MiB.
 
+A folder update holds the old files its inner patch reads, and then the new files it rebuilds, in memory. The old files
+count against `memory_limit` beside what the inner patch needs, so an update whose old files do not fit is refused with
+`kLimits`.
+
 ## Diff
 
 `diff` holds both files. It first finds the runs of 1 KiB or more that both files share and sets them aside, with all
