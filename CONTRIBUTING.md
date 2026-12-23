@@ -15,8 +15,8 @@ cmake --workflow --preset gcc-debug     # configure, build and test; msvc-debug 
 ```
 
 Before you commit, run `scripts/check.sh` (Linux or the dev container) or `scripts/check.ps1` (Windows): they build and
-test the presets that catch most problems, clang-tidy included. A CI job that fails prints the command that reproduces
-it.
+test the presets that catch most problems, clang-tidy included. A CI job for a preset prints, when it fails, the
+command that reproduces it.
 
 ## What a change needs
 
@@ -38,8 +38,8 @@ it.
 ## Pull requests
 
 Keep a pull request to one topic and its diff as small as the change allows. Every pull request runs the whole of
-`ci.yml` on GitHub-hosted runners: every preset on Windows and Linux, the bindings, the dev container and the other
-platforms. The workflows of a pull request from outside the project run only after the maintainer approves them.
+`ci.yml` on GitHub-hosted runners: every preset but `tidy` on Windows and Linux, the bindings, the dev container and the
+other platforms. The workflows of a pull request from outside the project run only after the maintainer approves them.
 
 ## Using AI tools
 
@@ -59,7 +59,7 @@ Pull requests that break these rules are closed.
 
 | Path | Contents |
 |---|---|
-| `include/weld/` | Public headers; `weld.hpp` includes all of them |
+| `include/weld/` | Public headers; `weld.hpp` includes every C++ one |
 | `src/` | Implementation (`core/`, `format/`, `match/`, `exe/`, `transform/`, `engine/`, `inplace/`, `tree/`, and `capi/`, the C interface), and `weld.cppm`, the module |
 | `tools/weld/` | The command-line tool |
 | `bindings/` | Python, Rust, C#, Go, Java, Node.js and Swift bindings over the shared library, with their tests |
@@ -67,7 +67,7 @@ Pull requests that break these rules are closed.
 | `docs/` | The user documentation |
 | `tests/unit/` | GoogleTest unit tests and the module smoke test |
 | `tests/capi/` | The C interface compiled as C99 and run, the shared library's exports and its allocator |
-| `tests/data/` | Small file pairs, their patches, and the script that makes the pairs |
+| `tests/data/` | Small file pairs, their patches, and the scripts that make the pairs |
 | `tests/fuzz/` | libFuzzer targets and their seed corpora |
 | `tests/consumer/` | A project that uses the installed package, or builds weld as a subproject through `add_subdirectory` or FetchContent, built by the `consumer_*` tests |
 | `tests/tool/` | Tests of the command-line tool |

@@ -47,7 +47,7 @@ int rebuild(const uint8_t *old_data, size_t old_size, const uint8_t *patch, size
 }
 ```
 
-- Every function returns `WELD_OK` or a `WELD_ERROR_` code and fills the `weld_error` you pass.
+- Every call that can fail returns `WELD_OK` or a `WELD_ERROR_` code, and most fill the `weld_error` you pass.
 - Zero option structs and set their size, or call the `_init` function, before setting fields: every field means its
   default when it is 0, so the flags that are on by default are negative (`no_verify_old`, `no_map_old`, ...).
 - `weld_apply_size` gives the buffer size `weld_apply` needs once the patch fits the memory apply may use.

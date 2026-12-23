@@ -5,19 +5,21 @@ target_link_libraries(app PRIVATE weld::c)       # the C interface, statically
 target_link_libraries(app PRIVATE weld::shared)  # weld-1.dll, libweld.so.1 or libweld.1.dylib
 ```
 
-`#include <weld/c.h>` is a C99 interface to every call of the C++ API. `weld::shared`, built with
-`-DWELD_BUILD_SHARED=ON`, exports the `weld_` functions and nothing else; it is the interface whose binary form stays
-stable across 1.x, and the one the language bindings load.
+`#include <weld/c.h>` is a C99 interface to the C++ API's calls, except those that read through callables.
+`weld::shared`, built with `-DWELD_BUILD_SHARED=ON`, exports the `weld_` functions and nothing else; it is the interface
+whose binary form stays stable across 1.x, and the one the language bindings load.
 
 ## Conventions
 
-- Each function returns `WELD_OK` (0) or a `WELD_ERROR_` code (see [Errors](errors.md)) and, given a `weld_error *`,
-  fills it in whole, on success too. The caller owns it; it has no size, so it may be passed uninitialized.
+- Each call that can fail returns `WELD_OK` (0) or a `WELD_ERROR_` code (see [Errors](errors.md)) and, given a
+  `weld_error *`, fills it in whole, on success too. The caller owns it; it has no size, so it may be passed
+  uninitialized.
 - Paths are UTF-8. A null result pointer asks for no result, and a null options pointer means the defaults.
-- Options and results are structs that start with their own size, so that a program built against an older or a
-  newer header keeps working. Every option field means its default when it is 0, so the flags that are on by default
-  are negative in C (`no_executable_aware`, `no_transform_streams`, `no_verify_old`, `no_map_old`). Zero a struct and
-  set its size, or call `weld_diff_options_init(&options, sizeof options)` and the like, before setting fields.
+- Options and results are structs that start with their own size, so that a program built against an older or a newer
+  header keeps working. Every option field means its default when it is 0, so the flags that are on by default are
+  negative in C (`no_executable_aware`, `no_transform_streams`, `no_verify_old`, `no_map_old`). Zero a struct and set
+  its size, or call `weld_diff_options_init(&options, sizeof options)`, `weld_apply_options_init`,
+  `weld_file_options_init`, `weld_in_place_options_init` or `weld_tree_options_init`, before setting fields.
 - An options size below the struct's in 1.0.0, or above 4096, is `WELD_ERROR_INVALID_ARGUMENT`; a nonzero byte past
   the fields the library knows, or in a field named `reserved`, is `WELD_ERROR_UNSUPPORTED`. Set a result struct's
   size to its `sizeof`: on success the library writes the fields it knows that fit, zeroes the caller's bytes past

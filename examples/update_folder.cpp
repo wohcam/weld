@@ -1,6 +1,5 @@
 // Updates an installed folder with a tree patch as an updater would: checks the patch against the folder first, keeps
-// what it replaces, runs the caller's own check of the result, and rolls back when that fails. Calling it again after
-// a crash goes on with the same update.
+// what it replaces, runs the caller's own check of the result, and rolls back when that fails.
 // Usage: weld_example_update_folder FOLDER PATCH [FILE-THAT-MUST-EXIST]
 #include <weld/weld.hpp>
 
@@ -43,7 +42,8 @@ int run(int argc, char **argv)
 	if (const auto applied = weld::apply_tree(folder, patch, {}, {.backup = true}); !applied) {
 		std::println(stderr, "update failed: {}", applied.error().detail);
 		if (const auto undone = weld::rollback_tree(folder); !undone) {
-			std::println(stderr, "rollback failed, run the update again: {}", undone.error().detail);
+			std::println(stderr, "rollback failed, run weld rollback to finish it: {}",
+				     undone.error().detail);
 		}
 		return 1;
 	}

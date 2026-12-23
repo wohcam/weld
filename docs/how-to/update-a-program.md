@@ -13,8 +13,8 @@ weld diff --max app-1.4.exe app-1.5.exe app-1.4-to-1.5.weld
 
 A patch is made once and applied many times, so the max profile, which spends diff time for the smallest patch, is
 usually right here. For executables and the archives an app ships in (zip, APK, JAR, NuGet, wheels, `.tar.gz`) weld
-tries its executable-aware and archive-aware codings by itself and keeps whichever patch is smaller; `weld info` shows
-what it chose.
+uses its executable-aware and archive-aware codings by itself where they make the patch smaller; `weld info` shows what
+it chose.
 
 Check each patch before you publish it, against the old file it will be applied to:
 
@@ -45,7 +45,8 @@ if (!applied) {
 ```
 
 `apply_file` writes `app.exe.new` under a temporary name and renames it only when the new file's hash matches, so a
-failed or interrupted apply leaves nothing half written. The installed file is read as it is, never changed.
+failed or interrupted apply never leaves a half-written `app.exe.new`. The installed file is read as it is, never
+changed.
 
 - To avoid a second copy on disk, rebuild the file over itself: see [Update a file in place](update-in-place.md).
 - To update a whole install folder at once, with rollback: see [Update a folder](update-a-folder.md).

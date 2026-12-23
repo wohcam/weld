@@ -20,11 +20,12 @@ found. Entries the patch does not name stay as they are.
 
 ## What the update does
 
-`apply_tree` builds every new or changed file in `<folder>/.weld-update-<id>/` and checks it, then moves the old
-entries away and the new ones into place, recording each phase there. Should it stop, calling it again with the same
-patch goes on. `rollback_tree` undoes it as long as it has not begun moving entries without a backup; with `backup`
-(`--backup`) it keeps what was replaced until `rollback_tree` undoes the update or the update's folder is deleted. With
-`flush` each step reaches the disk before the next.
+`apply_tree` builds every new or changed file in `<folder>/.weld-update-<id>/` and checks it, then moves the old entries
+away and the new ones into place, recording each phase there. Should it stop, calling it again with the same patch goes
+on, but once a rollback has begun only `rollback_tree` can finish it. `rollback_tree` undoes it as long as it has not
+begun moving entries without a backup; with `backup` (`--backup`) it keeps what was replaced until `rollback_tree`
+undoes the update or the update's folder is deleted, and refuses another update until then. With `flush` each step
+reaches the disk before the next.
 
 The update never follows a link or a Windows junction inside the folder and refuses paths that would leave it, and
 `diff_tree` refuses links whose target leaves the tree.
@@ -40,7 +41,7 @@ if (const auto checked = weld::verify_tree(patch, folder); !checked) {
 }
 if (const auto applied = weld::apply_tree(folder, patch, {}, {.backup = true}); !applied) {
     if (!weld::rollback_tree(folder)) {
-        // Applying the same patch again later goes on where it stopped.
+        // Call rollback_tree again later to finish undoing it.
     }
     return fail("update failed", applied.error());
 }
@@ -49,11 +50,3 @@ if (!my_app_starts(folder)) {
 }
 // Delete <folder>/.weld-update-<id> to drop the backup.
 ```
-
-## What it costs
-
-On six public application releases (the embeddable Python for Windows, Node.js for Windows and for Linux, Go, VS Code
-and Electron) the patch was 1.4 to 4.5 times smaller than hdiffz's in its folder mode on five and 2% larger on VS
-Code; diff took less time on four of them and the update less time on four. hdiffz's folder mode does not keep
-symbolic links. These figures were measured with [weld-benchmark](https://github.com/wohcam/weld-benchmark) during
-development, on releases beyond its public pairs.

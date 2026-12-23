@@ -27,8 +27,10 @@ docker build -t weld-dev -f .devcontainer/Dockerfile .
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/weld" -w /weld weld-dev cmake --workflow --preset gcc-debug
 ```
 
+`clang-tsan` also needs `--security-opt seccomp=unconfined`, which ThreadSanitizer needs to turn off address randomization.
+
 Before a commit, `scripts/check.sh` (in the dev container or on Linux) and `scripts/check.ps1` (on Windows) run the
-presets that catch most problems. A CI job that fails prints the command that reproduces it.
+presets that catch most problems. A CI job for a preset prints, when it fails, the command that reproduces it.
 
 ## Presets
 
@@ -78,7 +80,7 @@ header guards, public-surface isolation, include spelling and include-graph acyc
 and prints it in the `coverage_report` test.
 
 The `tool` and `consumer_cli` tests run the build-tree and installed tools. The `DataPairs` reader
-test applies every committed v1 fixture and compares all output bytes. The general pairs have
+test applies every committed v1 fixture and compares all output bytes. Most general pairs have
 default and 1 KiB chunk variants. The executable pairs cover every format and instruction set the
 prediction rules read, and the bundle, archive and recipes pairs cover several files, zip members
 and recipes. The v0 rejection test uses the pre-1.0 v0 format text patch.
@@ -125,7 +127,7 @@ Turning `WELD_BUILD_MODULE` or `WELD_IMPORT_STD` on where its conditions do not 
 configure step. The header library builds either way.
 
 The bindings' tests need, where they run: Python 3.9 or newer, Rust's cargo, the .NET 8 SDK (or a
-later one), Go with cgo and a GNU-style C compiler (not on MSVC builds), a JDK with its JNI headers,
+later one), Go with cgo and a GNU-style C compiler (not on MSVC builds), a JDK 16 or newer with its JNI headers,
 Node.js with its `node_api.h` headers (the addon links on Linux, Windows and macOS), and Swift 5.9 or
 newer (not on Windows).
 
@@ -143,9 +145,9 @@ them, each from a configure line of its own:
   `-DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DVCPKG_MANIFEST_FEATURES=tests`.
 - WebAssembly with 64-bit memory (weld's sizes are 64-bit, so there is no wasm32 build):
   `-DVCPKG_OVERLAY_TRIPLETS=cmake/triplets -DVCPKG_TARGET_TRIPLET=wasm64-emscripten` and
-  `-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=cmake/triplets/wasm64-emscripten-toolchain.cmake` and
-  `-DWELD_BUILD_TESTS=OFF` with Emscripten 7, and `-sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1` in the linker flags to run the tool
-  under Node 24 with `--threads 1`.
+  `-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=$PWD/cmake/triplets/wasm64-emscripten-toolchain.cmake` and `-DWELD_BUILD_TESTS=OFF`
+  with Emscripten 7, and `-sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1` in the linker flags to run the tool under Node 24 with
+  `--threads 1`.
 
 `.github/workflows/ci.yml` also has jobs for Windows on arm64, macOS on arm64 (Homebrew's LLVM)
 and FreeBSD; see there for their configure lines. macOS on Intel is not tested. FreeBSD 15's

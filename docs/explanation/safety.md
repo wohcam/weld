@@ -7,8 +7,8 @@ weld is written to apply patches that may be damaged or made up, from a download
 - **Every rule is checked.** A patch that breaks any rule of `FORMAT.md`, a field out of range, a section longer than
   its chunk, a copy outside the old file, is refused with `kInvalidPatch` before or while it applies. `weld::verify`
   checks everything that does not need the old file without applying anything.
-- **Memory is bounded before it is used.** The header states the memory its apply needs; a patch that needs more than
-  `ApplyOptions::memory_limit` is refused with `kLimits` before anything is allocated. A tree patch's manifest is
+- **Memory is bounded before it is used.** The header states the memory its apply needs; a patch that states more than
+  `ApplyOptions::memory_limit` is refused with `kLimits` before that memory is allocated. A tree patch's manifest is
   charged against the same limit as it is read.
 - **Output is bounded.** The output never receives more than the new size the header states, and on error what it
   received is to be discarded.
@@ -16,7 +16,7 @@ weld is written to apply patches that may be damaged or made up, from a download
   hash as it is read unless `verify_old` is off, so a patch for another old file fails with `kOldMismatch` and a wrong
   result with `kNewMismatch`.
 - **Files are replaced whole.** `apply_file` and `diff_file` write under a temporary name and rename on success.
-  `apply_in_place` and `apply_tree` journal each step, so that calling them again after a crash goes on, and with
+  `apply_in_place` and `apply_tree` journal their progress, so that calling them again after a crash goes on, and with
   `flush` a power loss cannot lose what the journal records.
 - **Folder updates stay inside the folder.** `apply_tree` never follows a link or a Windows junction inside the
   folder, refuses paths that would leave it or that are empty, absolute, hold `..` or control characters, and on

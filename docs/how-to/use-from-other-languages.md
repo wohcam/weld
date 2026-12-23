@@ -8,6 +8,7 @@ cmake --preset gcc-release -DWELD_BUILD_SHARED=ON
 cmake --build --preset gcc-release
 ```
 
+Java and Node.js also need their native part, which `-DWELD_TEST_BINDINGS=ON` builds into `build/gcc-release/bindings`.
 The library is `build/gcc-release/src/libweld.so.1` (`weld-1.dll` on Windows, `libweld.1.dylib` on macOS).
 [Bindings](../reference/bindings.md) says how each language finds it.
 
@@ -26,8 +27,9 @@ weld.apply_file("old.bin", "update.weld", "new.bin")
 ```js
 const weld = require('weld-patch');
 
-const patch = await weld.diffAsync(oldData, newData);
-const rebuilt = weld.apply(oldData, patch);
+weld.diffAsync(oldData, newData).then((patch) => {
+  const rebuilt = weld.apply(oldData, patch);
+});
 ```
 
 ## Rust
@@ -65,6 +67,7 @@ let patch = try Weld.diff(old, new)
 let rebuilt = try Weld.apply(old, patch)
 ```
 
-Every binding also offers the file, in-place and folder calls, progress and cancellation; errors become the language's
+Every binding also offers the file, in-place and folder calls, progress and cancellation (in Node.js, of `diffAsync` and
+`applyAsync` only); errors become the language's
 own (`weld.WeldError`, `Result`, `WeldException`, `error`, and so on), carrying the code, the patch offset and the
 detail.

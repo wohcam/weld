@@ -27,8 +27,8 @@ don't trust, and an update that gets interrupted picks up where it left off or r
   when the program sits inside another file.
 - **Archives:** zip, APK, JAR, NuGet, wheel and `.tar.gz` files have their changed members patched uncompressed and
   rebuilt bit for bit, so one changed file doesn't cost you the whole compressed archive.
-- **Safe on hostile input:** every rule of the [format](FORMAT.md) and every hash is checked, memory is limited before
-  anything is allocated, and the reader is fuzzed and sanitized in CI.
+- **Safe on hostile input:** every rule of the [format](FORMAT.md) and every hash is checked, memory is limited up
+  front, and the reader is fuzzed and sanitized in CI.
 - **Crash-safe updates:** update a file in place with a small journal, or a whole folder from a staging area, and
   resume or roll back after a crash.
 - **Everywhere:** Windows, Linux, macOS, FreeBSD, Android and WebAssembly, with a C API and bindings for Python, Rust,

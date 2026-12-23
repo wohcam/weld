@@ -57,7 +57,7 @@ WELD_EXPORT enum class InstructionSet : std::uint8_t {
 	kDalvik = 7,
 };
 
-// What a call is doing when it reports progress. diff runs kSearch, kEncode and kCheck for each patch it tries;
+// What a call is doing when it reports progress. diff runs kSearch and kEncode for each patch it tries, then kCheck;
 // apply, verify and apply_file run kRebuild, which apply_in_place follows with kWrite; diff_tree runs kScan before
 // its diff, and apply_tree kRebuild, kStage and kCommit.
 WELD_EXPORT enum class Phase : std::uint8_t {
@@ -71,8 +71,9 @@ WELD_EXPORT enum class Phase : std::uint8_t {
 	kCommit = 7,
 };
 
-// done of total counts bytes of the new file, or of the new files a tree patch rebuilds, except for kScan, kStage and
-// kCommit, which count entries of the trees. done rises within a phase and is total when the phase ends.
+// done of total counts bytes of the new file, with its streams inflated where the patch rebuilds them, or of the new
+// files a tree patch rebuilds, except for kScan, kStage and kCommit, which count entries of the trees. done rises within
+// a phase.
 WELD_EXPORT struct Progress {
 	Phase phase = Phase::kSearch;
 	std::uint64_t done = 0;
@@ -93,7 +94,7 @@ WELD_EXPORT struct PatchInfo {
 	std::uint32_t hash_size = 0;
 	// Chunks the new file is cut into, each of which a patch codes on its own.
 	std::uint64_t chunks = 0;
-	// Heap bytes apply allocates for this patch.
+	// Heap bytes that applying this patch front to back allocates.
 	std::uint64_t memory = 0;
 	bool executable_aware = false;
 	// For an executable-aware patch: old's format, the blocks of the address map, and how many of old's reference
@@ -138,9 +139,9 @@ WELD_EXPORT struct DiffOptions {
 	Codec codec = Codec::kDefault;
 	// 0 uses every core. The patch does not depend on the thread count.
 	int threads = 0;
-	// Bytes diff aims to stay within besides old and new, or 0 for no budget. It runs fewer threads and zstd
+	// Bytes diff aims to stay within, spans of old and new included, or 0 for no budget. It runs fewer threads and zstd
 	// workers to fit, down to one each, so a budget below what one thread needs is exceeded. The patch does not
-	// depend on the budget, except from diff_file when old and new are larger together than it.
+	// depend on the budget, except for kMax and from diff_file when old and new are larger together than it.
 	std::uint64_t memory_budget = 0;
 	// For executables of one format that weld reads, the balanced profile also codes new against old with its
 	// reference fields moved as new's moved, and keeps the smaller patch; for other files, it does so for the

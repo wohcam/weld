@@ -17,7 +17,7 @@ A call that fails returns a `weld::Error` (in C, a `WELD_ERROR_` code and a `wel
 | `kOldMismatch` | `WELD_ERROR_OLD_MISMATCH` | The old file, or folder, is not the one the patch was made from |
 | `kNewMismatch` | `WELD_ERROR_NEW_MISMATCH` | What the patch rebuilt does not match the hashes it states |
 | `kIo` | `WELD_ERROR_IO` | A read or write failed, of a file or of a callable; a callable that throws counts as one |
-| `kExists` | `WELD_ERROR_EXISTS` | The output exists and overwriting was not asked for |
+| `kExists` | `WELD_ERROR_EXISTS` | The output exists and overwriting was not asked for; or the folder or file holds another update that is unfinished, being rolled back or, for a folder, kept with its backup |
 | `kCancelled` | `WELD_ERROR_CANCELLED` | A stop was requested before the call finished |
 | `kOutOfMemory` | `WELD_ERROR_OUT_OF_MEMORY` | An allocation failed |
 | `kInvalidArgument` | `WELD_ERROR_INVALID_ARGUMENT` | An argument is out of range, such as a level of 23 or an output that is one of the inputs |

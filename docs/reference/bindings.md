@@ -2,7 +2,8 @@
 
 `bindings/` holds bindings over the shared library, `weld::shared`, built with `-DWELD_BUILD_SHARED=ON`. Each finds
 the library through an environment variable or the system's usual search, takes buffers without copying them where
-its language allows, turns errors into the language's own, and offers progress and cancellation. Each offers the C
+its language allows, turns errors into the language's own, and offers progress and cancellation (Node.js in its
+asynchronous calls). Each offers the C
 API's calls under its language's names: diff, apply, inspect and verify on buffers, the file calls, the in-place call
 and the folder calls.
 
@@ -13,7 +14,7 @@ and the folder calls.
 | C# | `Weld.Patch`: class `Weld.Delta` (.NET 8) | `WELD_LIBRARY`, else the usual search for the file of major version 1 | |
 | Go | `github.com/wohcam/weld/bindings/go` | cgo: `CGO_CFLAGS=-I<include folder of a build or install>`, `CGO_LDFLAGS=-L<folder of the library>` | Calls take a `context.Context` for cancellation; not on MSVC builds |
 | Java | `weld.Weld` (JNI) | `WELD_JNI_LIBRARY`, else `System.loadLibrary("weld_jni")` | |
-| Node.js | `weld-patch` | the `weld.node` addon built beside the library, or `WELD_NODE_ADDON` | N-API; `diffAsync` and `applyAsync` return promises |
+| Node.js | `weld-patch` | `WELD_NODE_ADDON`, else `build/weld.node` in the package's folder | N-API; `diffAsync` and `applyAsync` return promises |
 | Swift | `Weld` (SwiftPM) | `swift build -Xcc -I<include folder> -Xlinker -L<folder of the library>` | |
 
 With `-DWELD_TEST_BINDINGS=ON`, ctest runs the tests of each binding whose toolchain is installed (label

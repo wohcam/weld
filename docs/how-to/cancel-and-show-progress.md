@@ -17,11 +17,12 @@ if (!applied && applied.error().code == weld::ErrorCode::kCancelled) {
 
 ## Progress
 
-`weld::Progress{phase, done, total}`: `done` rises within a phase and is `total` when the phase ends.
+`weld::Progress{phase, done, total}`: `done` rises within a phase. The bytes of a patch of an archive are counted
+with its streams inflated.
 
 | Call | Phases | Counts |
 |---|---|---|
-| `diff`, `diff_file` | `kSearch`, `kEncode`, `kCheck`, for each patch it tries | bytes of the new file |
+| `diff`, `diff_file` | `kSearch` and `kEncode` for each patch it tries, then `kCheck` | bytes of the new file |
 | `apply`, `verify` with the old file, `apply_file` | `kRebuild`, at least every MiB or chunk | bytes of the new file |
 | `apply_in_place` | `kRebuild`, then `kWrite` | bytes of the new file |
 | `diff_tree` | `kScan`, then those of `diff` | entries of the trees, then bytes |

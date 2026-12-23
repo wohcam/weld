@@ -33,10 +33,8 @@ step reaches the disk before the next, which surviving a power loss needs.
 
 ## What it costs
 
-On the 15 file pairs of [weld-benchmark](https://github.com/wohcam/weld-benchmark) during development, the journal
-took 1.6 to 4.0 MB: 1.9% to 5% of the new file from about 50 MB up (3.4 MB for the 83 MB `node.exe`), and on smaller
-files about the 2 MiB of one chunk's own reads. The apply took 1.8 to 4 times as long as an apply into a second file,
-and 3.5 to 13 times with `flush`.
+The journal takes only what step 2 saves, which `scratch_limit` bounds. The apply rebuilds the new file twice, once to
+check it and once to write it, so it takes longer than an apply into a second file, and longer still with `flush`.
 
 Patches that rebuild zip and gzip streams (see [Compressed archives](../explanation/compressed-archives.md)) cannot
 be applied in place; `apply_in_place` refuses them with `kUnsupported`. Make such a patch with

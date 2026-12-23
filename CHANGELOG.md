@@ -14,9 +14,9 @@ again.
 - A patch states the old and new sizes and their BLAKE3 hashes, built as a tree over 1 MiB leaves so that they are
   worked out on every core; a patch under 4 KiB states the first 16 of their 32 bytes.
 - The new file is cut into chunks of 2 MiB, or a 64th of the file rounded up to a power of two when that is more,
-  and the patch indexes them:
-  each chunk's section lengths and, but in a patch under 4 KiB, a 16-byte hash of its bytes, so that each chunk can be
-  rebuilt and checked on its own. Groups of chunks store each kind of section in a frame of its own.
+  and the patch indexes them: each chunk's section lengths and, when there are several and the patch is 4 KiB or more, a
+  16-byte hash of its bytes, so that each chunk can be rebuilt and checked on its own. Groups of chunks store each kind
+  of section in a frame of its own.
 - Frames are stored as they are or compressed with zstd, LZMA2 or LZ4 (`DiffOptions::codec`, `weld diff --codec`);
   the header states the codecs a patch uses, so an applier holds only their decoders.
 - Executable-aware patches carry an address map and the rules that turn old into what the copies read; transformed
@@ -29,21 +29,21 @@ again.
 
 - `weld::diff` on spans and `weld::diff_file` on files, which writes through a temporary file and refuses to replace
   an existing output unless asked. `diff` applies its own patch and compares the result before it returns.
-- The balanced profile, the default, sets aside the runs both files share, the inside of the old file's runs of 4 MiB
-  or more of equal 1 KiB blocks, its random-looking bytes that share nothing with the new file, and what the rest
-  repeats when that is much of it, builds a suffix array of the rest of the old file by induced sorting on every core,
-  searches the rest of the new file for the longest matches nearest to where the old file goes on after the last copy
-  or run, weighs copies against literals by how far the bytes around compress and, outside executables, by what zstd
-  can match among the literals, and compresses at level 19 in jobs on up to 32 workers.
+- The balanced profile, the default, sets aside the runs both files share, the inside of the old file's runs of 4 MiB or
+  more of equal 1 KiB blocks, its random-looking bytes that share nothing with the new file, and what the rest repeats
+  when that is much of it, builds a suffix array of the rest of the old file by induced sorting on up to 16 threads,
+  searches the rest of the new file for the longest matches nearest to where the old file goes on after the last copy or
+  run, weighs copies against literals by how far the bytes around compress and, outside executables, by what zstd can
+  match among the literals, and compresses at level 19 in jobs on up to 32 workers a frame.
 - The fast profile (`DiffOptions::profile`, `weld diff --fast`) finds copies at a sample of both files' positions, first
-  the long runs they share and then what lies between, and compresses at level 3, small parts at up to level 12: it diffs
-  two 900 MB Linux source tarballs in about 0.6 s on ten cores. The max profile (`--max`) codes executables against the old
-  file as predicted until the patches no longer shrink, at level 22, with LZMA2 as its default codec, in parts on
-  every thread.
+  the long runs they share and then what lies between, and compresses at level 3, small parts at up to level 12: it
+  diffs two 900 MB Linux source tarballs in about 0.6 s on ten cores. The max profile (`--max`) codes executables
+  against the old file as predicted until two patches in a row are no smaller, eight at most, at level 22, with LZMA2 as
+  its default codec, in parts on every thread.
 - The patch does not depend on the thread count (`DiffOptions::threads`, `--threads`; every core by default).
 - `DiffOptions::memory_budget` (`--memory`) runs fewer threads and zstd workers to stay within a budget; `diff_file`
   drops the files' pages as it reads them and, for files larger together than the budget, cuts smaller chunks and
-  leaves out what would not fit, so two 2 GiB files diff within 72 MiB at `--memory 512`.
+  leaves out what would not fit.
 
 ### Apply
 
@@ -52,11 +52,11 @@ again.
   executable-aware patch, reads the old file through a memory mapping guarded against truncation; `weld::inspect` and
   `inspect_file` for the header.
 - `ApplyOptions::threads` (`weld apply --threads`): `apply` on spans and `apply_file` rebuild the chunks of a patch of
-  several chunks side by side and check each chunk's hash, or else decompress ahead of the copies and write behind
-  them on threads of their own. The old file's hash is checked as it is read (`verify_old`), and the new file's
-  always.
-- `ApplyOptions::memory_limit` refuses a patch that needs more memory before anything is allocated; by default it is
-  a safe share of physical memory.
+  several chunks that rebuilds no compressed streams side by side and check each chunk's hash, or else write the new
+  file behind the copies on a thread of its own. The old file's hash is checked as it is read (`verify_old`), and the
+  new file's always.
+- `ApplyOptions::memory_limit` refuses a patch that states more memory before that memory is allocated; by default it is
+  three quarters of physical memory.
 - `weld::verify`, `verify_file` and `weld verify` check a patch without its old file, or with it rebuild the new file
   without keeping it.
 - `FileOptions::resume` (`weld apply --resume`) keeps an unfinished new file and, next time on Linux and Windows,
@@ -73,16 +73,16 @@ again.
   and RISC-V 64 and ELF32 files of x86 and of ARM, whose code is read as Thumb-2; 64-bit Mach-O files of ARM64 and
   x86-64 and the first ARM64, else x86-64, slice of a Universal file; .NET metadata and IL in PE images;
   WebAssembly modules; and DEX files. weld carries its own x86 instruction length decoder and its own parsers.
-- The rules rewrite old's reference fields by the address map before the copies read them: relative branches and
-  calls (the 2-byte Thumb and compressed RISC-V ones too), RIP-relative and GOT-relative operands, ARM64 ADRP pairs, RISC-V AUIPC pairs and ARM literal pools,
-  relocated, rebased and chained pointers, symbol values, unwind and exception tables, the PE base relocation table,
-  the function, type and global indexes and memory addresses of WebAssembly code, the pool indexes and offsets of a
-  DEX file, and the tokens, heap offsets and RVAs of .NET metadata and IL.
-- Executables inside other files, such as the members of a tar, of a zip that stores them or of any concatenation,
-  are found by their headers, paired with the executable of the old file that the general patch copies the most
-  from, and coded each with an address map of its own, unless their address fields are too few to save a 64th of the
-  patch.
-- `diff` keeps the smallest of the general and executable-aware patches, and does not try when the general patch is
+- The rules rewrite old's reference fields by the address map before the copies read them: relative branches and calls
+  (the 2-byte Thumb and compressed RISC-V ones too), RIP-relative and GOT-relative operands, ARM64 ADRP pairs, RISC-V
+  AUIPC pairs and ARM literal pools, relocated, rebased and chained pointers, symbol values, unwind and exception
+  tables, the PE base relocation table, the function, type and global indexes and memory addresses of WebAssembly code,
+  the pool indexes and offsets of a DEX file, and the tokens, heap offsets and RVAs of .NET metadata and IL.
+- Executables inside other files, such as the members of a tar, of a zip that stores them or of any concatenation, are
+  found by their headers, paired with the executable of the old file that they copy the most from, and coded each with
+  an address map of its own, unless their address fields are too few to save a 64th of the patch.
+- `diff` keeps the smallest of the general and executable-aware patches, or usually makes only the latter where
+  executables are most of large files, and does not try when the general patch is
   under a thousandth of the new file. `DiffOptions::executable_aware` and `weld diff --no-exe` turn it off.
   `PatchInfo` and `weld info` report old's format and instruction set, the executables, the map's blocks and the
   fields apply rewrites.
@@ -112,11 +112,11 @@ again.
 
 ### Interfaces
 
-- The C++ library `weld::weld` with `#include <weld/weld.hpp>`, and the module `weld::module` with `import weld;`.
-  Every function is `noexcept`, and every one that can fail returns `std::expected` with a `weld::Error` (code, the failed system call's code,
-  patch offset, detail), which `weld::error_name` names; an exception inside weld becomes one of those codes. The
-  callbacks for the old file, the patch and the output must return exactly what they report, so a status code passed
-  for a result does not compile.
+- The C++ library `weld::weld` with `#include <weld/weld.hpp>`, and the module `weld::module` with `import weld;`. Every
+  function is `noexcept`, and every one that can fail returns `std::expected` with a `weld::Error` (code, the failed
+  system call's code, patch offset, detail), which `weld::error_name` names; an exception inside weld becomes one of
+  those codes. The callbacks for the old file, the patch and the output must return exactly what they report, so a
+  status code passed for a result does not compile.
 - `DiffOptions::progress` and `ApplyOptions::progress` receive `weld::Progress` with the phase and how far it has
   come; a `std::stop_token` stops a call between chunks, streams, files and phases.
 - A C interface, `weld/c.h`, to every call: errors the caller owns, written whole on every call; options and results
@@ -149,5 +149,5 @@ again.
 - Warnings are errors in weld's own presets only (`WELD_WARNINGS_AS_ERRORS`), so a build from source outside them,
   such as a package manager's, warns instead of failing.
 - A Fedora 44 dev container, `scripts/check.sh` and `scripts/check.ps1`, and CI on GitHub-hosted runners for every
-  push and pull request, each failed job printing the command that reproduces it.
+  push and pull request, the failed job of a preset printing the command that reproduces it.
 - User documentation in `docs/`: a tutorial, how-to guides, explanations and reference pages.

@@ -29,8 +29,8 @@ const auto applied = weld::apply(old_file, read_patch, write_new, {.memory_limit
 The exact return types are checked at compile time, so that a status code such as -1 cannot read as success. The
 callables are called on the calling thread, one at a time; one that throws counts as a failed read or write.
 
-The new file's hash is checked as it is written, so on an error discard what was written. Before anything is
-allocated, `apply` reads the header and refuses with `kLimits` a patch that needs more than `memory_limit` (see
+The new file's hash is checked as it is written, so on an error discard what was written. `apply` reads
+the header first and refuses with `kLimits` a patch that states more than `memory_limit` (see
 [Memory](../explanation/memory.md)); after that, memory does not grow with the patch.
 
 `examples/stream_apply.cpp` is a complete program that applies a patch from a file or from standard input (`-`),

@@ -161,7 +161,7 @@ typedef struct weld_diff_options {
 	weld_progress_fn progress;
 	void *progress_context;
 	weld_cancel *cancel;
-	/* Bytes diff aims to stay within besides old and new, or 0. */
+	/* Bytes diff aims to stay within, old and new included when passed as buffers, or 0. */
 	uint64_t memory_budget;
 } weld_diff_options;
 

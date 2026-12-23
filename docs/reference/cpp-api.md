@@ -53,7 +53,7 @@ failure. An output that is one of the inputs is refused.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `profile` | `Profile::kBalanced` | `kFast` looks for copies at a sample of both files' positions and codes every file the general way; `kMax` codes executables as predicted until the patches no longer shrink, with LZMA2 |
+| `profile` | `Profile::kBalanced` | `kFast` looks for copies at a sample of both files' positions and codes every file the general way; `kMax` codes executables as predicted until two patches in a row are no smaller, eight at most, with LZMA2 |
 | `level` | 0: 19, 3 to 12 for `kFast`, 22 for `kMax` | 1 to 22 for every codec; LZMA2 maps it onto xz's presets 0 to 9 (extreme from 19), and LZ4 runs fast below 3 and high-compression from it |
 | `window_log` | 0: 23 | zstd's window or LZMA2's dictionary, a power of two from 10 to 31 |
 | `codec` | `Codec::kDefault`: LZMA2 for `kMax`, else zstd | `kZstd`, `kLzma2`, `kLz4` or `kRaw`; a frame the codec does not shrink is stored as it is |
@@ -67,9 +67,9 @@ failure. An output that is one of the inputs is refused.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `memory_limit` | 0: a safe share of physical memory, scaling up to three quarters of it | A patch that needs more is refused before anything is allocated |
+| `memory_limit` | 0: three quarters of physical memory, at least 64 MiB | A patch that states more is refused before that memory is allocated |
 | `verify_old` | true | Hash the old file as its bytes are read and check it at the end |
-| `threads` | 0: every core | With more than one, `apply` on spans, and `apply_file` on Linux and Windows with `map_old`, rebuild the chunks of a patch that has several side by side as `memory_limit` allows; the new file is the same either way |
+| `threads` | 0: every core | With more than one, `apply` on spans, and `apply_file` on Linux and Windows with `map_old`, rebuild the chunks of a patch that has several and rebuilds no compressed streams side by side as `memory_limit` allows; the new file is the same either way |
 | `stop`, `progress` | none | |
 
 The new file's hash, and each chunk's, are always checked. On error, what the output received is to be discarded; it
@@ -80,7 +80,7 @@ never receives more than the new file's size.
 | Field | Default | Meaning |
 |---|---|---|
 | `overwrite` | false | Replace an existing output instead of failing with `kExists` |
-| `flush` | false | Flush the output to disk before renaming it into place; on Linux the rename is flushed too |
+| `flush` | false | Flush the output to disk before renaming it into place; outside Windows the rename is flushed too |
 | `map_old` | true | `apply_file` reads the old file through a memory mapping on Linux, and on Windows when it rebuilds chunks side by side or applies an executable-aware patch; other systems ignore it. The mapping's pages count as resident memory up to the old file's size. On Linux the first such call installs a process-wide `SIGBUS` handler, so that an old file truncated during apply is an error rather than a crash; it hands every other `SIGBUS` to the handler that was in place before, and a handler installed later replaces it |
 | `resume` | false | See [Resume an interrupted apply](../how-to/resume-an-apply.md) |
 
@@ -96,8 +96,8 @@ Set option structs by member name: a 1.x release may add members.
 ## Results
 
 `PatchInfo`: `version` (the wire version), `old_size`, `new_size`, `old_hash` and `new_hash` (BLAKE3, as `Hash`, a
-`std::array<std::byte, 32>`), `hash_size` (32, or 16 for a patch under 4 KiB, whose hashes are zero past it),
-`chunks`, `memory` (heap bytes apply allocates), `executable_aware`, and for an executable-aware patch
+`std::array<std::byte, 32>`), `hash_size` (32, or 16 for a patch under 4 KiB, whose hashes are zero past it), `chunks`,
+`memory` (heap bytes that applying it front to back allocates), `executable_aware`, and for an executable-aware patch
 `executable_format`, `instruction_set`, `executable_elements`, `map_blocks`, `changed_fields` and `executable_rules`,
 and for a patch of an archive `compressed_streams`.
 

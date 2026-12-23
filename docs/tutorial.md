@@ -6,7 +6,7 @@ do the same from C++ and for a whole folder.
 ## 1. Build weld
 
 You need the tools of [BUILDING.md](../BUILDING.md): on Linux GCC 16 or Clang 22, CMake 4.5, Ninja and vcpkg, or just
-the [dev container](../BUILDING.md#dev-container); on Windows Visual Studio 2026, from its developer shell.
+the [dev container](../BUILDING.md#dev-container); on Windows Visual Studio 2026, from its developer shell, with ccache.
 
 ```sh
 git clone https://github.com/wohcam/weld
@@ -49,7 +49,7 @@ weld info rg.weld
 ```
 
 `info` reads only the header. It shows the sizes and BLAKE3 hashes of both files, the chunks the new file is cut
-into, `apply memory`, the most memory applying this patch will take, and `executable-aware  yes`: `rg` is an ELF
+into, `apply memory`, the memory that applying it front to back takes, and `executable-aware  yes`: `rg` is an ELF
 program, so weld also coded it with its addresses moved as the new build's moved, and kept that patch because it was
 smaller. See [Executables](explanation/executables.md).
 
@@ -111,8 +111,8 @@ int main()
 
 Install weld from step 1 (`cmake --install build/gcc-release --prefix ~/weld`) and configure with
 `-DCMAKE_PREFIX_PATH="$HOME/weld;<weld>/build/gcc-release/vcpkg_installed/x64-linux"`, or use one of the other ways in
-[Add weld to your build](how-to/add-to-your-build.md). Every call returns a `std::expected`: a value, or a
-`weld::Error` with a code, the patch offset where it was found and a sentence for people.
+[Add weld to your build](how-to/add-to-your-build.md). Run it in `try`, where the two files are. Every call returns a
+`std::expected`: a value, or a `weld::Error` with a code, the patch offset where it was found and a sentence for people.
 
 ## 7. A whole folder
 
@@ -123,8 +123,8 @@ weld tree-apply --backup install rg-tree.weld
 weld rollback install
 ```
 
-`tree-apply` builds the new files beside the old ones, checks them, and only then moves them into place, journaling
-each step; `--backup` keeps what it replaced in `install/.weld-update-<id>`, so `rollback` can put the old folder
+`tree-apply` builds the new files beside the old ones, checks them, and only then moves them into place, journaling its
+progress; `--backup` keeps what it replaced in `install/.weld-update-<id>`, so `rollback` can put the old folder
 back. Delete that folder to keep the update. See [Update a folder](how-to/update-a-folder.md).
 
 ## Next

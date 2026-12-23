@@ -115,7 +115,7 @@ further back than the dictionary that `window_log` gives. The xz document names 
 are what liblzma 5.8.4's raw LZMA2 decoder reads. Codec 3 is one LZ4 frame
 ([the LZ4 frame format](https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md)) with its magic
 number and a maximum block size of 64 KiB, not a skippable frame; a dictionary ID it states is ignored, its blocks
-being decoded with no dictionary, and a content size, content checksum or block checksum it states must match.
+being decoded with no dictionary, and a content size other than 0, content checksum or block checksum it states must match.
 
 ## Frames
 
@@ -275,7 +275,8 @@ patch invalid. A checkpoint is a point where deflate is about to look at its
 next position just after a block began, and holds deflate's state there: that position (`step` after the
 checkpoint before, or after 0), less `back` (0 or 1) where the block began; `flags` bit 0 when a literal is
 pending, bit 1 when the hash chains also hold that position, and bits 2 to 4 the stream's bit count modulo 8;
-the pending match's length and its distance back (`match_back`), the start of zlib's window (`base` times 32768),
+the length of the pending match, 2 without one, and how far before that position the last match that deflate found
+starts (`match_back`: the pending match's distance plus 1, or the position itself when none was found yet), the start of zlib's window (`base` times 32768),
 and the tokens emitted and blocks begun before it (each counted from the checkpoint before). Every position before
 it, or up to it with bit 1, is then in the hash chains, as deflate's slow levels insert them all, so the chains are
 those of the last 32768 of them inserted in order. An applier may rebuild the stream from its start or from any
@@ -346,30 +347,37 @@ a patch that needs more than `ApplyOptions::memory_limit` (or a safe share of ph
 
 weld's differ cuts the new file into chunks of the smallest power of two bytes, from 2 MiB, that
 makes at most 64 of them, puts chunks in a group until its streams reach 32 MiB, and its runs leave
-single zero bytes among `others`. It compresses every frame with one codec, zstd unless
-`DiffOptions::codec` says otherwise, stores a frame's content as it is when the codec does not make
-it smaller, sets the flags bit of the codec when a frame has it, and sets flags bit 1 when the patch
-is under 4096 bytes that way. When old and new are executables of one format and the general patch
-is at least a thousandth of new, it also writes two executable-aware patches and keeps the smallest
-of the three, the earlier on a tie. Otherwise it looks inside old and new for executables of the
-formats the rules read, each as long as its headers say, pairs each of new with the one of old of its
-format that the general patch copies the most bytes from (one of new per one of old), and, when the
-reference fields of the paired executables of old hold at least a 256th of the general patch's
-sections, writes the executable-aware patches with an element per pair whose map is not empty. When new holds the DEFLATE streams of zip
-or gzip members, the general patch is at least a thousandth of new, the streams of new whose bytes old does not hold
-as a stream add up to at least a 64th of the general patch and no memory budget smaller than old and new together
-bounds `diff_file`, it also
-writes a transformed patch whose new streams are those whose bytes old does not hold as a
-stream and whose recipe rebuilds them, and whose old streams are the others of old, leaving as they are streams that inflate to more than 2^30 bytes,
-and keeps it when it is smaller. Each map comes from votes: in each copy of the patch before it,
-a reference field of old other than a RISC-V `cj` and the bytes at the same place in new name an old
-and a new target; each
-old target moves to the new target named most often, targets in a row that move alike form a block,
-and a block named fewer than twice is left out. With `DiffOptions::profile` set to fast it finds
+single zero bytes among `others`. It compresses every frame with one codec, zstd, or LZMA2 with
+`DiffOptions::profile` set to max, unless `DiffOptions::codec` says otherwise, stores a frame's content as it is
+when the codec does not make it smaller, sets the flags bit of the codec when a frame has it, and sets flags bit 1
+when the patch is under 4096 bytes that way.
+
+When old and new are executables of one format and the general patch is at least a thousandth of new, it also writes
+up to two executable-aware patches and keeps the smallest, the earlier on a tie. Large ones, and all with LZMA2, are
+compared at a fast zstd level, and a general patch whose sections take 32 KiB or more and over a twentieth more than
+the first executable-aware patch's is left out. Otherwise it looks inside old and new for executables of the formats
+the rules read, each as long as its headers say, pairs each of new with the one of old of its format that the general
+patch copies the most bytes from (one of new per one of old), and, when the reference fields of the paired executables
+of old hold at least a 256th of the general patch's sections, writes the executable-aware patches with an element per
+pair whose map is not empty. When old and new are both 16 MiB or more and executables make up at least half of new,
+the copies of a quick search can stand in for the general patch, which is then not written.
+
+When new holds the DEFLATE streams of zip or gzip members and no memory budget smaller than old and new together
+bounds `diff_file`, it first codes the streams of new whose bytes old does not hold as a stream both as they are and
+inflated, as a quick diff would. When inflating looks to save more than a 64th of what they take and more than a 512th
+of the whole patch's likely size, it writes a transformed patch instead of the others. The patch's new streams are
+those that are larger inflated, look less than 2.5 times as large that way with their recipe and have a recipe that
+rebuilds them; its old streams are those that these copy more from than the streams left as they are do. Streams that
+inflate to more than 2^30 bytes stay as they are.
+
+Each map comes from votes: in each copy of the patch or quick search before it, a reference field of old, but for
+those of some kinds such as RISC-V `cj` and `auipc`, ARM64 `adrp` and Mach-O symbols, and the bytes at the same place
+in new name an old and a new target; each old target moves to the new target named most often, targets in a row that
+move alike form a block, and a block named fewer than twice is left out. With `DiffOptions::profile` set to fast it finds
 copies at a sample of the positions of old and new and writes the general patch only; set to max, it writes
-executable-aware patches until a map repeats the one before it, up to eight. With a memory budget
-smaller than old and new together, `diff_file` cuts smaller chunks and may leave out the search or
-the executable-aware patches. None of this is part of the format: an applier accepts any
+executable-aware patches until a map repeats the one before it or two in a row are no smaller, up to eight. With a
+memory budget smaller than old and new together, `diff_file` cuts smaller chunks, searches with the fast profile as
+with the balanced one, and may leave out the search or the executable-aware patches. None of this is part of the format: an applier accepts any
 `chunk_size`, any grouping of the chunks, any valid runs and any valid map.
 
 ## Tree patches
@@ -526,7 +534,7 @@ memory size of more than 0 that does not wrap adds its addresses to the targets;
 `PT_GNU_EH_FRAME` gives a range of its offset and file size. Section names are read from section
 `e_shstrndx` when it lies inside the file. Every section but an `SHT_NOBITS` one, which has no
 bytes in the file, lies inside the file, and no section's address plus its size (`sh_size`, also for an
-`SHT_NOBITS` one) wraps, in 64 bits for ELF32 as for ELF64; everywhere else an `SHT_NOBITS` section's size is 0. A
+`SHT_NOBITS` one) wraps, in 64 bits for ELF32 as for ELF64; everywhere else but for section `e_shstrndx` an `SHT_NOBITS` section's size is 0. A
 section is
 code when it is `SHT_PROGBITS` with `SHF_EXECINSTR`, and *allocated* with `SHF_ALLOC`. `.eh_frame`
 and `.eh_frame_hdr` are the last sections of those names with a size of more than 0; with no
@@ -554,7 +562,8 @@ plus memory size (at 32) does not wrap; a segment with a memory size of more tha
 protection (at 60) other than 0 adds its addresses to the targets, and the first segment with file
 offset 0 and a file size of more than 0 gives the *header address*. A section's address is at 32,
 its size at 40 and its file offset at 48 (4 bytes); a section whose type (low byte of its flags at
-64) is 1, 0xC or 0x12 has no bytes in the file, and every other one's bytes lie inside the file. No
+64) is 1, 0xC or 0x12 has no bytes in the file, though its offset is not past the file's end, and every other one's
+bytes lie inside the file. No
 section's address plus size wraps. A section is code when its flags have 0x80000000 or 0x400; every
 section is allocated. `__eh_frame` and `__unwind_info` are the last sections of those names with
 bytes. `LC_SYMTAB` (0x2, at least 24 bytes) gives the symbol table, `nsyms` (at 12) 16-byte entries
@@ -564,15 +573,15 @@ last `LC_DYLD_CHAINED_FIXUPS` (0x80000034, at least 16 bytes) the chains of fixu
 size at 12), each used when it lies inside the file.
 
 The rebase opcodes are read in order, an opcode byte's high 4 bits naming it and its low 4 bits
-`imm`, with uleb128 values of at most 64 bits that end inside the opcodes: 0x10 sets the type to
+`imm`, with uleb128 values of at most 10 bytes, taken modulo 2^64, that end inside the opcodes: 0x10 sets the type to
 `imm`; 0x20 picks the `imm`-th segment and sets the offset to a value; 0x30 adds a value to the
 offset; 0x40 adds `imm * 8`; 0x50 rebases `imm` times; 0x60 rebases a value's count of times; 0x70
 reads a value, then rebases and adds it; 0x80 reads a count and a skip, then that many times rebases and adds the
 skip. A rebase of type 1 at the segment's file offset plus the offset is a relocated place; every
 rebase then adds 8 to the offset. The walk ends at the end of the opcodes, at any other opcode, at a
-value that does not end inside them, at a segment that does not exist, at a rebase before a
+value that does not end inside them or in 10 bytes, at a segment that does not exist, at a rebase before a
 segment is picked or whose 8 bytes do not lie inside its segment's file bytes, and after as many
-rebases as the file has whole 8-byte words.
+rebases as the whole file, a Universal one included, has whole 8-byte words.
 
 The chains of fixups start with a 28-byte header inside them; the 4 bytes at 4 give the offset of
 the starts, whose first 4 bytes, inside the fixups, are a segment count; one 4-byte offset per
@@ -587,14 +596,14 @@ the pointer at the segment's file offset plus the page's index times the page si
 inside the segment's file bytes, else the chain ends; when its bind bit is clear it is a *chained place* of the
 segment's format; a `next` of 0 ends the chain, and otherwise the position moves on `next` strides. Every page start
 read and every pointer read counts, and the walk of all the chains ends after as many of them as the
-file has whole 4-byte words.
+whole file, a Universal one included, has whole 4-byte words.
 
 **WebAssembly.** The 4 bytes at 4 are 1 (`exe_format` 11). Sections follow from offset 8 to the
 end of the file: an id byte, a size and as many bytes, which lie inside the file. Numbers in a
 module are LEB128, as [the WebAssembly specification](https://webassembly.github.io/spec/core/binary/values.html)
 encodes them: unsigned ones (u) and signed ones (s) of at most 5 bytes, 10 where a value has 64
 bits, each ending at its first byte below 0x80; a number that does not end within its limit and
-the bytes being read stops that reading. A section of 0 bytes counts as absent. Of each section id the last one is read: 2 (imports), 3
+the bytes being read stops that reading. Of each section id the last one is read, and counts as absent when it has 0 bytes: 2 (imports), 3
 (functions), 5 (memories), 6 (globals), 7 (exports), 8 (start), 9 (elements), 10 (code) and 11
 (data); and of the custom sections (id 0) whose name (a u size, then its bytes) is `name`, the
 last one's bytes after its name. Old is not read as WebAssembly unless these read to their ends:
@@ -981,7 +990,8 @@ A WebAssembly or DEX `leb` or `sleb` field takes `project(target)` less its spac
 for uleb128p1) as a number of its own `n` bytes, every byte but the last with bit 7 set, when it
 fits them: below `2^(7n)` for `leb`, from `-2^(7n - 1)` to `2^(7n - 1) - 1` for `sleb`; a `lebdelta`
 field takes `project(target) - project(anchor)` that way; an `index` field takes `project(target)`
-less its space's base in its own `b` bytes when it is below `2^(8b)`; a `coded` field takes its
+less its space's base, or for an index of a .NET table less the base of that table's tokens, in its own `b` bytes when
+it is below `2^(8b)`; a `coded` field takes its
 row, `project(target)` less the base of its table's tokens, when that is from 1 to `2^24 - 1`,
 shifted left by its family's tag bits with its tag in them, when that fits its own bytes. Otherwise
 a field keeps its bytes.
@@ -1034,7 +1044,8 @@ field.
 program header (2 for a PE file's target range, even when it is empty), 1 per possible relocated
 place, whether it maps or not (every `DIR64` entry of a PE file, `HIGHLOW` in PE32; every place an ELF `SHT_RELR`
 entry relocates and every RELATIVE entry), 1 per PE function entry, x86-64 or ARM64, and 1 more per
-entry of an x86-64 file, whose instruction sweep holds each entry's start, and for ELF 2 per
+entry of an x86-64 file, unless it has .NET metadata and no native code, whose instruction sweep holds each entry's
+start, and for ELF 2 per
 CIE, 1 per FDE, and, in an x86 or x86-64 file only, 1 per `pc_begin` read above whose own offset maps
 back to an address, for the sweep, counted before repeated starts and starts that map to no offset
 are dropped. A PE file whose base
