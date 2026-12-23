@@ -13,8 +13,8 @@
 #include <optional>
 #endif
 
-// The second build is zstd 1.5.7's decoder, and contexts and errors pass between the two builds' functions.
-static_assert(ZSTD_VERSION_NUMBER == 10507, "the zstd library must be the version in third_party/zstd");
+// The second build is zstd 1.6.0's decoder, and contexts and errors pass between the two builds' functions.
+static_assert(ZSTD_VERSION_NUMBER == 10600, "the zstd library must be the version in third_party/zstd");
 
 #if WELD_ZSTD_BMI2
 // NOLINTBEGIN(readability-identifier-naming)

@@ -75,7 +75,7 @@ Pull requests that break these rules are closed.
 | `.devcontainer/` | A Fedora 44 dev container with CI's Linux tools and weld's dependencies built ahead |
 | `scripts/` | `check.sh` and `check.ps1`, which run the key presets before a commit |
 | `cmake/` | Toolchain checks, warnings and sanitisers, package config template, coverage report, a vcpkg triplet for WebAssembly |
-| `third_party/zstd/` | zstd 1.5.7's decoder sources, built a second time for BMI2 |
+| `third_party/zstd/` | zstd 1.6.0's decoder sources, built a second time for BMI2 |
 | `.github/workflows/` | CI on GitHub-hosted runners for pull requests and pushes: formatting and layout, every preset on Windows and Linux, the bindings, the dev container and the platforms of `BUILDING.md` |
 
 ## Conduct and licence

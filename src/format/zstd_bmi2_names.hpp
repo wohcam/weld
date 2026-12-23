@@ -61,8 +61,6 @@
 #define ZSTD_compress_usingCDict weld_bmi2_ZSTD_compress_usingCDict
 #define ZSTD_compress_usingCDict_advanced weld_bmi2_ZSTD_compress_usingCDict_advanced
 #define ZSTD_compress_usingDict weld_bmi2_ZSTD_compress_usingDict
-#define ZSTD_copyCCtx weld_bmi2_ZSTD_copyCCtx
-#define ZSTD_copyDCtx weld_bmi2_ZSTD_copyDCtx
 #define ZSTD_createCCtx weld_bmi2_ZSTD_createCCtx
 #define ZSTD_createCCtxParams weld_bmi2_ZSTD_createCCtxParams
 #define ZSTD_createCCtx_advanced weld_bmi2_ZSTD_createCCtx_advanced
@@ -150,6 +148,7 @@
 #define ZSTD_initStaticDDict weld_bmi2_ZSTD_initStaticDDict
 #define ZSTD_initStaticDStream weld_bmi2_ZSTD_initStaticDStream
 #define ZSTD_insertBlock weld_bmi2_ZSTD_insertBlock
+#define ZSTD_isDeterministicBuild weld_bmi2_ZSTD_isDeterministicBuild
 #define ZSTD_isFrame weld_bmi2_ZSTD_isFrame
 #define ZSTD_isSkippableFrame weld_bmi2_ZSTD_isSkippableFrame
 #define ZSTD_maxCLevel weld_bmi2_ZSTD_maxCLevel
