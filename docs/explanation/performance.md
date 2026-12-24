@@ -21,7 +21,8 @@ settings, on an AMD Ryzen AI 9 365 laptop (10 cores, 20 threads) with 32 GB of R
 ## The settings
 
 Each tool ran at three settings of its own: its fastest, the one it is usually run with, and the one for its smallest
-patch.
+patch. The others were the latest releases in December 2026: HDiffPatch 5.1.3, zstd 1.6.0, xdelta3 3.3.0 and bsdiff4
+1.4.4, and bidiff's newest commit, since its only release is from 2020.
 
 | Tier | weld | HDiffPatch | bidiff | zstd `--patch-from` | xdelta3 | bsdiff |
 |---|---|---|---|---|---|---|
@@ -46,11 +47,11 @@ pages of files a tool maps into memory as well as what it allocates.
 
 | Tool | Settings | Patch size | Smallest on | Diff time | Apply time | Peak diff memory | Peak apply memory |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **weld** | `diff --fast` | **804.7 MB** | **19 pairs** | **11.5 s** | **2.64 s** | 3,129 MiB | 2,810 MiB |
-| bidiff | defaults | 804.8 MB | 0 | 15.0 s | 3.04 s | 3,778 MiB | 2,770 MiB |
-| zstd | `-3 --long=31` | 958.0 MB | 1 | 18.5 s | 6.42 s | 2,877 MiB | 2,747 MiB |
-| HDiffPatch | `-s-64 -SD -c-zstd-3-23` | 965.7 MB | 13 | 42.0 s | 7.31 s | 569 MiB | 21 MiB |
-| xdelta3 | `-1` | 1,165.2 MB | 1 | 364.9 s | 47.87 s | 182 MiB | 102 MiB |
+| **weld** | `diff --fast` | **760.0 MB** | **31 pairs** | **7.9 s** | **2.32 s** | 2,875 MiB | 2,769 MiB |
+| bidiff | defaults | 804.8 MB | 0 | 15.3 s | 3.19 s | 3,779 MiB | 2,772 MiB |
+| zstd | `-3 --long=31` | 958.0 MB | 1 | 19.7 s | 8.50 s | 2,876 MiB | 2,747 MiB |
+| HDiffPatch | `-s-64 -SD -c-zstd-3-23` | 965.7 MB | 1 | 42.4 s | 7.49 s | 571 MiB | 22 MiB |
+| xdelta3 | `-1` | 1,165.2 MB | 1 | 365.7 s | 47.57 s | 182 MiB | 103 MiB |
 
 ### Standard
 
@@ -59,22 +60,22 @@ Linux tarball.
 
 | Tool | Settings | Patch size | Smallest on | Diff time | Apply time | Peak diff memory | Peak apply memory |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **weld** | defaults | **472.9 MB** | **28 pairs** | 418.5 s | 13.10 s | 6,616 MiB | 2,624 MiB |
-| HDiffPatch | `-m-6 -SD -c-zstd-19-23` | 726.8 MB | 1 | 253.7 s | 7.26 s | 1,575 MiB | 21 MiB |
-| bsdiff | bsdiff4 | 757.0 MB | 2 | 4,504.8 s | 65.29 s | 11,368 MiB | 1,904 MiB |
-| zstd | `-19 --long=31` | 759.4 MB | 1 | 1,420.0 s | 5.33 s | 1,948 MiB | 1,270 MiB |
-| bidiff | defaults | 797.7 MB | 0 | **13.1 s** | **2.44 s** | 1,789 MiB | 1,565 MiB |
-| xdelta3 | `-9` | 952.9 MB | 1 | 597.2 s | 31.52 s | 423 MiB | 102 MiB |
+| **weld** | defaults | **469.5 MB** | **31 pairs** | 87.6 s | 7.14 s | 5,654 MiB | 1,376 MiB |
+| HDiffPatch | `-m-6 -SD -c-zstd-19-23` | 726.8 MB | 1 | 254.4 s | 7.49 s | 1,576 MiB | 22 MiB |
+| bsdiff | bsdiff4 | 756.5 MB | 1 | 4,629.5 s | 63.92 s | 11,369 MiB | 1,905 MiB |
+| zstd | `-19 --long=31` | 759.4 MB | 0 | 1,405.5 s | 7.07 s | 1,947 MiB | 1,269 MiB |
+| bidiff | defaults | 797.7 MB | 0 | **13.4 s** | **2.59 s** | 1,790 MiB | 1,565 MiB |
+| xdelta3 | `-9` | 952.9 MB | 0 | 601.9 s | 31.59 s | 424 MiB | 102 MiB |
 
 ### Max
 
 | Tool | Settings | Patch size | Smallest on | Diff time | Apply time | Peak diff memory | Peak apply memory |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **weld** | `diff --max` | **469.0 MB** | **27 pairs** | 1,433.4 s | 18.63 s | 7,613 MiB | 2,770 MiB |
-| zstd | `--ultra -22 --long=31` | 708.6 MB | 3 | 4,309.2 s | 6.40 s | 4,416 MiB | 2,747 MiB |
-| HDiffPatch | `-m-6 -SD -c-lzma2-9-16m` | 718.4 MB | 3 | **249.2 s** | 24.54 s | 1,674 MiB | 29 MiB |
-| bidiff | `--max` | 765.5 MB | 0 | 637.4 s | **3.04 s** | 3,810 MiB | 2,770 MiB |
-| xdelta3 | `-9 -B <old size>` | 842.2 MB | 1 | 555.5 s | 31.55 s | 10,328 MiB | 2,067 MiB |
+| **weld** | `diff --max` | **465.9 MB** | **33 pairs** | **219.7 s** | 12.31 s | 5,662 MiB | 2,767 MiB |
+| zstd | `--ultra -22 --long=31` | 708.6 MB | 0 | 4,208.0 s | 8.97 s | 4,415 MiB | 2,747 MiB |
+| HDiffPatch | `-m-6 -SD -c-lzma2-9-16m` | 718.4 MB | 1 | 250.5 s | 24.86 s | 1,675 MiB | 29 MiB |
+| bidiff | `--max` | 765.5 MB | 0 | 636.6 s | **3.18 s** | 3,811 MiB | 2,772 MiB |
+| xdelta3 | `-9 -B <old size>` | 842.2 MB | 0 | 563.5 s | 31.71 s | 10,328 MiB | 2,068 MiB |
 
 ## Large pairs
 
@@ -84,51 +85,48 @@ and diff time at the standard settings, the smallest patch in bold:
 
 | Pair | New file | weld | HDiffPatch | bidiff | zstd | xdelta3 | bsdiff |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Linux 5.3.13 to 5.4, bidiff's pair | 938 MB | **3.8 MB**, 3.4 s | 4.0 MB, 14.6 s | 7.1 MB, 1.2 s | 4.3 MB, 231 s | 4.7 MB, 13.8 s | 5.3 MB, 535 s |
-| Linux 5.15.80 to 5.19.9, HDiffPatch's pair | 1,270 MB | 12.3 MB, 7.4 s | 12.4 MB, 29.6 s | 21.4 MB, 2.1 s | **12.0 MB**, 295 s | 139.5 MB, 209 s | |
-| Ubuntu 22.04.3 to 22.04.4 server ISO | 2,104 MB | 1,192.3 MB, 798 s | 1,194.4 MB, 116 s | 1,203.2 MB, 7.8 s | **1,123.4 MB**, 499 s | 1,220.9 MB, 393 s | |
-| Raspberry Pi OS Lite image | 2,756 MB | 14.1 MB, 44.5 s | **14.0 MB**, 25.6 s | 18.1 MB, 3.1 s | | 325.1 MB, 223 s | |
-| Xonotic 0.8.5 to 0.8.6 | 1,355 MB | **85.9 MB**, 103 s | 115.4 MB, 31.0 s | 123.9 MB, 2.7 s | 118.6 MB, 137 s | 125.8 MB, 60.7 s | |
+| Linux 5.3.13 to 5.4, bidiff's pair | 938 MB | **3.1 MB**, 3.0 s | 4.0 MB, 14.6 s | 7.1 MB, 1.2 s | 4.3 MB, 217 s | 4.7 MB, 13.8 s | 5.2 MB, 537 s |
+| Linux 5.15.80 to 5.19.9, HDiffPatch's pair | 1,270 MB | **11.5 MB**, 6.9 s | 12.4 MB, 29.7 s | 21.4 MB, 2.1 s | 12.0 MB, 291 s | 139.5 MB, 213 s | |
+| Ubuntu 22.04.3 to 22.04.4 server ISO | 2,104 MB | 1,192.6 MB, 33.4 s | 1,194.4 MB, 117 s | 1,203.2 MB, 7.9 s | **1,123.4 MB**, 508 s | 1,220.9 MB, 395 s | |
+| Raspberry Pi OS Lite image | 2,756 MB | **9.8 MB**, 8.8 s | 14.0 MB, 25.6 s | 18.1 MB, 3.1 s | | 325.1 MB, 226 s | |
+| Xonotic 0.8.5 to 0.8.6 | 1,355 MB | **85.7 MB**, 26.3 s | 115.4 MB, 32.4 s | 123.9 MB, 2.7 s | 118.6 MB, 137 s | 125.8 MB, 61.3 s | |
 
-- weld made the smallest patch of bidiff's kernel pair and of Xonotic, whose game data are zip archives whose streams
-  it rebuilds. zstd made the smallest of HDiffPatch's kernel pair, by 3%, and of the Ubuntu ISO, 1,123 MB against
-  weld's 1,192 MB; HDiffPatch made the smallest of the Raspberry Pi image, by under 1%.
+- weld made the smallest patch of four of the five. Xonotic's game data are zip archives whose streams it rebuilds, and
+  its patch of the Raspberry Pi image is 30% smaller than HDiffPatch's. zstd made the smallest of the Ubuntu ISO,
+  1,123 MB against weld's 1,193 MB.
 - The Ubuntu ISO is mostly a compressed file system that no tool reads inside, so every patch is over half the new
-  file. weld took 13 minutes to diff it, HDiffPatch 2 minutes and bidiff 8 seconds.
-- At these sizes weld needs far more memory than the others. Its standard diff peaked at 20.8 GiB on the Ubuntu ISO,
-  against HDiffPatch's 4.2 GiB, and at 15.6 and 18.5 GiB on the Raspberry Pi image and Xonotic; its max diff of the
-  ISO at 23.5 GiB.
-- At the other settings zstd came out ahead in total, on the four pairs it ran: its fast patches came to 1,285 MB
-  against weld `--fast`'s 1,749 MB, the largest, and its max patches to 1,254 MB against weld `--max`'s 1,290 MB,
-  most of the difference being the Ubuntu ISO. weld's max diff of the ISO took 46 minutes.
+  file. weld took 33 seconds to diff it, HDiffPatch 2 minutes and bidiff 8 seconds.
+- At these sizes weld needs far more memory than most. Its standard diff peaked at 11.7 GiB on the Ubuntu ISO, against
+  HDiffPatch's 4.2 GiB, and at 8.0 and 9.6 GiB on the Raspberry Pi image and Xonotic.
+- At the other settings zstd came out ahead in total, on the four pairs it ran, because of the Ubuntu ISO: its fast
+  patches came to 1,285 MB against weld `--fast`'s 1,339 MB, and its max patches to 1,254 MB against weld `--max`'s
+  1,287 MB. On each of the other pairs weld's patch was the smallest at every setting.
 
 ## What this shows, losses included
 
-- At its standard and max settings, weld's patches were the smallest in total by a wide margin: 473 MB against
-  HDiffPatch's 727 MB, and 469 MB against zstd's 709 MB at max. That holds on the other tools' own data: on the field
-  pairs alone, 459 MB against HDiffPatch's 707 MB.
+- weld's patches were the smallest in total at every setting: 470 MB against HDiffPatch's 727 MB at standard, and
+  466 MB against zstd's 709 MB at max. That holds on the other tools' own data: on the field pairs alone, 456 MB
+  against HDiffPatch's 707 MB.
 - The gap is widest where weld reads inside the files. On Chrome, `chrome.dll`, Firefox's `libxul` and Courgette's
-  test programs its patches were 2.1 to 4.5 times smaller than HDiffPatch's, through
-  [executable-aware](executables.md) coding. On the Android APK it made 9.3 MB where every other tool made about
-  80 MB, and on the Debian ISO 159 MB against 227 to 292 MB, by rebuilding the
+  test programs its patches were 2.2 to 4.6 times smaller than HDiffPatch's, through
+  [executable-aware](executables.md) coding. On the Android APK it made 8.9 MB where every other tool made about
+  80 MB, and on the Debian ISO 159 MB against 227 to 293 MB, by rebuilding the
   [compressed streams](compressed-archives.md) inside.
-- Where there is nothing inside to read, the tools are close, and other tools won pairs: at standard settings bsdiff
-  on the LLVM and WordPress tarballs (by 1.4 and 1.2 times), HDiffPatch on the CMake build that barely changed
-  (108 bytes against 231), xdelta3 on `sqlite3.c` and zstd on `zstd.tar` (by 9% and 1%); at max, also zstd on the
-  PostgreSQL and FFmpeg tarballs and HDiffPatch on curl and MicroPython, by 1 to 3%.
-- `--fast` diffs faster than bidiff (11.5 s against 15.0 s), for the same total (805 MB each), and made the smallest
-  fast patch on 19 pairs. On source tarballs, though, its hash index finds less than HDiffPatch's fast mode: 13.8 MB
-  against 5.1 MB on the Linux tarball, and 1.3 to 5.3 times larger on all 10 source tarballs. It also codes
-  compressed streams as they are, so the APK and ISO gains need the standard setting.
-- weld is not the fastest to diff at its standard and max settings. bidiff diffed the 33 pairs in 13 s, for patches
-  1.7 times the size; HDiffPatch in 254 s against weld's 419 s, 215 s of it on the Debian ISO. `--max` took 24
-  minutes for patches 1.6% smaller than the standard setting's.
-- weld applied the core pairs about as fast as any tool (0.38 s against bidiff's 0.35 s and HDiffPatch's 0.68 s), but
-  over all 33 it was slower than three of the others, 13.1 s against bidiff's 2.4 s and HDiffPatch's 7.3 s: the
-  Debian ISO and the APK, whose streams it rebuilds, took 7.6 and 2.0 s of that.
-- weld uses the most memory. Its diff peaked at 6.5 GiB, on the Debian ISO, where HDiffPatch's peaked at 1.5 GiB,
-  and HDiffPatch applied everything in 21 MiB, where weld's apply by default rebuilds chunks side by side on every
-  core: see below.
+- Where there is nothing inside to read, the tools are close: on the Linux, PostgreSQL, FFmpeg, curl and Wine tarballs
+  weld's standard patches were 5 to 12% smaller than HDiffPatch's. Other tools won two pairs there: bsdiff the LLVM
+  tarball, by 1.1 times, and HDiffPatch the CMake build that barely changed, 108 bytes against 224. At max only the
+  CMake build went to another tool.
+- `--fast` diffs about twice as fast as bidiff (7.9 s against 15.3 s), for 6% less in total (760 MB against 805 MB),
+  and made the smallest fast patch on 31 of the 34 pairs. It codes compressed streams as they are, so the APK and ISO
+  gains need the standard setting: zstd's fast patch of the Debian ISO was smaller, 228 MB against 290 MB.
+- At its standard setting weld diffed the 33 pairs in 88 s, against HDiffPatch's 254 s. Only bidiff was faster, 13 s for
+  patches 1.7 times the size. `--max` took 2.4 times as long as the standard setting, for patches 1.5% smaller.
+- weld applied the core pairs about as fast as any tool (0.41 s against bidiff's 0.39 s and HDiffPatch's 0.71 s). Over
+  all 33 it took 7.1 s, as zstd did, against bidiff's 2.6 s and HDiffPatch's 7.5 s: the Debian ISO and the APK, whose
+  streams it rebuilds, took 2.6 and 1.2 s of that.
+- weld needs a lot of memory. Its standard diff peaked at 5.5 GiB, on the Debian ISO, where HDiffPatch's peaked at
+  1.5 GiB; only bsdiff needed more. HDiffPatch applied everything in 22 MiB, where weld's apply by default rebuilds
+  chunks side by side on every core: see below.
 
 ## Apply memory
 
@@ -139,19 +137,19 @@ where that changes how weld applies:
 
 | Pair | The patch states | Default apply | Default peak | Limited apply | Limited peak |
 |---|---:|---:|---:|---:|---:|
-| `node-linux` | 61 MiB | 0.09 s | 270 MiB | 0.21 s | 174 MiB |
-| `chrome.dll` | 189 MiB | 0.29 s | 709 MiB | 0.50 s | 390 MiB |
-| Linux 6.6 to 6.7 tarball | 65 MiB | 0.49 s | 2,770 MiB | 1.97 s | 69 MiB |
-| Linux 5.15.80 to 5.19.9 tarball | 80 MiB | 0.44 s | 2,388 MiB | 2.50 s | 83 MiB |
-| Debian cloud VM image | 55 MiB | 0.22 s | 1,224 MiB | 0.69 s | 59 MiB |
-| OBS Studio PDBs | 43 MiB | 0.10 s | 527 MiB | 0.62 s | 47 MiB |
+| `node-linux` | 60 MiB | 0.09 s | 270 MiB | 0.21 s | 173 MiB |
+| `chrome.dll` | 188 MiB | 0.28 s | 709 MiB | 0.50 s | 389 MiB |
+| Linux 6.6 to 6.7 tarball | 64 MiB | 0.39 s | 2,769 MiB | 1.89 s | 68 MiB |
+| Linux 5.15.80 to 5.19.9 tarball | 78 MiB | 0.36 s | 2,388 MiB | 2.09 s | 83 MiB |
+| Debian cloud VM image | 55 MiB | 0.21 s | 1,225 MiB | 0.70 s | 59 MiB |
+| OBS Studio PDBs | 43 MiB | 0.09 s | 527 MiB | 0.55 s | 48 MiB |
 
-The limit cut weld's peak 1.6 to 40 times, for an apply 1.7 to 6 times as long.
+The limit cut weld's peak 1.6 to 40 times, for an apply 1.8 to 6 times as long.
 
-A patch that rebuilds compressed streams states far more, since it holds each rebuilt stream whole: 787 MiB for the
-APK, 1.2 GiB for VS Code, 2.7 GiB for the Debian ISO, 4.5 GiB for Xonotic, 6.3 GiB for the Ubuntu ISO and 7.8 GiB for
-the Raspberry Pi image. By default apply refuses a patch that states more than a safe share of the machine's
-memory. `--no-streams` codes the streams as they are, for a larger patch.
+A patch that rebuilds compressed streams usually states more, since apply holds the old file's streams inflated and
+those of the new file it has yet to write: 299 MiB for VS Code, 671 MiB for the APK, 843 MiB for Xonotic and 916 MiB
+for the Debian ISO. By default apply refuses a patch that states more than a safe share of the machine's memory.
+`--no-streams` codes the streams as they are, for a larger patch.
 [Memory](memory.md) has the details.
 
 ## Per pair

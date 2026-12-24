@@ -16,7 +16,7 @@
 
 weld lets you send your users only what changed between two versions of your software. It makes a patch that turns
 the old file, or a whole folder, into the new one, and because it looks inside programs and the archives they ship
-in, its patches come out about a third smaller than bsdiff's, HDiffPatch's or zstd's on real releases
+in, its patches come out over a third smaller than bsdiff's, HDiffPatch's or zstd's on real releases
 ([the numbers are below](#how-it-compares)). It works on any pair of files, too, like bsdiff or xdelta.
 
 weld is a C++23 library and command-line tool. Its patches are safe to apply even when they come from somewhere you
@@ -59,22 +59,21 @@ memory at the standard one:
 
 | Tool | Fast | Standard | Max | Diff time | Apply time | Peak diff memory | Peak apply memory |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **weld 1.0.0** | **804.7 MB** | **472.9 MB** | **469.0 MB** | 419 s | 13.1 s | 6,616 MiB | 2,624 MiB |
-| HDiffPatch | 965.7 MB | 726.8 MB | 718.4 MB | 254 s | 7.3 s | 1,575 MiB | **21 MiB** |
-| bsdiff | | 757.0 MB | | 4,505 s | 65.3 s | 11,368 MiB | 1,904 MiB |
-| zstd `--patch-from` | 958.0 MB | 759.4 MB | 708.6 MB | 1,420 s | 5.3 s | 1,948 MiB | 1,270 MiB |
-| bidiff | 804.8 MB | 797.7 MB | 765.5 MB | **13 s** | **2.4 s** | 1,789 MiB | 1,565 MiB |
-| xdelta3 | 1,165.2 MB | 952.9 MB | 842.2 MB | 597 s | 31.5 s | **423 MiB** | 102 MiB |
+| **weld 1.0.0** | **760.0 MB** | **469.5 MB** | **465.9 MB** | 88 s | 7.1 s | 5,654 MiB | 1,376 MiB |
+| HDiffPatch | 965.7 MB | 726.8 MB | 718.4 MB | 254 s | 7.5 s | 1,576 MiB | **22 MiB** |
+| bsdiff | | 756.5 MB | | 4,629 s | 64 s | 11,369 MiB | 1,905 MiB |
+| zstd `--patch-from` | 958.0 MB | 759.4 MB | 708.6 MB | 1,405 s | 7.1 s | 1,947 MiB | 1,269 MiB |
+| bidiff | 804.8 MB | 797.7 MB | 765.5 MB | **13 s** | **2.6 s** | 1,790 MiB | 1,565 MiB |
+| xdelta3 | 1,165.2 MB | 952.9 MB | 842.2 MB | 602 s | 32 s | **424 MiB** | 102 MiB |
 
 The standard column covers 33 of the pairs: bsdiff cannot hold the 1.4 GB Linux tarball in memory. weld's patches are
-the smallest in total at every setting, though bidiff ties it at fast, and the smallest on 28 of the 33 pairs at
-standard; the gap is widest on programs and on the archives and images it reads inside, 8.6 times smaller than any
-other tool's on the Android app. It is not the fastest: bidiff diffs about 30 times faster for patches 1.7 times the
-size, HDiffPatch diffs and applies faster, and weld uses the most memory, up to 6.5 GiB to diff a 660 MB ISO. On five
-pairs of 0.9 to 2.8 GB it made the smallest patch of two, and zstd a smaller one of a 2.1 GB Ubuntu ISO, which weld
-took 13 minutes and 21 GiB to diff. [Performance](docs/explanation/performance.md) has every setting, the large
-pairs, the losses and how to check it: the run and its harness are public in
-[weld-benchmark](https://github.com/wohcam/weld-benchmark).
+the smallest in total at every setting, and the smallest on 31 of the 33 pairs at standard; the gap is widest on
+programs and on the archives and images it reads inside, 9 times smaller than any other tool's on the Android app. At
+standard only bidiff diffs faster, 6.5 times as fast for patches 1.7 times the size. weld needs more memory than every
+tool but bsdiff, up to 5.5 GiB to diff a 660 MB ISO. On five pairs of 0.9 to 2.8 GB it made the smallest patch of four,
+and zstd a smaller one of a 2.1 GB Ubuntu ISO, which weld took 33 seconds and 12 GiB to diff.
+[Performance](docs/explanation/performance.md) has every setting, the large pairs, the losses and how to check it: the
+run and its harness are public in [weld-benchmark](https://github.com/wohcam/weld-benchmark).
 
 ## Install
 

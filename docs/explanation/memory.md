@@ -15,7 +15,7 @@
   new file behind them.
 
 An executable-aware patch adds the address map, 16 bytes per rewritten field, old's headers and tables, and one bit per
-byte of old while the fields are found: about 48 MiB for the 80 MB `node.exe`. Nothing else is allocated.
+byte of old while the fields are found: a patch of the 83 MB `node.exe` states 48 MiB in all. Nothing else is allocated.
 
 A patch that rebuilds compressed streams adds the recipes and the old file's streams inflated; the rest of the old file
 is read as the inner patch copies it. The new file is written as it is made, each stream once it is rebuilt from its
