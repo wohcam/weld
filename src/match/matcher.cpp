@@ -181,7 +181,7 @@ template<class Index> struct SuffixLookup {
 			return;
 		}
 		const auto mid = low + ((high - low) / 2);
-		prefetch_read(&old_data[std::min(order[mid] + known, old_data.size() - 1)]);
+		prefetch_read(&old_data[std::min<std::size_t>(order[mid] + known, old_data.size() - 1)]);
 		prefetch_read(&order[low + ((mid - low) / 2)]);
 		if (mid + 1 < high) {
 			prefetch_read(&order[mid + 1 + ((high - mid - 1) / 2)]);
@@ -445,7 +445,8 @@ template<class Lookup> std::vector<Copy> discover(Inputs data, const Lookup &loo
 				hit = next;
 			}
 		}
-		data.backtrack(hit, std::max(end_of(last), hit.new_pos - std::min(hit.new_pos, step - 1)));
+		data.backtrack(hit, std::max<std::size_t>(end_of(last),
+							  hit.new_pos - std::min<std::size_t>(hit.new_pos, step - 1)));
 		misses = 0;
 		step = data.prices->step;
 		if (covers.empty() || !continue_copy(data, covers.back(), hit)) {
