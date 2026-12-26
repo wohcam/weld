@@ -25,6 +25,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <utility>
 #include <vector>
@@ -578,8 +579,7 @@ compress_lzma2(std::span<const std::span<const std::byte>> contents, const Encod
 		}
 	}
 
-	std::vector<std::size_t> order(jobs.size());
-	std::ranges::iota(order, std::size_t{0});
+	auto order = std::views::iota(std::size_t{0}, jobs.size()) | std::ranges::to<std::vector>();
 	std::ranges::stable_sort(order, std::ranges::greater{}, [&](std::size_t i) { return jobs[i].size; });
 	workers.run(jobs.size(), [&](std::size_t i) {
 		// Noise takes the slow levels ages and gains nothing by them.
