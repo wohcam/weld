@@ -139,6 +139,7 @@ again.
   ThreadSanitizer, libFuzzer and coverage builds, and an installed CMake package.
 - Builds for Windows and Linux on x86-64, Linux on arm64 and RISC-V 64, Linux with musl, Android and 64-bit
   WebAssembly, and CI jobs for them and for Windows on arm64, macOS on arm64 and FreeBSD.
+- The `weld` tool ready to run on Windows and Linux on x86-64, with every release.
 - Unit tests; fuzz targets for the patch reader, every executable format and instruction set, executables inside
   files, the DEFLATE model, tree manifests and round trips; and examples that the tests run.
 - Permanent reader fixtures for every part of the format: general pairs at two chunk sizes, with whole and compact

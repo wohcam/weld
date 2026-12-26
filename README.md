@@ -77,8 +77,11 @@ run and its harness are public in [weld-benchmark](https://github.com/wohcam/wel
 
 ## Install
 
-weld needs a C++23 compiler, MSVC 14.51 (Visual Studio 2026), GCC 16 or Clang 22, and CMake 4.5; vcpkg brings its
-dependencies. Build it and use it as a CMake package:
+The [latest release](https://github.com/wohcam/weld/releases/latest) has the `weld` tool ready to run on x64 Windows
+and on x64 Linux with glibc 2.28 or newer.
+
+To use the library, build weld and use it as a CMake package. It needs a C++23 compiler, MSVC 14.51 (Visual Studio
+2026), GCC 16 or Clang 22, and CMake 4.5; vcpkg brings its dependencies:
 
 ```sh
 cmake --workflow --preset gcc-release        # or msvc-release; see BUILDING.md

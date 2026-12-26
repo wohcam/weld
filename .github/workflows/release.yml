@@ -1,0 +1,127 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: windows x64
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+      - name: Visual Studio 2026
+        shell: pwsh
+        run: |
+          if ([version]$env:VCToolsVersion -lt [version]'14.51') {
+            throw "weld needs MSVC 14.51 (Visual Studio 2026); this runner has $env:VCToolsVersion"
+          }
+      - name: CMake 4.5.0
+        shell: pwsh
+        run: |
+          $name = 'cmake-4.5.0-windows-x86_64'
+          $zip = "$env:RUNNER_TEMP\cmake.zip"
+          Invoke-WebRequest "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '301B1728317CCD84E984B02E366A8293735BC5AC618757D3D8F58B578F062411') {
+            throw 'CMake archive checksum mismatch'
+          }
+          Expand-Archive -Force $zip "$env:RUNNER_TEMP\cmake"
+          "$env:RUNNER_TEMP\cmake\$name\bin" >> $env:GITHUB_PATH
+      - name: vcpkg at the manifest baseline
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git clone --quiet https://github.com/microsoft/vcpkg "$env:RUNNER_TEMP\vcpkg"
+          git -C "$env:RUNNER_TEMP\vcpkg" checkout --quiet $baseline
+          & "$env:RUNNER_TEMP\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+          "VCPKG_ROOT=$env:RUNNER_TEMP\vcpkg" >> $env:GITHUB_ENV
+      - run: cmake --preset msvc-release -DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER=
+      - run: cmake --build --preset msvc-release
+      - run: ctest --preset msvc-release
+      - name: Pack and test the program
+        shell: bash
+        run: scripts/package.sh build/msvc-release x64-windows-static windows-x64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: build/msvc-release/package/*.zip
+          if-no-files-found: error
+
+  linux:
+    name: linux x64
+    runs-on: ubuntu-24.04
+    container:
+      # A program linked on a newer glibc than this one's 2.28 does not start on older distributions.
+      image: almalinux:8
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Toolchain
+        run: |
+          dnf -y -q install gcc-toolset-16-gcc-c++ git curl zip unzip tar pkgconf perl python3 diffutils
+          echo /opt/rh/gcc-toolset-16/root/usr/bin >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: CMake 4.5.0 and Ninja 1.13.2
+        run: |
+          name="cmake-4.5.0-linux-x86_64"
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.tar.gz"
+          echo "81f0d5b0960fb6adc8197030ffc827fba937640d51e73e39e0e9e40d88c66f6f  $RUNNER_TEMP/cmake.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP"
+          curl -fsSL -o "$RUNNER_TEMP/ninja.zip" \
+            https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linux.zip
+          echo "5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6  $RUNNER_TEMP/ninja.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/ninja.zip" -d "$RUNNER_TEMP/$name/bin"
+          echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+      - name: vcpkg at the manifest baseline
+        run: |
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          git clone --quiet https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          git -C "$RUNNER_TEMP/vcpkg" checkout --quiet "$baseline"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+      - run: cmake --preset gcc-release
+      - run: cmake --build --preset gcc-release
+      # This test wraps fstat, which is not a function of its own before glibc 2.33.
+      - run: ctest --preset gcc-release -E '^Faults\.FailedFstatKeepsItsError$'
+      - name: Pack and test the program
+        run: scripts/package.sh build/gcc-release x64-linux linux-x64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x64
+          path: build/gcc-release/package/*.tar.gz
+          if-no-files-found: error
+
+  draft:
+    name: draft release
+    if: github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and draft
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          files=("weld-$version-windows-x64.zip" "weld-$version-linux-x64.tar.gz")
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "weld $version" --notes "" "${files[@]}" SHA256SUMS
