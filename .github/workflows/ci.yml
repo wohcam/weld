@@ -296,7 +296,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Toolchain
-        run: apk add -q bash build-base linux-headers git curl zip unzip tar pkgconf perl python3 py3-pip samurai
+        run: apk add -q bash build-base linux-headers git curl zip unzip tar pkgconf perl python3 py3-pip ninja-is-really-ninja
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # PyPI has CMake 4.5.1 for musl but not 4.5.0.
       - name: CMake 4.5.1
@@ -333,7 +333,7 @@ jobs:
         run: |
           docker run --rm --platform linux/riscv64 -v "$PWD:/weld" -w /weld alpine:edge sh -c '
             set -e
-            apk add -q bash build-base linux-headers git curl zip unzip tar pkgconf perl python3 py3-pip samurai
+            apk add -q bash build-base linux-headers git curl zip unzip tar pkgconf perl python3 py3-pip ninja-is-really-ninja
             python3 -m venv /venv && /venv/bin/pip -q install cmake==4.5.1
             export PATH=/venv/bin:$PATH VCPKG_FORCE_SYSTEM_BINARIES=1 VCPKG_ROOT=/vcpkg
             baseline=$(grep -o "\"builtin-baseline\": *\"[0-9a-f]*\"" vcpkg.json | grep -o "[0-9a-f]\{40\}")

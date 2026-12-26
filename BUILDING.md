@@ -140,7 +140,8 @@ them, each from a configure line of its own:
   `-DVCPKG_HOST_TRIPLET` set to `arm64-linux` or `riscv64-linux`, natively or in an emulated
   container (vcpkg needs `VCPKG_FORCE_SYSTEM_BINARIES=1` there).
 - Linux with musl (Alpine): the `gcc-release` preset, with vcpkg bootstrapped by
-  `bootstrap-vcpkg.sh -musl` and `VCPKG_FORCE_SYSTEM_BINARIES=1`. GCC 15 builds weld as well as GCC 16.
+  `bootstrap-vcpkg.sh -musl` and `VCPKG_FORCE_SYSTEM_BINARIES=1`, and Ninja from the package `ninja-is-really-ninja`,
+  since Alpine's default, samurai, cannot build C++ modules.
 - Android arm64 (build only): the NDK's toolchain chained from vcpkg's, triplet `arm64-android`,
   `-DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DVCPKG_MANIFEST_FEATURES=tests`.
 - WebAssembly with 64-bit memory (weld's sizes are 64-bit, so there is no wasm32 build):
