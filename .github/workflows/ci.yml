@@ -330,20 +330,22 @@ jobs:
       # No hosted runner is RISC-V: an Alpine container runs under QEMU, with CMake from PyPI, which has riscv64
       # wheels of 4.5.1 only.
       - name: Build and test in an emulated Alpine container
+        # Git reads vcpkg's large pack unreliably under QEMU, so the runner clones it. Two of the consumer tests build
+        # all of weld, which can take longer there than ctest's default limit of 25 minutes.
         run: |
-          docker run --rm --platform linux/riscv64 -v "$PWD:/weld" -w /weld alpine:edge sh -c '
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          git clone --quiet https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          git -C "$RUNNER_TEMP/vcpkg" checkout --quiet "$baseline"
+          docker run --rm --platform linux/riscv64 -v "$PWD:/weld" -v "$RUNNER_TEMP/vcpkg:/vcpkg" -w /weld alpine:edge sh -c '
             set -e
             apk add -q bash build-base linux-headers git curl zip unzip tar pkgconf perl python3 py3-pip ninja-is-really-ninja
             python3 -m venv /venv && /venv/bin/pip -q install cmake==4.5.1
             export PATH=/venv/bin:$PATH VCPKG_FORCE_SYSTEM_BINARIES=1 VCPKG_ROOT=/vcpkg
-            baseline=$(grep -o "\"builtin-baseline\": *\"[0-9a-f]*\"" vcpkg.json | grep -o "[0-9a-f]\{40\}")
-            git clone --quiet https://github.com/microsoft/vcpkg /vcpkg
-            git -C /vcpkg checkout --quiet "$baseline"
+            git config --global --add safe.directory "*"
             /vcpkg/bootstrap-vcpkg.sh -disableMetrics -musl
-            git config --global --add safe.directory /weld
             cmake --preset gcc-release -DVCPKG_TARGET_TRIPLET=riscv64-linux -DVCPKG_HOST_TRIPLET=riscv64-linux
             cmake --build build/gcc-release
-            ctest --test-dir build/gcc-release --output-on-failure -j 4'
+            ctest --test-dir build/gcc-release --output-on-failure -j 4 --timeout 3600'
 
   android:
     name: android arm64 (build only)
