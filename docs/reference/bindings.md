@@ -9,7 +9,7 @@ and the folder calls.
 
 | Language | Package | Finds the library | Notes |
 |---|---|---|---|
-| Python | `weld-patch`, imported as `weld` | `WELD_LIBRARY`, else beside the package, else the system's search | ctypes; calls release the GIL while weld works |
+| Python | `weld-patch`, imported as `weld` | `WELD_LIBRARY`, else beside the package, else the system's search | ctypes; calls release the GIL while weld works; the wheels on PyPI carry the library |
 | Rust | `weld-patch`, used as `weld` | links `weld` (`weld_shared` on Windows) from `WELD_LIB_DIR` or the linker's search | |
 | C# | `Weld.Patch`: class `Weld.Delta` (.NET 8) | `WELD_LIBRARY`, else the usual search for the file of major version 1 | |
 | Go | `github.com/wohcam/weld/bindings/go` | cgo: `CGO_CFLAGS=-I<include folder of a build or install>`, `CGO_LDFLAGS=-L<folder of the library>` | Calls take a `context.Context` for cancellation; not on MSVC builds |
@@ -22,5 +22,15 @@ With `-DWELD_TEST_BINDINGS=ON`, ctest runs the tests of each binding whose toolc
 against an import library of `node.exe` made from `bindings/js/node.def` and needs only the Node-API headers
 (`-DWELD_NODE_API=<folder>`, or node-gyp's cache).
 
-The registries do not carry these packages yet; until they do, build the shared library and the binding from this
-repository.
+PyPI carries the [Python wheels](#python-wheels); the other registries do not carry their packages yet. Until they do,
+and for Python on systems without a wheel, build the shared library and the binding from this repository.
+
+## Python wheels
+
+PyPI has wheels of `weld-patch` for Python 3.9 or newer. A wheel's version is that of the library in it.
+
+| System | Processors | Needs |
+|---|---|---|
+| Windows | x64, ARM64 | |
+| Linux | x64, ARM64 | glibc 2.28 or newer, pip 20.3 or newer |
+| macOS | Apple silicon | macOS 15 or newer |

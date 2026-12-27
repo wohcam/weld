@@ -1,7 +1,8 @@
 # Use weld from Python, Rust, C#, Go, Java, Node.js or Swift
 
-Each binding in `bindings/` wraps the shared library, `weld::shared`. Until the packages are on their registries, build
-the library and point the binding at it:
+Each binding in `bindings/` wraps the shared library, `weld::shared`. For Python, `pip install weld-patch` brings the
+library along on the [systems it has wheels for](../reference/bindings.md#python-wheels). Everywhere else, until the
+packages are on their registries, build the library and point the binding at it:
 
 ```sh
 cmake --preset gcc-release -DWELD_BUILD_SHARED=ON
@@ -15,12 +16,15 @@ The library is `build/gcc-release/src/libweld.so.1` (`weld-1.dll` on Windows, `l
 ## Python
 
 ```python
-import weld   # pip install ./bindings/python; WELD_LIBRARY=<path of the library>
+import weld   # pip install weld-patch
 
 patch = weld.diff(old_bytes, new_bytes, profile="max")
 new_bytes = weld.apply(old_bytes, patch)
 weld.apply_file("old.bin", "update.weld", "new.bin")
 ```
+
+With a library of your own, `pip install ./bindings/python` from this repository installs the binding alone, and
+`WELD_LIBRARY` names the library's file.
 
 ## Node.js
 

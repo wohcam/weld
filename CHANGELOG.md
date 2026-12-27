@@ -4,6 +4,8 @@
 
 - weld links with LZ4 as a Windows DLL, as vcpkg's `x64-windows` triplet builds it. LZ4's state then comes from the C
   heap, since the DLL does not export the functions that take an allocator.
+- `pip install weld-patch` installs the Python binding with the library in it, on Windows and on Linux with glibc 2.28
+  or newer, both x64 and ARM64, and on macOS 15 or newer on Apple silicon.
 
 ## 1.0.0
 
