@@ -1,0 +1,280 @@
+name: python
+
+on:
+  push:
+    branches: ['**']
+    paths: ['.github/workflows/python.yml', 'bindings/python/**', 'scripts/python-wheel.*']
+  pull_request:
+    paths: ['.github/workflows/python.yml', 'bindings/python/**', 'scripts/python-wheel.*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Where to upload the wheels
+        type: choice
+        options: [nowhere, testpypi, pypi]
+        default: nowhere
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: windows ${{ matrix.arch }} wheel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            tag: win_amd64
+            cmake: x86_64
+            cmake-sha256: 301B1728317CCD84E984B02E366A8293735BC5AC618757D3D8F58B578F062411
+          - arch: arm64
+            runner: windows-11-arm
+            tag: win_arm64
+            cmake: arm64
+            cmake-sha256: 7DBA95DB83EC1E8FA3F221C06454EBC692C8F06D93BF5FDF840113FA28018690
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Visual Studio 2026
+        shell: pwsh
+        run: |
+          if ([version]$env:VCToolsVersion -lt [version]'14.51') {
+            throw "weld needs MSVC 14.51 (Visual Studio 2026); this runner has $env:VCToolsVersion"
+          }
+      - name: CMake 4.5.0
+        shell: pwsh
+        run: |
+          $name = 'cmake-4.5.0-windows-${{ matrix.cmake }}'
+          $zip = "$env:RUNNER_TEMP\cmake.zip"
+          Invoke-WebRequest "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '${{ matrix.cmake-sha256 }}') {
+            throw 'CMake archive checksum mismatch'
+          }
+          Expand-Archive -Force $zip "$env:RUNNER_TEMP\cmake"
+          "$env:RUNNER_TEMP\cmake\$name\bin" >> $env:GITHUB_PATH
+      - name: vcpkg at the manifest baseline
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git clone --quiet https://github.com/microsoft/vcpkg "$env:RUNNER_TEMP\vcpkg"
+          git -C "$env:RUNNER_TEMP\vcpkg" checkout --quiet $baseline
+          & "$env:RUNNER_TEMP\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+          "VCPKG_ROOT=$env:RUNNER_TEMP\vcpkg" >> $env:GITHUB_ENV
+      - run: >-
+          cmake --preset msvc-release -DVCPKG_TARGET_TRIPLET=${{ matrix.arch }}-windows-static
+          -DVCPKG_HOST_TRIPLET=${{ matrix.arch }}-windows-static -DVCPKG_MANIFEST_FEATURES= -DWELD_BUILD_SHARED=ON
+          -DWELD_BUILD_TESTS=OFF -DWELD_BUILD_TOOL=OFF -DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER=
+      - run: cmake --build --preset msvc-release --target weld_shared
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Pack and test the wheel
+        shell: bash
+        run: |
+          python -m pip install -q --require-hashes -r scripts/python-wheel.txt
+          scripts/python-wheel.sh build/msvc-release ${{ matrix.arch }}-windows-static ${{ matrix.tag }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-windows-${{ matrix.arch }}
+          path: build/msvc-release/wheel/dist/*.whl
+          if-no-files-found: error
+
+  linux:
+    name: linux ${{ matrix.arch }} wheel
+    runs-on: ${{ matrix.runner }}
+    container:
+      # A library linked on a newer glibc than this one's 2.28 does not fit the wheel's manylinux_2_28 tag.
+      image: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            tag: manylinux_2_28_x86_64
+            cmake: x86_64
+            cmake-sha256: 81f0d5b0960fb6adc8197030ffc827fba937640d51e73e39e0e9e40d88c66f6f
+            ninja: ninja-linux
+            ninja-sha256: 5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            tag: manylinux_2_28_aarch64
+            cmake: aarch64
+            cmake-sha256: 0c8447e7bba9701467b5ac6155d157aa9e309e71af4981f78bd4b9176107f553
+            ninja: ninja-linux-aarch64
+            ninja-sha256: fd2cacc8050a7f12a16a2e48f9e06fca5c14fc4c2bee2babb67b58be17a607fc
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Toolchain
+        run: |
+          dnf -y -q install gcc-toolset-16-gcc-c++ git curl zip unzip tar pkgconf perl python3 python3.12 diffutils
+          echo /opt/rh/gcc-toolset-16/root/usr/bin >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: CMake 4.5.0 and Ninja 1.13.2
+        run: |
+          name="cmake-4.5.0-linux-${{ matrix.cmake }}"
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.tar.gz"
+          echo "${{ matrix.cmake-sha256 }}  $RUNNER_TEMP/cmake.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP"
+          curl -fsSL -o "$RUNNER_TEMP/ninja.zip" \
+            https://github.com/ninja-build/ninja/releases/download/v1.13.2/${{ matrix.ninja }}.zip
+          echo "${{ matrix.ninja-sha256 }}  $RUNNER_TEMP/ninja.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/ninja.zip" -d "$RUNNER_TEMP/$name/bin"
+          echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+      - name: vcpkg at the manifest baseline
+        run: |
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          git clone --quiet https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          git -C "$RUNNER_TEMP/vcpkg" checkout --quiet "$baseline"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+          # vcpkg has no prebuilt CMake or Ninja for arm64 Linux.
+          [ "${{ matrix.arch }}" = x64 ] || echo "VCPKG_FORCE_SYSTEM_BINARIES=1" >> "$GITHUB_ENV"
+      - run: >-
+          cmake --preset gcc-release -DVCPKG_TARGET_TRIPLET=${{ matrix.arch }}-linux
+          -DVCPKG_HOST_TRIPLET=${{ matrix.arch }}-linux -DVCPKG_MANIFEST_FEATURES= -DWELD_BUILD_SHARED=ON
+          -DWELD_BUILD_TESTS=OFF -DWELD_BUILD_TOOL=OFF
+      - run: cmake --build --preset gcc-release --target weld_shared
+      - name: Pack and test the wheel
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/venv"
+          export PATH="$RUNNER_TEMP/venv/bin:$PATH"
+          python -m pip install -q --require-hashes -r scripts/python-wheel.txt
+          scripts/python-wheel.sh build/gcc-release ${{ matrix.arch }}-linux ${{ matrix.tag }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-linux-${{ matrix.arch }}
+          path: build/gcc-release/wheel/dist/*.whl
+          if-no-files-found: error
+
+  macos:
+    name: macos arm64 wheel
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Apple's Clang lags the C++ library features weld uses; Homebrew's LLVM brings a current libc++.
+      - name: LLVM, Ninja and CMake 4.5.0
+        run: |
+          brew install llvm ninja
+          name="cmake-4.5.0-macos-universal"
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.tar.gz"
+          echo "a645d69fd21e521759cc0c64e7c60462d43faf0c7214ac05f75c80f7c5037dde  $RUNNER_TEMP/cmake.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name/CMake.app/Contents/bin" >> "$GITHUB_PATH"
+      - name: vcpkg at the manifest baseline
+        run: |
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          git clone --quiet https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          git -C "$RUNNER_TEMP/vcpkg" checkout --quiet "$baseline"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+      - run: |
+          llvm="$(brew --prefix llvm)/bin"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=arm64-osx \
+            -DCMAKE_C_COMPILER="$llvm/clang" -DCMAKE_CXX_COMPILER="$llvm/clang++" -DWELD_BUILD_SHARED=ON \
+            -DWELD_BUILD_TESTS=OFF -DWELD_BUILD_TOOL=OFF -DWELD_WARNINGS_AS_ERRORS=ON
+      - run: cmake --build build --target weld_shared
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Pack and test the wheel
+        run: |
+          python -m pip install -q --require-hashes -r scripts/python-wheel.txt
+          scripts/python-wheel.sh build arm64-osx macosx_15_0_arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-macos-arm64
+          path: build/wheel/dist/*.whl
+          if-no-files-found: error
+
+  test:
+    name: ${{ matrix.runner }} python ${{ matrix.python }}
+    needs: [windows, linux, macos]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025, windows-11-arm, ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-26]
+        python: ['3.9', '3.14']
+        # Python has no arm64 build for Windows before 3.11.
+        exclude:
+          - runner: windows-11-arm
+            python: '3.9'
+        include:
+          - runner: windows-11-arm
+            python: '3.11'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: bindings/python/tests
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - run: python -m pip install --no-index --find-links dist weld-patch
+      - run: python -m unittest discover -v -s bindings/python/tests
+
+  released:
+    name: the library is the release's
+    if: inputs.publish == 'testpypi' || inputs.publish == 'pypi'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # PyPI never lets a file be replaced, so a version's wheels must hold the library of that version's tag.
+      - name: Compare the library's sources with the version's tag
+        run: |
+          if [[ $GITHUB_REF != refs/heads/main && $GITHUB_REF != refs/tags/v* ]]; then
+            echo "::error::Start the upload from main or from a version's tag"
+            exit 1
+          fi
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' bindings/python/pyproject.toml)
+          git diff --exit-code --stat "v$version" -- \
+            CMakeLists.txt CMakePresets.json cmake include src third_party vcpkg.json
+
+  publish:
+    name: publish
+    if: inputs.publish == 'testpypi' || inputs.publish == 'pypi'
+    needs: [windows, linux, macos, test, released]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ inputs.publish }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: ${{ inputs.publish == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}

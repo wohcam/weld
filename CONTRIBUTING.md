@@ -73,10 +73,10 @@ Pull requests that break these rules are closed.
 | `tests/tool/` | Tests of the command-line tool |
 | `tests/exe/` | Tools for executables: a decoder check against llvm-objdump, reference counts, predicted old, patches for a given map, apply cost |
 | `.devcontainer/` | A Fedora 44 dev container with CI's Linux tools and weld's dependencies built ahead |
-| `scripts/` | `check.sh` and `check.ps1`, which run the key presets before a commit, and `package.sh`, which packs the tool for a release |
+| `scripts/` | `check.sh` and `check.ps1`, which run the key presets before a commit, `package.sh`, which packs the tool for a release, and `python-wheel.sh`, which packs the Python wheels |
 | `cmake/` | Toolchain checks, warnings and sanitisers, package config template, coverage report, a vcpkg triplet for WebAssembly |
 | `third_party/zstd/` | zstd 1.6.0's decoder sources, built a second time for BMI2 |
-| `.github/workflows/` | CI on GitHub-hosted runners for pull requests and pushes: formatting and layout, every preset on Windows and Linux, the bindings, the dev container and the platforms of `BUILDING.md`; and `release.yml`, which builds the tool for a tag and drafts its release |
+| `.github/workflows/` | CI on GitHub-hosted runners for pull requests and pushes: formatting and layout, every preset on Windows and Linux, the bindings, the dev container and the platforms of `BUILDING.md`; `release.yml`, which builds the tool for a tag and drafts its release; and `python.yml`, which builds the Python wheels and, started by hand, uploads them |
 
 ## Conduct and licence
 

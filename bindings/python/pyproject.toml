@@ -1,13 +1,39 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "weld-patch"
 version = "1.0.0"
-description = "Binary diff and patch through weld's C interface"
-license = "MIT"
+description = "Binary diff and patch: small, safe updates for programs, archives and folders"
+readme = "README.md"
+# The wheels carry weld's shared library, which has BLAKE3, liblzma, LZ4, xxHash and zstd linked in.
+license = "MIT AND 0BSD AND BSD-2-Clause AND BSD-3-Clause AND CC0-1.0"
+authors = [{ name = "wohcam" }]
 requires-python = ">=3.9"
+keywords = ["binary", "bsdiff", "delta", "diff", "patch", "update"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Libraries",
+  "Topic :: System :: Archiving :: Compression",
+  "Topic :: System :: Software Distribution",
+]
+
+[project.urls]
+Homepage = "https://github.com/wohcam/weld"
+Documentation = "https://github.com/wohcam/weld/blob/main/docs/README.md"
+Changelog = "https://github.com/wohcam/weld/blob/main/CHANGELOG.md"
+Issues = "https://github.com/wohcam/weld/issues"
+Security = "https://github.com/wohcam/weld/security/policy"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+weld = ["weld-1.dll", "libweld.so.1", "libweld.1.dylib"]

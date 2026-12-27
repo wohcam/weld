@@ -1,0 +1,5 @@
+auditwheel==6.8.2; sys_platform == 'linux'
+build==1.6.1
+delocate==0.13.0; sys_platform == 'darwin'
+patchelf==0.19.3.0; sys_platform == 'linux'
+setuptools==84.2.1
