@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "weld-patch"
-version = "1.0.0"
+version = "1.0.1"
 description = "Binary diff and patch: small, safe updates for programs, archives and folders"
 readme = "README.md"
 # The wheels carry weld's shared library, which has BLAKE3, liblzma, LZ4, xxHash and zstd linked in.

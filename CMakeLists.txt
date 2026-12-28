@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 4.5)
 
-project(weld VERSION 1.0.0 DESCRIPTION "Binary diff and patch library with its own patch format" LANGUAGES CXX)
+project(weld VERSION 1.0.1 DESCRIPTION "Binary diff and patch library with its own patch format" LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 include(WeldToolchain)

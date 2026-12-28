@@ -32,7 +32,7 @@ vcpkg's `x64-windows` triplet.
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(weld GIT_REPOSITORY https://github.com/wohcam/weld GIT_TAG v1.0.0)
+FetchContent_Declare(weld GIT_REPOSITORY https://github.com/wohcam/weld GIT_TAG v1.0.1)
 FetchContent_MakeAvailable(weld)
 target_link_libraries(app PRIVATE weld::weld)
 ```
