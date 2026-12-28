@@ -45,6 +45,9 @@ add_library(weld STATIC
 	tree/tree.cpp)
 add_library(weld::weld ALIAS weld)
 target_include_directories(weld PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+if(WIN32 AND TARGET LZ4::lz4_shared)
+	set_property(SOURCE format/codecs.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_LZ4_DLL=1)
+endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
 	set_property(SOURCE core/cpu.cpp match/samples.cpp APPEND PROPERTY COMPILE_DEFINITIONS WELD_CPU_X86_64=1)
 	# MSVC emits BMI2 instructions only under /arch:AVX2, so its build of zstd also needs AVX2 and FMA. The second

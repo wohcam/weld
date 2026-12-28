@@ -34,7 +34,7 @@ enum class FrameStart : std::uint8_t { kReady, kBadStart, kOutOfMemory };
 
 // Decodes frames of each compressed codec, one at a time, from a dictionary or window of at most 2^window_log
 // bytes. A zstd frame decodes in the workspace, of zstd_stream_size(2^window_log) bytes; the others allocate their
-// state through operator new when their first frame starts.
+// state through operator new, or an LZ4 DLL from the C heap, when their first frame starts.
 class FrameDecoder {
 public:
 	// The most of a frame's first bytes that start() looks at.
@@ -98,9 +98,9 @@ void *allocate_zeroed(void *opaque, std::size_t size) noexcept;
 void free_bytes(void *opaque, void *address) noexcept;
 
 // zstd's one-shot compression and decompression: the bytes written, or an error code ZSTD_isError tells. Like every
-// compression context weld makes, theirs come from operator new, which the shared library routes to the allocator
-// weld_set_allocator names. Decompression takes exactly one frame, with its magic number, that states a window of at
-// most 2^31 bytes and no dictionary.
+// compression context weld makes but those of an LZ4 DLL, theirs come from operator new, which the shared library
+// routes to the allocator weld_set_allocator names. Decompression takes exactly one frame, with its magic number, that
+// states a window of at most 2^31 bytes and no dictionary.
 std::size_t zstd_compress(std::span<std::byte> out, std::span<const std::byte> in, int level) noexcept;
 std::size_t zstd_decompress(std::span<std::byte> out, std::span<const std::byte> in) noexcept;
 

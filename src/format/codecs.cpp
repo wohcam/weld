@@ -21,6 +21,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 #endif
 
@@ -97,6 +98,36 @@ bool lz4_frame_fits(std::span<const std::byte> begin) noexcept
 	       ((std::to_integer<unsigned>(begin[kLz4HeaderStart - 1]) >> kLz4BlockShift) & kLz4BlockBits) ==
 		       kLz4Block64KiB;
 }
+
+#if WELD_LZ4_DLL
+// LZ4's DLL does not export the functions that take an allocator, so its contexts come from the C heap there.
+LZ4F_dctx *make_lz4_decoder() noexcept
+{
+	LZ4F_dctx *context = nullptr;
+	return LZ4F_isError(LZ4F_createDecompressionContext(&context, LZ4F_VERSION)) == 0 ? context : nullptr;
+}
+
+LZ4F_cctx *make_lz4_encoder() noexcept
+{
+	LZ4F_cctx *context = nullptr;
+	return LZ4F_isError(LZ4F_createCompressionContext(&context, LZ4F_VERSION)) == 0 ? context : nullptr;
+}
+#else
+constexpr LZ4F_CustomMem kLz4Allocator{.customAlloc = allocate_bytes,
+				       .customCalloc = allocate_zeroed,
+				       .customFree = free_bytes,
+				       .opaqueState = nullptr};
+
+LZ4F_dctx *make_lz4_decoder() noexcept
+{
+	return LZ4F_createDecompressionContext_advanced(kLz4Allocator, LZ4F_VERSION);
+}
+
+LZ4F_cctx *make_lz4_encoder() noexcept
+{
+	return LZ4F_createCompressionContext_advanced(kLz4Allocator, LZ4F_VERSION);
+}
+#endif
 
 std::uint64_t lzma2_memory(std::uint64_t window_log) noexcept
 {
@@ -192,11 +223,7 @@ FrameStart FrameDecoder::start(Codec codec, std::span<const std::byte> begin) no
 			return FrameStart::kBadStart;
 		}
 		if (lz4_ == nullptr) {
-			const LZ4F_CustomMem memory{.customAlloc = allocate_bytes,
-						    .customCalloc = allocate_zeroed,
-						    .customFree = free_bytes,
-						    .opaqueState = nullptr};
-			lz4_ = LZ4F_createDecompressionContext_advanced(memory, LZ4F_VERSION);
+			lz4_ = make_lz4_decoder();
 			return lz4_ != nullptr ? FrameStart::kReady : FrameStart::kOutOfMemory;
 		}
 		LZ4F_resetDecompressionContext(static_cast<LZ4F_dctx *>(lz4_));
@@ -245,8 +272,9 @@ DecodeStep FrameDecoder::decode(std::span<const std::byte> in, std::span<std::by
 			LZ4F_decompress(static_cast<LZ4F_dctx *>(lz4_), out.data(), &given, in.data(), &taken, nullptr);
 		StepStatus status = result == 0 ? StepStatus::kEnded : StepStatus::kMore;
 		if (LZ4F_isError(result) != 0) {
-			status = LZ4F_getErrorCode(result) == LZ4F_ERROR_allocation_failed ? StepStatus::kOutOfMemory
-											   : StepStatus::kCorrupt;
+			status = std::string_view(LZ4F_getErrorName(result)) == "ERROR_allocation_failed"
+					 ? StepStatus::kOutOfMemory
+					 : StepStatus::kCorrupt;
 		}
 		return {.taken = taken, .given = given, .status = status};
 	}
@@ -360,11 +388,7 @@ std::expected<std::vector<std::byte>, Error> compress_lz4(std::span<const std::b
 	preferences.frameInfo.blockMode = LZ4F_blockLinked;
 	preferences.compressionLevel = level < kHighFrom ? 0 : std::min(level, kHighest);
 	std::vector<std::byte> out(LZ4F_compressFrameBound(data.size(), &preferences));
-	const LZ4F_CustomMem memory{.customAlloc = allocate_bytes,
-				    .customCalloc = allocate_zeroed,
-				    .customFree = free_bytes,
-				    .opaqueState = nullptr};
-	LZ4F_cctx *context = LZ4F_createCompressionContext_advanced(memory, LZ4F_VERSION);
+	LZ4F_cctx *context = make_lz4_encoder();
 	if (context == nullptr) {
 		return std::unexpected(make_error(ErrorCode::kOutOfMemory, 0, "out of memory"));
 	}

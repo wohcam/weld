@@ -57,7 +57,8 @@ and nothing weld allocated is held, a `weld_cancel` included: it returns `WELD_E
 allocated still held. Only a shared library that carries its own C++ runtime, built on Windows with the static
 runtime or on Linux, can send that runtime's allocations too; elsewhere, and in a program that links weld statically,
 where weld uses the program's `operator new`, it returns `WELD_ERROR_UNSUPPORTED`. The C library's own functions that
-weld calls, such as those that read a folder, keep to the C heap. `examples/allocator.c` shows one.
+weld calls, such as those that read a folder, keep to the C heap, and so does LZ4 where it is a Windows DLL, which
+does not export the functions that take an allocator. `examples/allocator.c` shows one.
 
 ## Versions of the interface
 

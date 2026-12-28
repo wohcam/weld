@@ -252,11 +252,12 @@ WELD_C_API const char *weld_error_name(int code);
 
 /* Sends every allocation the shared library makes from now on, the buffers it returns included, to allocator, or
    back to the C heap for null; an allocator with one of its functions null is WELD_ERROR_INVALID_ARGUMENT. The C
-   library's own functions that weld calls, such as those that read a folder, keep to the C heap. Call it only while
-   no other weld call runs and nothing weld allocated is held, a weld_cancel not yet destroyed among it: it returns
-   WELD_ERROR_BUSY when it finds memory weld allocated still held. Only a shared library that carries its own C++
-   runtime, built for Windows with the static runtime or for Linux, can send that runtime's allocations too; elsewhere,
-   and in a program that links weld statically, it returns WELD_ERROR_UNSUPPORTED. */
+   library's own functions that weld calls, such as those that read a folder, keep to the C heap, and so does LZ4
+   where it is a Windows DLL. Call it only while no other weld call runs and nothing weld allocated is held, a
+   weld_cancel not yet destroyed among it: it returns WELD_ERROR_BUSY when it finds memory weld allocated still held.
+   Only a shared library that carries its own C++ runtime, built for Windows with the static runtime or for Linux, can
+   send that runtime's allocations too; elsewhere, and in a program that links weld statically, it returns
+   WELD_ERROR_UNSUPPORTED. */
 WELD_C_API int weld_set_allocator(const weld_allocator *allocator);
 
 /* Zero the size bytes at options and store size in its first field; pass sizeof the struct. */

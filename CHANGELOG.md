@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1
+
+- weld links with LZ4 as a Windows DLL, as vcpkg's `x64-windows` triplet builds it. LZ4's state then comes from the C
+  heap, since the DLL does not export the functions that take an allocator.
+
 ## 1.0.0
 
 The first release. Patch format version 1 (`FORMAT.md`) is frozen: later 1.x releases apply every valid version 1
