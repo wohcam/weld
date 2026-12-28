@@ -29,6 +29,14 @@ if [[ $platform == windows-* ]]; then
 else
 	strip -o "$stage/$name/$tool" "$build/tools/weld/$tool"
 fi
+if [[ $platform == macos-* ]]; then
+	# Stripping breaks the signature the linker made, and Apple silicon does not start a program without one.
+	codesign --force --sign - "$stage/$name/$tool"
+	if otool -L "$stage/$name/$tool" | tail -n +2 | grep -v '^[[:space:]]*/usr/lib/'; then
+		echo "the program needs libraries from outside the system" >&2
+		exit 1
+	fi
+fi
 
 cmake "-DWELD=$PWD/$stage/$name/$tool" "-DVERSION=$version" "-DDATA=$PWD/tests/data" "-DCORPUS=$PWD/tests/fuzz/corpus" \
 	"-DWORK=$PWD/$stage/test" -P tests/tool/run.cmake

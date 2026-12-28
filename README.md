@@ -77,8 +77,9 @@ run and its harness are public in [weld-benchmark](https://github.com/wohcam/wel
 
 ## Install
 
-The [latest release](https://github.com/wohcam/weld/releases/latest) has the `weld` tool ready to run on x64 Windows
-and on x64 Linux with glibc 2.28 or newer.
+The [latest release](https://github.com/wohcam/weld/releases/latest) has the `weld` tool ready to run, for x64 and
+ARM64: on Windows, on Linux with glibc 2.28 or newer, and on macOS 15 or newer (Apple silicon only). The macOS program
+is not notarised, so clear the download mark first: `xattr -d com.apple.quarantine weld`.
 
 To use the library, build weld and use it as a CMake package. It needs a C++23 compiler, MSVC 14.51 (Visual Studio
 2026), GCC 16 or Clang 22, and CMake 4.5; vcpkg brings its dependencies:

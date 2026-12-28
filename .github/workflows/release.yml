@@ -10,14 +10,26 @@ permissions:
 
 jobs:
   windows:
-    name: windows x64
-    runs-on: windows-2025
+    name: windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            cmake: x86_64
+            cmake-sha256: 301B1728317CCD84E984B02E366A8293735BC5AC618757D3D8F58B578F062411
+          - arch: arm64
+            runner: windows-11-arm
+            cmake: arm64
+            cmake-sha256: 7DBA95DB83EC1E8FA3F221C06454EBC692C8F06D93BF5FDF840113FA28018690
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
-          arch: x64
+          arch: ${{ matrix.arch }}
       - name: Visual Studio 2026
         shell: pwsh
         run: |
@@ -27,10 +39,10 @@ jobs:
       - name: CMake 4.5.0
         shell: pwsh
         run: |
-          $name = 'cmake-4.5.0-windows-x86_64'
+          $name = 'cmake-4.5.0-windows-${{ matrix.cmake }}'
           $zip = "$env:RUNNER_TEMP\cmake.zip"
           Invoke-WebRequest "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.zip" -OutFile $zip
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '301B1728317CCD84E984B02E366A8293735BC5AC618757D3D8F58B578F062411') {
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '${{ matrix.cmake-sha256 }}') {
             throw 'CMake archive checksum mismatch'
           }
           Expand-Archive -Force $zip "$env:RUNNER_TEMP\cmake"
@@ -43,25 +55,44 @@ jobs:
           git -C "$env:RUNNER_TEMP\vcpkg" checkout --quiet $baseline
           & "$env:RUNNER_TEMP\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
           "VCPKG_ROOT=$env:RUNNER_TEMP\vcpkg" >> $env:GITHUB_ENV
-      - run: cmake --preset msvc-release -DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER=
+      - run: >-
+          cmake --preset msvc-release -DVCPKG_TARGET_TRIPLET=${{ matrix.arch }}-windows-static
+          -DVCPKG_HOST_TRIPLET=${{ matrix.arch }}-windows-static -DCMAKE_C_COMPILER_LAUNCHER=
+          -DCMAKE_CXX_COMPILER_LAUNCHER=
       - run: cmake --build --preset msvc-release
       - run: ctest --preset msvc-release
       - name: Pack and test the program
         shell: bash
-        run: scripts/package.sh build/msvc-release x64-windows-static windows-x64
+        run: scripts/package.sh build/msvc-release ${{ matrix.arch }}-windows-static windows-${{ matrix.arch }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-x64
+          name: windows-${{ matrix.arch }}
           path: build/msvc-release/package/*.zip
           if-no-files-found: error
 
   linux:
-    name: linux x64
-    runs-on: ubuntu-24.04
+    name: linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     container:
       # A program linked on a newer glibc than this one's 2.28 does not start on older distributions.
       image: almalinux:8
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            cmake: x86_64
+            cmake-sha256: 81f0d5b0960fb6adc8197030ffc827fba937640d51e73e39e0e9e40d88c66f6f
+            ninja: ninja-linux
+            ninja-sha256: 5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            cmake: aarch64
+            cmake-sha256: 0c8447e7bba9701467b5ac6155d157aa9e309e71af4981f78bd4b9176107f553
+            ninja: ninja-linux-aarch64
+            ninja-sha256: fd2cacc8050a7f12a16a2e48f9e06fca5c14fc4c2bee2babb67b58be17a607fc
     defaults:
       run:
         shell: bash
@@ -73,14 +104,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: CMake 4.5.0 and Ninja 1.13.2
         run: |
-          name="cmake-4.5.0-linux-x86_64"
+          name="cmake-4.5.0-linux-${{ matrix.cmake }}"
           curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
             "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.tar.gz"
-          echo "81f0d5b0960fb6adc8197030ffc827fba937640d51e73e39e0e9e40d88c66f6f  $RUNNER_TEMP/cmake.tar.gz" | sha256sum -c -
+          echo "${{ matrix.cmake-sha256 }}  $RUNNER_TEMP/cmake.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP"
           curl -fsSL -o "$RUNNER_TEMP/ninja.zip" \
-            https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linux.zip
-          echo "5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6  $RUNNER_TEMP/ninja.zip" | sha256sum -c -
+            https://github.com/ninja-build/ninja/releases/download/v1.13.2/${{ matrix.ninja }}.zip
+          echo "${{ matrix.ninja-sha256 }}  $RUNNER_TEMP/ninja.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/ninja.zip" -d "$RUNNER_TEMP/$name/bin"
           echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
       - name: vcpkg at the manifest baseline
@@ -90,22 +121,67 @@ jobs:
           git -C "$RUNNER_TEMP/vcpkg" checkout --quiet "$baseline"
           "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
           echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
-      - run: cmake --preset gcc-release
+          # vcpkg has no prebuilt CMake or Ninja for arm64 Linux.
+          [ "${{ matrix.arch }}" = x64 ] || echo "VCPKG_FORCE_SYSTEM_BINARIES=1" >> "$GITHUB_ENV"
+      - run: >-
+          cmake --preset gcc-release -DVCPKG_TARGET_TRIPLET=${{ matrix.arch }}-linux
+          -DVCPKG_HOST_TRIPLET=${{ matrix.arch }}-linux
       - run: cmake --build --preset gcc-release
       # This test wraps fstat, which is not a function of its own before glibc 2.33.
       - run: ctest --preset gcc-release -E '^Faults\.FailedFstatKeepsItsError$'
       - name: Pack and test the program
-        run: scripts/package.sh build/gcc-release x64-linux linux-x64
+        run: scripts/package.sh build/gcc-release ${{ matrix.arch }}-linux linux-${{ matrix.arch }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-x64
+          name: linux-${{ matrix.arch }}
           path: build/gcc-release/package/*.tar.gz
+          if-no-files-found: error
+
+  macos:
+    name: macos arm64
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Apple's Clang lags the C++ library features weld uses; Homebrew's LLVM brings a current libc++.
+      - name: LLVM, Ninja and CMake 4.5.0
+        run: |
+          brew install llvm ninja
+          name="cmake-4.5.0-macos-universal"
+          curl -fsSL -o "$RUNNER_TEMP/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.tar.gz"
+          echo "a645d69fd21e521759cc0c64e7c60462d43faf0c7214ac05f75c80f7c5037dde  $RUNNER_TEMP/cmake.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name/CMake.app/Contents/bin" >> "$GITHUB_PATH"
+      - name: vcpkg at the manifest baseline
+        run: |
+          baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+          git clone --quiet https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          git -C "$RUNNER_TEMP/vcpkg" checkout --quiet "$baseline"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+      - run: |
+          llvm="$(brew --prefix llvm)/bin"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=arm64-osx \
+            -DVCPKG_MANIFEST_FEATURES=tests -DCMAKE_C_COMPILER="$llvm/clang" -DCMAKE_CXX_COMPILER="$llvm/clang++" \
+            -DWELD_WARNINGS_AS_ERRORS=ON
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+      - name: Pack and test the program
+        run: scripts/package.sh build arm64-osx macos-arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: build/package/*.tar.gz
           if-no-files-found: error
 
   draft:
     name: draft release
     if: github.ref_type == 'tag'
-    needs: [windows, linux]
+    needs: [windows, linux, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -121,7 +197,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          files=("weld-$version-windows-x64.zip" "weld-$version-linux-x64.tar.gz")
+          files=(weld-"$version"-{windows-x64,windows-arm64}.zip weld-"$version"-{linux-x64,linux-arm64,macos-arm64}.tar.gz)
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "weld $version" --notes "" "${files[@]}" SHA256SUMS
