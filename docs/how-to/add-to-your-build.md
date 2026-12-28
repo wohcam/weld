@@ -1,8 +1,8 @@
 # Add weld to your build
 
-weld needs a C++23 compiler (MSVC 14.51 from Visual Studio 2026, GCC 16 or Clang 22) and CMake 4.5, and links
-BLAKE3, liblzma, LZ4, xxHash and zstd. Each way below gives you the targets `weld::weld` (the C++ library),
-`weld::module` (`import weld;`, with Ninja), `weld::c` (the C interface, statically) and, when built with
+weld needs a C++23 compiler (MSVC 14.51 from Visual Studio 2026, GCC 16 or Clang 22) and CMake 4.5, and links BLAKE3,
+liblzma, LZ4, xxHash and zstd, which must be version 1.6.0. Each way below gives you the targets `weld::weld` (the C++
+library), `weld::module` (`import weld;`, with Ninja), `weld::c` (the C interface, statically) and, when built with
 `-DWELD_BUILD_SHARED=ON`, `weld::shared`.
 
 ## As an installed package
@@ -62,7 +62,8 @@ The dependencies are found as with FetchContent.
 
 ## Through a package manager
 
-vcpkg and Conan recipes are planned after the 1.0.0 release; until they are listed, use one of the ways above.
+The vcpkg registry [vcpkg-ports](https://github.com/wohcam/vcpkg-ports) has weld; its README says how to use it. A
+Conan recipe is planned.
 
 ## Check that it works
 

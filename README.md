@@ -94,9 +94,9 @@ find_package(weld 1.0 CONFIG REQUIRED)
 target_link_libraries(app PRIVATE weld::weld)  # or weld::module for import weld;
 ```
 
-FetchContent and `add_subdirectory` work too: see [Add weld to your build](docs/how-to/add-to-your-build.md). vcpkg
-and Conan packages are planned. [BUILDING.md](BUILDING.md) has the presets, the options, the dev container and the
-other platforms.
+FetchContent and `add_subdirectory` work too, and [vcpkg-ports](https://github.com/wohcam/vcpkg-ports) has weld for
+vcpkg: see [Add weld to your build](docs/how-to/add-to-your-build.md). [BUILDING.md](BUILDING.md) has the presets, the
+options, the dev container and the other platforms.
 
 ## What it does
 
