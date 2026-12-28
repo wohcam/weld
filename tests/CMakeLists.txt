@@ -67,6 +67,7 @@ if(NOT (WELD_SANITIZERS OR WELD_FUZZ OR WELD_COVERAGE))
 		-P "${CMAKE_CURRENT_SOURCE_DIR}/tool/run.cmake")
 	set_tests_properties(consumer_cli PROPERTIES FIXTURES_REQUIRED weld_consumer LABELS consumer)
 
+	set(consumer_programs consumer_cli)
 	set(consumers header_ninja header_subdirectory header_fetchcontent)
 	if(WELD_BUILD_MODULE)
 		list(APPEND consumers module_ninja)
@@ -94,5 +95,11 @@ if(NOT (WELD_SANITIZERS OR WELD_FUZZ OR WELD_COVERAGE))
 			"-DCXX_FLAGS=${CMAKE_CXX_FLAGS}" "-DFROM=${from}" "-DSOURCE=${PROJECT_SOURCE_DIR}"
 			"-DLAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}" -P "${consumer_script}")
 		set_tests_properties(consumer_${consumer} PROPERTIES FIXTURES_REQUIRED weld_consumer LABELS consumer)
+		list(APPEND consumer_programs consumer_${consumer})
 	endforeach()
+	if(WIN32)
+		# The dependencies' DLLs, if they are DLLs, are beside the build's tool.
+		set_tests_properties(${consumer_programs} PROPERTIES
+			ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:weld_tool>")
+	endif()
 endif()

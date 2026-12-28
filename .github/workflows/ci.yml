@@ -138,6 +138,46 @@ jobs:
         if: failure()
         run: echo '::notice title=Reproduce::cmake --workflow --preset ${{ matrix.preset }} (in a VS 2026 developer shell with ccache on PATH, and VCPKG_ROOT at the manifest baseline)'
 
+  # The dependencies as DLLs with the DLL runtime, as vcpkg's default triplet for Windows builds them.
+  windows-dll:
+    name: windows x64-windows ${{ matrix.config }}
+    runs-on: windows-2025
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [Release, Debug]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+      - name: CMake 4.5.0
+        shell: pwsh
+        run: |
+          $name = 'cmake-4.5.0-windows-x86_64'
+          $zip = "$env:RUNNER_TEMP\cmake.zip"
+          Invoke-WebRequest "https://github.com/Kitware/CMake/releases/download/v4.5.0/$name.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '301B1728317CCD84E984B02E366A8293735BC5AC618757D3D8F58B578F062411') {
+            throw 'CMake archive checksum mismatch'
+          }
+          Expand-Archive -Force $zip "$env:RUNNER_TEMP\cmake"
+          "$env:RUNNER_TEMP\cmake\$name\bin" >> $env:GITHUB_PATH
+      - name: vcpkg at the manifest baseline
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git clone --quiet https://github.com/microsoft/vcpkg "$env:RUNNER_TEMP\vcpkg"
+          git -C "$env:RUNNER_TEMP\vcpkg" checkout --quiet $baseline
+          & "$env:RUNNER_TEMP\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+          "VCPKG_ROOT=$env:RUNNER_TEMP\vcpkg" >> $env:GITHUB_ENV
+      - run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DCMAKE_C_COMPILER=cl
+          -DCMAKE_CXX_COMPILER=cl "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+          -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_MANIFEST_FEATURES=tests -DWELD_WARNINGS_AS_ERRORS=ON
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+
   linux:
     name: linux ${{ matrix.preset }}
     runs-on: ubuntu-24.04

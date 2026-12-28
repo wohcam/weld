@@ -150,10 +150,11 @@ them, each from a configure line of its own:
   with Emscripten 7, and `-sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1` in the linker flags to run the tool under Node 24 with
   `--threads 1`.
 
-`.github/workflows/ci.yml` also has jobs for Windows on arm64, macOS on arm64 (Homebrew's LLVM)
-and FreeBSD; see there for their configure lines. macOS on Intel is not tested. FreeBSD 15's
-libc++ 19 offers `std::jthread` and `std::stop_token` only as experimental features, so weld and
-every program that includes its headers build there with `-D_LIBCPP_ENABLE_EXPERIMENTAL`.
+`.github/workflows/ci.yml` also has jobs for Windows on arm64, Windows with the DLL CRT and the
+dependencies as DLLs (the `x64-windows` triplet), macOS on arm64 (Homebrew's LLVM) and FreeBSD; see
+there for their configure lines. macOS on Intel is not tested. FreeBSD 15's libc++ 19 offers
+`std::jthread` and `std::stop_token` only as experimental features, so weld and every program that
+includes its headers build there with `-D_LIBCPP_ENABLE_EXPERIMENTAL`.
 
 ## Install
 

@@ -10,8 +10,8 @@ set_property(SOURCE file_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS _CRT_SECUR
 # zlib's stream then takes its input as const.
 set_property(SOURCE deflate_test.cpp transform_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS ZLIB_CONST)
 target_include_directories(weld_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(weld_unit_tests PRIVATE weld::weld weld::c lz4::lz4 zstd::libzstd ZLIB::ZLIB GTest::gmock
-	GTest::gtest_main)
+# On MSVC the gmock and gtest DLLs each hold a copy of GoogleTest, so GTest::gtest_main would find none of the tests.
+target_link_libraries(weld_unit_tests PRIVATE weld::weld weld::c lz4::lz4 zstd::libzstd ZLIB::ZLIB GTest::gmock_main)
 target_compile_definitions(weld_unit_tests PRIVATE WELD_TEST_VERSION="${PROJECT_VERSION}"
 	WELD_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data" WELD_TEST_EXE_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
 set_target_properties(weld_unit_tests PROPERTIES CXX_SCAN_FOR_MODULES OFF)
@@ -38,8 +38,10 @@ gtest_discover_tests(weld_unit_tests DISCOVERY_MODE PRE_TEST TEST_SUFFIX ".other
 	TEST_FILTER "Apply*:ExeApply.*:RoundTrip.*:*DataPairs.*:Files.*:ZstdDecoder.*"
 	PROPERTIES ${weld_test_properties} ENVIRONMENT_MODIFICATION "WELD_TEST_ZSTD_BUILD=set:${other_zstd}")
 
-# Replaces the global allocation functions to count what apply allocates, which sanitizer runtimes also replace.
-if(NOT (WELD_SANITIZERS OR WELD_FUZZ))
+# Replaces the global allocation functions to count what apply allocates, which sanitizer runtimes also replace. A
+# GoogleTest DLL would keep its own, and free with one what the other allocated.
+get_target_property(gtest_type GTest::gtest TYPE)
+if(NOT (WELD_SANITIZERS OR WELD_FUZZ OR (WIN32 AND gtest_type STREQUAL "SHARED_LIBRARY")))
 	add_executable(weld_memory_tests memory_test.cpp)
 	target_include_directories(weld_memory_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 	target_link_libraries(weld_memory_tests PRIVATE weld::weld GTest::gtest_main)
