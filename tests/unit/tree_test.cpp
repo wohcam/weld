@@ -494,13 +494,18 @@ TEST_F(Trees, KeepsTheHolesOfSparseFiles)
 	copy_tree(old_tree(), work());
 	ASSERT_TRUE(weld::apply_tree(work(), holed));
 	EXPECT_EQ(snapshot(work()), snapshot(new_tree()));
-	// NTFS may leave part of a hole allocated, so each hole only has to lie inside the one it was made from.
 	const std::vector<Hole> kept = weld::detail::file_holes(work() / "sparse.bin").value();
-	ASSERT_EQ(kept.size(), made->size());
-	for (std::size_t i = 0; i < kept.size(); ++i) {
-		EXPECT_GE(kept[i].offset, (*made)[i].offset);
-		EXPECT_LE(kept[i].offset + kept[i].length, (*made)[i].offset + (*made)[i].length);
-	}
+#ifdef _WIN32
+	// NTFS may leave any part of a hole allocated, so what it frees only has to lie inside the holes asked for.
+	EXPECT_FALSE(kept.empty());
+	EXPECT_TRUE(std::ranges::all_of(kept, [&](const Hole &part) {
+		return std::ranges::any_of(holes, [&](const Hole &hole) {
+			return part.offset >= hole.offset && part.offset + part.length <= hole.offset + hole.length;
+		});
+	}));
+#else
+	EXPECT_EQ(kept, *made);
+#endif
 }
 
 // An update holds the old files it reads beside what the inner patch's apply allocates.
